@@ -19,11 +19,11 @@
     },
     {
       "path": ".agents/skills/academic-paper-analysis/references/execution-and-recovery.md",
-      "sha256": "d1a4881e6adb1d85aa0529206fc2624a8c5ae73006fb8dd8eb868f123f61c244"
+      "sha256": "9b7915ee6f92f6bd16ffc83e1a038f10128f21f94beb121858becbc9d784350b"
     },
     {
       "path": ".agents/skills/academic-paper-analysis/references/presentation-and-reading-review.md",
-      "sha256": "6f1954583d0cd0060627d769f7e57dc389c0d9458b7f57afaf04c4556b2b0943"
+      "sha256": "81c3c88f8645efb4fdbfd1aabd9f2022501392ce88bd4d3aa4aee6f018ad552b"
     },
     {
       "path": ".agents/skills/academic-paper-analysis/references/scientific-reading.md",
@@ -31,7 +31,7 @@
     },
     {
       "path": ".agents/skills/academic-paper-analysis/SKILL.md",
-      "sha256": "c8fc23ac2642abf2f44f1b4ba89be7b62038b1cb86020cb890d704a247cbdecd"
+      "sha256": "31c1fcd2ac6e306aa8f12dda69fa0c4978bd26de5e66fbf1fb049d5005311999"
     },
     {
       "path": ".agents/skills/apa-query/agents/openai.yaml",
@@ -107,11 +107,11 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "71930a58f923235c40dfc0e58474e874711edfcfc96551f509d681ede57a7741"
+      "sha256": "89aac9319baf03132b6aad30f2df5bbc824bd4d45ba3aedb5ae5aa9ebe8fc484"
     },
     {
       "path": "CLAUDE.md",
-      "sha256": "ed4d013b8c88f170b169fb1edcac27d4f00ee8323bf9c108483bd10e498cf1f5"
+      "sha256": "ada154c7ea6916c25839f21402610bd4bf78bb95808687e2201fc588cbc2fa87"
     },
     {
       "path": "Clippings/.gitkeep",
@@ -127,15 +127,15 @@
     },
     {
       "path": "docs/apa-v3/active-gap-enrichment.md",
-      "sha256": "720943afba83c192721920012578bf1386b0b6d35bf2f05ca22b0d12721d3f63"
+      "sha256": "0f26716a82cc4458cadce9436294983e8491d371b09ccde292a01a351e427978"
     },
     {
       "path": "docs/apa-v3/current-contracts.md",
-      "sha256": "166c352d8839a330526c55a4ee049d5f40fc8caf10500bab0e53f916bc071dc2"
+      "sha256": "44f6e19a3f79bdf388455dfbc89ed347354f34df1b724f3d02f1206fb86c2652"
     },
     {
       "path": "docs/apa-v3/reading-first-obsidian.md",
-      "sha256": "0008428357b2b5c44c7ce9fc7dbe231dc12fb2a4cb62d7e2562573c57a8d3aa3"
+      "sha256": "0611952587cfff2a3376f205f129fed18140475ac51d9d4c91c961d1ce24169f"
     },
     {
       "path": "docs/apa-v3/reading-first-publication.md",
@@ -143,7 +143,7 @@
     },
     {
       "path": "docs/apa-v3/reading-session.md",
-      "sha256": "8e05d70ac4e4ff6ce59110d8092b3dfbf93537f5dc7793707b21fc4aa967fa58"
+      "sha256": "f9a8384642013ff653adccaa43dd1a242b99666de8ae6c3e313cb67a36496aae"
     },
     {
       "path": "docs/apa-v3/scientific-writing-modules.md",
@@ -151,7 +151,7 @@
     },
     {
       "path": "docs/CONFIGURATION.md",
-      "sha256": "7bdaeb102d2795835854d6913d762b213fb18ab37d3670c13c2e60cdb1b6235b"
+      "sha256": "ab02ab6d161d302be7c68735826b4ec69a11db8ceed377a65c830350b02936ab"
     },
     {
       "path": "Figures/.gitkeep",
@@ -195,11 +195,11 @@
     },
     {
       "path": "prompts/v3/reading-configured-2.3.md",
-      "sha256": "7db6d576fe806b12cc24b629562eb7b68f5a857405b11f423fa502a3a678e894"
+      "sha256": "eb248f74d3f137ffade46b29c3bc01c317aaa9fe7eaa276b6cd6a7afeda86600"
     },
     {
       "path": "prompts/v3/reading-configured-2.4.md",
-      "sha256": "108f4a1793f020d5ac417e2410775efa723ff098f2beba6a48d828a95239c098"
+      "sha256": "6efa8fb0c7f4c032178407a00f2c99bdad9fdccc6b977a647151eec7b137cdb4"
     },
     {
       "path": "prompts/v3/reading-editor-1.4.md",
@@ -223,11 +223,11 @@
     },
     {
       "path": "prompts/v3/science-configured-2.3.md",
-      "sha256": "7136c9a5bf58a8bef68835e72d3bc11962f8674e252b2f7c360eea64c754350e"
+      "sha256": "0c0940edb6117de50c500cd09fc7b78534d9da92c383bc1453a2ff521d8df212"
     },
     {
       "path": "prompts/v3/science-configured-2.4.md",
-      "sha256": "37ef3ee58153bc072d4811922001e0e88650b9a458112cd5e6957b3b77cc33b7"
+      "sha256": "4b97516d862582dacc0fefee3ee625f37b9fd89ddc7a39b92b189d538e119ba0"
     },
     {
       "path": "prompts/v3/science-index-1.0.md",
@@ -247,7 +247,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "b0e1dc5681f622934baadc337f6c6ac03942a5ea10e5374aa24fc47665e92ed9"
+      "sha256": "6441fabc8c82c6b389a22faa60916458c7ff1bad046a298c285a5bd5e8ca5bd1"
     },
     {
       "path": "Schema/config/apa-config.schema.json",
@@ -431,7 +431,7 @@
     },
     {
       "path": "scripts/lib/reading-profiles.mjs",
-      "sha256": "dcd495da231781c49afdfdcec67ee2b1de1f955e8d273d71435d0f6275a01cc3"
+      "sha256": "9df53de1235e6fadf3ff3d9287b6a9d3a21be228b8401016e6e473ff65f70ef0"
     },
     {
       "path": "scripts/lib/reading-resource-tool.py",
@@ -943,11 +943,11 @@
     },
     {
       "path": "Templates/apa-public/AGENTS.md",
-      "sha256": "71930a58f923235c40dfc0e58474e874711edfcfc96551f509d681ede57a7741"
+      "sha256": "89aac9319baf03132b6aad30f2df5bbc824bd4d45ba3aedb5ae5aa9ebe8fc484"
     },
     {
       "path": "Templates/apa-public/CLAUDE.md",
-      "sha256": "ed4d013b8c88f170b169fb1edcac27d4f00ee8323bf9c108483bd10e498cf1f5"
+      "sha256": "ada154c7ea6916c25839f21402610bd4bf78bb95808687e2201fc588cbc2fa87"
     },
     {
       "path": "Templates/apa-setup/page.css",
@@ -1015,7 +1015,7 @@
     },
     {
       "path": "test/setup/public-export.test.mjs",
-      "sha256": "52a2793906ad8c494edd8168a8a0748200127d3c0eb384c5175cd7b72129c906"
+      "sha256": "06fa3f7f020386defe4558d7398421f42412d2a252203a5d86919afdbbee802b"
     },
     {
       "path": "test/setup/reading-preflight.test.mjs",
@@ -1047,7 +1047,7 @@
     },
     {
       "path": "test/v3/configured-reading.test.mjs",
-      "sha256": "d0ff81dfdfa2b00b27ea4effecc6804155865a1ef57a9c8c3aae006cf34363de"
+      "sha256": "7d69e13bf52a1ac2f4702cec3913fcfab0346d2ef99aec1945cc73b1789898b4"
     },
     {
       "path": "test/v3/current-vault-content.test.mjs",
@@ -1083,7 +1083,7 @@
     },
     {
       "path": "test/v3/helpers/frozen-configured-reading.mjs",
-      "sha256": "7d27a10e431e5d80133c993d47dfc3533519e37639dcab20b3f3bb7df8d864f2"
+      "sha256": "45473b9ab970055e5796f73fb428d633de9b08b478112ff5944b365b33a6fa27"
     },
     {
       "path": "test/v3/helpers/phase22-fixtures.mjs",
@@ -1191,7 +1191,7 @@
     },
     {
       "path": "test/v3/reading-batch.test.mjs",
-      "sha256": "5763e9a34d1b323a31a26b60ea7d8737ea5c2e670246ac0bad91c4dbbfa7d780"
+      "sha256": "d9825a780cf19fbede30fcc5df67836cb9a7a6ec4e431d21b646a7b0aae24a9e"
     },
     {
       "path": "test/v3/reading-compaction.test.mjs",
@@ -1331,7 +1331,7 @@
     },
     {
       "path": "test/v3/reading-session.test.mjs",
-      "sha256": "e2730f3f2d7878a1b379a1ba5939508d460ff5005c96161872423b8cba32f6d0"
+      "sha256": "18262968f77f3660c90d86df4a75d8c19a0ef29b1f13d232511ae8e1a027b6e0"
     },
     {
       "path": "test/v3/reading-source-policy.test.mjs",

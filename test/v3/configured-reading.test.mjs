@@ -69,7 +69,7 @@ async function configuredRepo(t, enabled = false) {
 
 for (const { instructionProfile, expectedVersion, handoffProfile } of [
   { expectedVersion: '2.4', handoffProfile: 'science-index-1.1' },
-  { instructionProfile: 'configured-reading-2.3', expectedVersion: '2.3', handoffProfile: 'science-index-1.0' },
+  { instructionProfile: 'configured-reading-2.4', expectedVersion: '2.4', handoffProfile: 'science-index-1.1' },
 ]) test(`${instructionProfile ?? 'default configured-reading-2.4'} freezes the original Clippings source and selected budget without changing the input`, async t => {
   const { root } = await configuredRepo(t);
   await mkdir(join(root, 'Clippings'));
@@ -107,6 +107,22 @@ for (const { instructionProfile, expectedVersion, handoffProfile } of [
   assert.deepEqual(await readFile(original), bytes);
   const after = await stat(original, { bigint: true });
   assert.deepEqual([after.dev, after.ino, after.mtimeNs], [before.dev, before.ino, before.mtimeNs]);
+});
+
+for (const instructionProfile of ['configured-reading-2.2', 'configured-reading-2.3'])
+test(`new configured reading rejects retired ${instructionProfile}`, async t => {
+  const { root } = await configuredRepo(t);
+  await mkdir(join(root, 'Clippings'));
+  const path = join(root, 'Clippings/paper.pdf'), bytes = Buffer.from('synthetic retired-profile source');
+  await writeFile(path, bytes);
+  const scientificInput = { profile: 'reading-first-1.0', identity: { run_id: 'run', paper_id: 'synthetic' },
+    context: 'Synthetic evidence', sources: [{ id: 'paper', path,
+      sha256: 'sha256:' + createHash('sha256').update(bytes).digest('hex'), byte_length: bytes.length }] };
+  assert.throws(() => prepareCurrentConfiguredReading({ repoRoot: root, instructionProfile, runId: 'run',
+    scientificInput, sourceLanguage: 'en', authorizationId: 'synthetic', maxTotalCalls: 20,
+    mainSession: { model: 'gpt-6.1-sol', reasoning_effort: 'low' } }),
+    error => error.code === 'READING_BINDING_RETIRED'
+      && error.details.replacement === 'configured-reading-2.4');
 });
 
 test('new configured reading refuses an unregistered PDF outside Clippings without copying it', async t => {

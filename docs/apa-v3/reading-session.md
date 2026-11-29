@@ -34,9 +34,11 @@ await recordReadingEvent(session, {
 
 **执行与记录**
 
-新建单篇和批量阅读默认使用 `configured-reading-2.4`，仍可显式选择 `configured-reading-2.3`。两版启用 Editor 时均冻结 `reading-editor-1.5`。2.2 只用于读取和恢复已绑定的记录。已有 2.2／2.3／2.4 运行及已准备批次沿各自冻结版本、模型、预算和快照恢复。新阅读沿用六科学角色、单原文语言 Writer、Translation、可选 Editor、一次整体审查和最多一次局部复核；模型、用户选定的写作指导及压缩边界沿原冻结合同。未提供 `maxCalls` 时按 `min(8, maxTotalCalls - 6)`（启用 Editor）或 `min(6, maxTotalCalls - 6)`（普通模式）推导并冻结；低于编辑模式 4 或普通模式 3 时拒绝。
+新建单篇和批量阅读统一使用 `configured-reading-2.4`。启用 Editor 时冻结 `reading-editor-1.5`。2.2 和 2.3 只用于读取和恢复已绑定的记录。已有 2.2／2.3／2.4 运行及已准备批次沿各自冻结版本、模型、预算和快照恢复。新阅读沿用六科学角色、单原文语言 Writer、Translation、可选 Editor、一次整体审查和最多一次局部复核；模型、用户选定的写作指导及压缩边界沿原冻结合同。未提供 `maxCalls` 时按 `min(8, maxTotalCalls - 6)`（启用 Editor）或 `min(6, maxTotalCalls - 6)`（普通模式）推导并冻结；低于编辑模式 4 或普通模式 3 时拒绝。
 
-2.4 加强结果与作者解释的完整性，沿用同一阅读角色和额度规则。Results 和 Interpretation 交付同 ID 的详细 `result_modules`。Integrator 将规范模块映射到 `presentation.sections` 及已接收的两角色模块。原文 Writer 和首次 Overall Verifier 以请求的 `handoff.required_science` 为必读材料，配合 Integrator 的章节、术语、身份及冲突裁决使用。Integrator 在交接前记录有依据的裁决或尚不能裁定的分歧。若原文 Writer 仍发现实质矛盾，正常返回受控稿件，在有关段落保留两方说法、来源、归属及受限判断。首次整体审查使用既有实质问题格式登记该处。
+新阅读核对论文及用户提供的补充材料能够支持的关键结果。只有额外原始数据才能验证或复算的事项跳过。如实保留作者报告的结果，并写清会影响解读的材料间差异。缺少额外数据本身不影响阅读完成。
+
+2.4 加强结果与作者解释的完整性，沿用同一阅读角色和额度规则。Results 和 Interpretation 交付同 ID 的详细 `result_modules`。Integrator 将规范模块映射到 `presentation.sections` 及已接收的两角色模块。原文 Writer 和首次 Overall Verifier 以请求的 `handoff.required_science` 为必读材料，配合 Integrator 的章节、术语、身份及冲突裁决使用。Integrator 在交接前记录有依据的裁决或尚不能裁定的分歧。若原文 Writer 仍发现实质矛盾，正常返回受控稿件，在有关段落保留两方说法、来源、归属及受限判断。首次整体审查使用既有实质问题格式登记成稿中的关键遗漏、误述或仍可在授权材料内核对的矛盾。
 
 `maxCalls` 限制任务数量，补缺任务不计入阅读任务数量；`maxTotalCalls` 计入全部首次派发与原句柄续接的实际执行，并预留后续步骤所需额度。`host_update`、查询和等待不计入执行次数。`prior_calls=6` 保留科学任务基线，科学续接次数另账传递。
 
@@ -202,7 +204,7 @@ await recordReadingEvent(session, {
 
 ## 命令行会话与回执
 
-`npm run apa:session -- create --input <JSON文件> --export-dir <目录>` 创建会话；`next`、`resume` 和 `event` 使用 `--run-root <运行目录>` 恢复，`event` 用 `--input <JSON文件>` 读取事件。新建时省略 `instructionProfile` 即使用 `configured-reading-2.4`，也可在输入顶层显式选择 2.4 或提供 `"instructionProfile":"configured-reading-2.3"`。`--input -` 可从标准输入读取。`create`、`next` 和 `resume` 必须提供 `--export-dir`，在打开会话前检查；返回派发动作时，完整动作按身份写入该目录，已有同名内容冲突会报错。
+`npm run apa:session -- create --input <JSON文件> --export-dir <目录>` 创建会话；`next`、`resume` 和 `event` 使用 `--run-root <运行目录>` 恢复，`event` 用 `--input <JSON文件>` 读取事件。新建时省略 `instructionProfile` 即使用 `configured-reading-2.4`，也可在输入顶层显式提供 `"instructionProfile":"configured-reading-2.4"`。`--input -` 可从标准输入读取。`create`、`next` 和 `resume` 必须提供 `--export-dir`，在打开会话前检查；返回派发动作时，完整动作按身份写入该目录，已有同名内容冲突会报错。
 
 记录真实宿主返回时，`event --raw-result <文件> --export-dir <目录>` 保存原始字节并形成宿主回执；`--raw-result -` 从标准输入读取原始返回，此时事件须从文件提供。对于转录证据可使用 `--source <文件>`，记录其路径与指纹，不能同时使用 `--raw-result`。缺失或未观测的容量信息保持未知。`npm run apa:controller:audit -- <日志路径> <线程ID>` 按线程检查 Controller 工具调用，并返回覆盖程度与可识别事件；审计输出不能代替宿主回执。
 
@@ -222,7 +224,7 @@ node scripts/v3/reading-batch-cli.mjs prepare --root <绝对库根> --batch <批
 node scripts/v3/reading-batch-cli.mjs status --root <绝对库根> --batch <批次ID>
 ```
 
-清单使用 `schema_version: 'reading-batch-request-1.0'`、可选 `batchId`、`defaults` 与 `papers`。`defaults` 保存实际批准的 `authorizationId`、`maxTotalCalls`、可选 `maxCalls`、`sessionContext: {model, effort}`、`includeRepairs`、`enrichmentPolicy` 与可选的 `instructionProfile`；每个 `papers` 条目含 `pdf`，可含 `supplements`、`doi`、`title`、`paperId`、`runId` 及各自的授权项覆盖。`--options` 文件直接保存 `defaults` 对象。新批次省略 `instructionProfile` 时，每篇在准备时冻结 2.4。可在 `defaults` 或单篇条目显式选择 2.4 或 2.3。已准备的批次按各篇已冻结的版本启动，省略版本时从原批次标记读取。额度和模型必须来自本次批准，文档和现有配置不代替执行授权。
+清单使用 `schema_version: 'reading-batch-request-1.0'`、可选 `batchId`、`defaults` 与 `papers`。`defaults` 保存实际批准的 `authorizationId`、`maxTotalCalls`、可选 `maxCalls`、`sessionContext: {model, effort}`、`includeRepairs`、`enrichmentPolicy` 与可选的 `instructionProfile`；每个 `papers` 条目含 `pdf`，可含 `supplements`、`doi`、`title`、`paperId`、`runId` 及各自的授权项覆盖。`--options` 文件直接保存 `defaults` 对象。新批次省略 `instructionProfile` 时，每篇在准备时冻结 2.4。可在 `defaults` 或单篇条目显式选择 2.4。已准备的批次按各篇已冻结的版本启动，省略版本时从原批次标记读取。额度和模型必须来自本次批准，文档和现有配置不代替执行授权。
 
 批次登记位于 `.runtime/apa-reading-batches/`，每个运行根保存 `reading-batch-run.json` 和会话持续更新的 `reading-batch-checkpoint.json`。会话创建核对原快照、配置指纹、来源和批准参数，拒绝参数漂移。准备结果逐篇为 `prepared` 或 `preparation_failed`；查重命中或已登记来源漂移在整批写入前拒绝，其他单篇失败独立报告。
 

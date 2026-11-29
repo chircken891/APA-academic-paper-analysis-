@@ -6,7 +6,7 @@ import { createReadingSession } from '../../../scripts/v3/reading-session.mjs';
 
 const codeRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const frozenProfile = 'configured-reading-2.2';
-const currentProfile = 'configured-reading-2.3';
+const currentProfile = 'configured-reading-2.4';
 const template = 'Templates/apa-v3/研究导图模板.canvas';
 
 /** Build a synthetic pre-cutover checkout inside an existing test fixture. */
@@ -49,5 +49,25 @@ export async function createFrozenReading22(options) {
   const checkout = await copyFrozenReading22(join(options.repoRoot, 'frozen-reading-22'));
   const { prepareReadingSessionExecution } = await import(pathToFileURL(join(checkout, 'scripts/v3/reading-session-cli.mjs')).href);
   const input = { ...options, instructionProfile: frozenProfile };
+  return createReadingSession(input, await prepareReadingSessionExecution(input));
+}
+
+/** Synthetic 2.3 checkout; only the historical creation policy is restored. */
+export async function copyFrozenReading23(destination) {
+  for (const path of ['scripts', 'Schema', 'prompts', 'docs/apa-v3', 'Templates/apa-v3', 'package.json']) {
+    await cp(join(codeRoot, path), join(destination, path), { recursive: true });
+  }
+  const file = join(destination, 'scripts/lib/reading-profiles.mjs');
+  const current = await readFile(file, 'utf8');
+  const historical = current.replace(/(\[METHODS_FIRST_READING_PROFILE\]: Object\.freeze\(\{\s+allowCreation: )(?:false|true),/, '$1true,');
+  assert.match(historical, /\[METHODS_FIRST_READING_PROFILE\]: Object\.freeze\(\{\s+allowCreation: true,/);
+  await writeFile(file, historical);
+  return destination;
+}
+
+export async function createFrozenReading23(options) {
+  const checkout = await copyFrozenReading23(join(options.repoRoot, 'frozen-reading-23'));
+  const { prepareReadingSessionExecution } = await import(pathToFileURL(join(checkout, 'scripts/v3/reading-session-cli.mjs')).href);
+  const input = { ...options, instructionProfile: 'configured-reading-2.3' };
   return createReadingSession(input, await prepareReadingSessionExecution(input));
 }

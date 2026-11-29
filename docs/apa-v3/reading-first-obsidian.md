@@ -31,7 +31,7 @@
 
 2.2 的模块大标题固定为“摘要 / 研究问题与设计 / 方法、概念与测量 / 主要发现 / 讨论 / 局限 / 结论与实践含义”（英文 Abstract / Research question and design / Methods, concepts and measurement / Findings / Discussion / Limitations / Conclusions and implications）。论文特定措辞放在小节标题。正文采用模块和小节两级编号，含文档标题共三级。编辑小标题为段首加粗短语。目录、方法条目和原图注直接展开。图表的“标题 · 原文页”行承载 `^rf-visual-<id>` 锚点，后接图型、图片、读图说明和原图注。
 
-每种语言生成一份 JSON Canvas，路径为 `Figures/<run_id>/research-map.zh-CN.canvas` 或 `Figures/<run_id>/research-map.en.canvas`。新建的 2.3 和 2.4 Editor 运行冻结阶段式导图，预览和发布重建共用同一份模板。2.2 的历史绑定保留全篇的步骤、发现和论点三列。两种画布都收录全部登记步骤、发现及其证据关系，正文链接指向相应语言的小节。已有运行按冻结绑定重建。
+每种语言生成一份 JSON Canvas，路径为 `Figures/<run_id>/research-map.zh-CN.canvas` 或 `Figures/<run_id>/research-map.en.canvas`。新建的 2.4 Editor 运行冻结阶段式导图，预览和发布重建共用同一份模板。2.2 的历史绑定保留全篇的步骤、发现和论点三列。两种画布都收录全部登记步骤、发现及其证据关系，正文链接指向相应语言的小节。已有运行按冻结绑定重建。
 
 2.3 和 2.4 的 Editor 根据已接受的两语正文填写 `argument.stage_map`。在 `stages` 中指定各阶段解决的问题、使用的步骤与得出的判断，在 `step_text` 和 `finding_text` 中分别说明作者怎样操作、直接观察到什么。每条 `transitions` 记录相连阶段及双语交接说明，例如前一阶段确定的阈值怎样用于另一队列，或前一结果留下的疑问怎样由下一次比较检验。
 
@@ -39,7 +39,7 @@
 
 笔记在“2.1 研究导图”或“2.1 Research map”小节给出读图说明、只读嵌入和完整 Canvas 链接。2.3 和 2.4 先在第二章标题下展示设计概述及其资源，概述保留块锚点并使用章节标题作为导航入口。随后放 2.1 导图，剩余设计小节从 2.2 起。无图时，其余设计小节从 2.1 起。Better Embedded Canvas 为嵌入提供只读平移与缩放，完整画布链接可单独使用。预览检查两份 Canvas 和内部小节链接。发布时按展示资产登记路径、当时观察到的字节数与 SHA-256；已登记 Canvas 后续读取当前 JSON，用户调整布局或 Obsidian 省略默认边属性不触发重新批准。导图刷新以当前文件为底稿，ID 未变节点保留 x、y、width、height，新增节点使用自动布局。默认图谱继续读取已登记笔记。
 
-新建阅读默认冻结 `configured-reading-2.4`，仍可显式选择 `configured-reading-2.3`。两版都可选用 `reading-editor-1.5`。2.4 的 Writer 按规范结果模块覆盖关键比较和作者解释，Editor 在原有呈现字段内组织已接受的两语正文，结果细节保留在正文及对应链接。已有 2.2／2.3／2.4 绑定使用各自的原提示与呈现合同。纯渲染新绑定时传入其 `instructionProfile`，未启用 Editor 仍由 Writer 完成方法正文。Editor 请求从两语视图移除已单独提供的知识正文，每份只传一次。首次整体审查的 Editor 输出及收据作为修订基线；Verifier 的 `repair_scope` 指定章节、知识、图表或导图字段。无法定位或越界的修订保存真实拒绝结果并结束为 `completed_with_limits`。
+新建阅读统一冻结 `configured-reading-2.4`。可选用 `reading-editor-1.5`。2.4 的 Writer 按规范结果模块覆盖关键比较和作者解释，Editor 在原有呈现字段内组织已接受的两语正文，结果细节保留在正文及对应链接。已有 2.2／2.3／2.4 绑定使用各自的原提示与呈现合同。纯渲染新绑定时传入其 `instructionProfile`，未启用 Editor 仍由 Writer 完成方法正文。Editor 请求从两语视图移除已单独提供的知识正文，每份只传一次。首次整体审查的 Editor 输出及收据作为修订基线；Verifier 的 `repair_scope` 指定章节、知识、图表或导图字段。无法定位或越界的修订保存真实拒绝结果并结束为 `completed_with_limits`。
 
 Nature/Humanizer 用于专业、自然的表达，不限制有效的重点加粗、编号、分层目录、简表、列表或 callout。读者可先浏览重点再读连续解释，不能只把原文按顺序复述。重要条件、结果与局限保持直接可见。
 
@@ -94,7 +94,7 @@ Writer 输出：
 
 Writer 可通过其正常 view 的 `knowledge_content:[{id,paragraphs,sections?}]` 提交自己语言的节点内容；新共享布局请求要求覆盖所有已登记知识 ID。ID 不得重复或新建，段落非空；只覆盖自身语言，公用来源、公式和身份保持原目录。接收前校验，阅读呈现编辑请求及最终渲染消费合并后的目录。旧布局不消费该扩展。
 
-2.3 和 2.4 的 `knowledge_content[].application_section_ids` 可提供实际讲到这项知识的正文小节，两种语言的 ID 一致。新版 1.5 Editor 的方法条目、正文知识链接和知识或图表放置也可定位应用。生成的索引链接落到各语笔记中的稳定块锚点 `#^rf-<id>`。新建 2.3 或 2.4 固定 `expanded_method_index:true`。Reading Editor 接收新稿时校验每个索引条目的原理字段。未启用 Editor 时，共享页也能从已接受的正文、知识链接和图表位置生成应用索引。缺少新版标记和小节定位的历史回执沿用原呈现。
+2.3 和 2.4 的 `knowledge_content[].application_section_ids` 可提供实际讲到这项知识的正文小节，两种语言的 ID 一致。新版 1.5 Editor 的方法条目、正文知识链接和知识或图表放置也可定位应用。生成的索引链接落到各语笔记中的稳定块锚点 `#^rf-<id>`。新建 2.4 固定 `expanded_method_index:true`。Reading Editor 接收新稿时校验每个索引条目的原理字段。未启用 Editor 时，共享页也能从已接受的正文、知识链接和图表位置生成应用索引。缺少新版标记和小节定位的历史回执沿用原呈现。
 
 中断后的显式获批续接可通过 `adopted_views` 复用已接受的原文语言 Writer 回执，并可同时带上另一语言的 Translation 回执（`role:'translation'`；旧 source-first 绑定为另一语言 Writer 回执）。Translation 回执只能与原文语言 Writer 视图一同采纳，并对照原文稿校验（译文镜像与完整性）。只有原文语言稿时仅触发缺失的 Translation；两份齐备时直接进入呈现编辑；Reading Editor 的结果不可采纳。原运行和失败调用保留，新窗口单独绑定；不能把复用视为新写作，也不能通过恢复重置额度。
 

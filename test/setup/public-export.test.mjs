@@ -230,7 +230,7 @@ test('public allowlist runs every exported test suite', async t => {
   assert.deepEqual(packageJson.scripts['test:v3'].split(' '), ['node', '--test', ...ordered.filter(path => path.startsWith('test/v3/'))]);
 });
 
-test('public export ships the active Editor prompt and omits the retired prompt', async t => {
+test('public export permits only new 2.4 readings and retains frozen compatibility prompts', async t => {
   const root = await mkdtemp(join(tmpdir(), 'apa-public-prompts-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const outputRoot = join(root, 'public');
@@ -238,6 +238,20 @@ test('public export ships the active Editor prompt and omits the retired prompt'
   const prompts = await readdir(join(outputRoot, 'prompts', 'v3'));
   for (const file of ['reading-editor-1.4.md', 'reading-editor-1.5.md', 'reading-configured-2.2.md', 'science-configured-2.2.md', 'reading-configured-2.3.md', 'science-configured-2.3.md', 'reading-configured-2.4.md', 'science-configured-2.4.md', 'science-index-1.0.md', 'science-index-1.1.md']) assert.ok(prompts.includes(file), file);
   assert.ok(!prompts.includes('reading-editor-1.3.md'));
+  for (const file of ['AGENTS.md', 'CLAUDE.md', '.agents/skills/academic-paper-analysis/SKILL.md']) {
+    const rules = await readFile(join(outputRoot, file), 'utf8');
+    assert.match(rules, /readings use `configured-reading-2\.4` exclusively/);
+    assert.doesNotMatch(rules, /(?:explicitly select|Explicit selection of) `configured-reading-2\.3`/);
+  }
+  const { pathToFileURL } = await import('node:url');
+  const policy = await import(pathToFileURL(join(outputRoot, 'scripts/lib/reading-profiles.mjs')).href);
+  assert.equal(policy.DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, 'configured-reading-2.4');
+  assert.equal(policy.configuredReadingProfile('configured-reading-2.4', { creating: true }).editor, 'reading-editor-1.5');
+  for (const version of ['2.2', '2.3']) {
+    assert.throws(() => policy.configuredReadingProfile('configured-reading-' + version, { creating: true }),
+      { code: 'READING_BINDING_RETIRED' });
+    assert.ok(policy.configuredReadingProfile('configured-reading-' + version));
+  }
 });
 
 test('public Git clone preserves source placeholders without tracking local papers and process files', async t => {

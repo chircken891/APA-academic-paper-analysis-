@@ -10,7 +10,7 @@ import { writeBatchCheckpoint } from '../../scripts/v3/reading-batch-summary.mjs
 import { captureReadingFirstPublicationSource, createReadingFirstRunControl } from '../../scripts/v3/reading-first-runtime.mjs';
 import { publishReadingFirstCandidate } from '../../scripts/v3/reading-first-publish.mjs';
 import { reviewedReadingFirstFixture } from './helpers/reading-first-publication-source-fixtures.mjs';
-import { copyFrozenReading22 } from './helpers/frozen-configured-reading.mjs';
+import { copyFrozenReading22, copyFrozenReading23 } from './helpers/frozen-configured-reading.mjs';
 
 const CODE_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const dispatch = { tool: 'Agent', model_argument: 'model', effort_argument: 'effort', instruction_argument: 'prompt',
@@ -50,6 +50,21 @@ async function fixture(t) {
   return { root, paths, input: { batchId: 'batch-1', defaults: { authorizationId: 'user-approval', maxTotalCalls: 14,
     sessionContext: { model: 'test-model', effort: 'high' } } } };
 }
+
+for (const location of ['defaults', 'paper'])
+test(`batch rejects retired 2.3 from ${location} without preparing a run`, async t => {
+  const { root, paths, input } = await fixture(t);
+  const request = { vaultRoot: root, ...input, papers: [{ pdf: paths[0] }] };
+  if (location === 'defaults') request.defaults = { ...request.defaults, instructionProfile: 'configured-reading-2.3' };
+  else request.papers[0].instructionProfile = 'configured-reading-2.3';
+  const batch = await prepareReadingBatch(request);
+  assert.equal(batch.papers[0].status, 'preparation_failed');
+  assert.equal(batch.papers[0].error.code, 'READING_BINDING_RETIRED');
+  assert.equal(batch.papers[0].error.details.replacement, 'configured-reading-2.4');
+  assert.equal(batch.papers[0].startup_prompt, undefined);
+  assert.equal(batch.snapshot_hash, null);
+  await assert.rejects(stat(join(root, 'runs')), { code: 'ENOENT' });
+});
 
 test('batch refuses duplicate bytes before preparing any run', async t => {
   const { root, paths, input } = await fixture(t);
@@ -182,7 +197,8 @@ for (const version of ['2.4', '2.3', '2.2']) test(`batch CLI freezes ${version}$
   const cli = (...args) => execCli(checkout, ...args);
   const manifest = join(root, 'batch-input.json');
   const expectedProfile = 'configured-reading-' + version;
-  const preparer = historic ? await copyFrozenReading22(join(root, 'legacy-checkout')) : checkout;
+  const preparer = historic ? await copyFrozenReading22(join(root, 'legacy-checkout'))
+    : version === '2.3' ? await copyFrozenReading23(join(root, 'legacy-checkout')) : checkout;
   await writeFile(manifest, JSON.stringify({ schema_version: 'reading-batch-request-1.0', ...input,
     ...(version === '2.3' ? { defaults: { ...input.defaults, instructionProfile: expectedProfile } } : {}),
     papers: [{ pdf: paths[0] }, { pdf: paths[1], maxTotalCalls: 10 }] }));

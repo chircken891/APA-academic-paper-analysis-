@@ -23,7 +23,7 @@ import { publishReadingFirstCandidate } from '../../scripts/v3/reading-first-pub
 import { prepareReadingFirstPublication } from '../../scripts/v3/reading-first-publication.mjs';
 import { readingFirstIndexFixture } from './helpers/reading-first-index-fixtures.mjs';
 import { writeTranslationProgress } from '../../scripts/v3/reading-translation-progress.mjs';
-import { createFrozenReading22 } from './helpers/frozen-configured-reading.mjs';
+import { createFrozenReading22, createFrozenReading23 } from './helpers/frozen-configured-reading.mjs';
 
 const continuationCapability = () => ({ status: 'detected', method: 'ContinueTask target prompt', scope: 'current-session',
   evidence: [{ source: 'tool-schema', reference: 'synthetic ContinueTask schema' }], limitations: [],
@@ -68,7 +68,7 @@ for (const instructionProfile of ['configured-reading-2.2', 'configured-reading-
 test(instructionProfile + ' continuation is budgeted before dispatch, emitted once and reconciled after recovery', async t => {
   const f = await configuredFixture(t);
   f.profile.capabilities = { task_continuation: continuationCapability() };
-  let session = await (instructionProfile === 'configured-reading-2.2' ? createFrozenReading22 : createReadingSession)({ ...f.options, instructionProfile });
+  let session = await (instructionProfile === 'configured-reading-2.2' ? createFrozenReading22 : createFrozenReading23)({ ...f.options, instructionProfile });
   const first = await nextAction(session);
   await recordReadingEvent(session, { kind: 'host_observation', action_id: first.action_id, observation: observe(first, 'original-task') });
   const intent = { kind: 'continuation-intent', action_id: first.action_id, execution_id: 'continue-1', message: 'Finish the original evidence output.' };
@@ -100,7 +100,7 @@ test('unsupported continuation spends no budget and retired bindings are refused
   assert.equal(result.code, 'HOST_CONTINUATION_UNKNOWN');
   assert.equal((await nextAction(session)).summary.budget.occupied, 1);
   const old = await configuredFixture(t);
-  for (const instructionProfile of ['configured-reading-2.0', 'configured-reading-2.1', 'configured-reading-2.2']) await assert.rejects(() => createReadingSession({ ...old.options, instructionProfile }), /READING_BINDING_RETIRED/);
+  for (const instructionProfile of ['configured-reading-2.0', 'configured-reading-2.1', 'configured-reading-2.2', 'configured-reading-2.3']) await assert.rejects(() => createReadingSession({ ...old.options, instructionProfile }), /READING_BINDING_RETIRED/);
 });
 
 for (const { instructionProfile, retries } of [
@@ -149,7 +149,7 @@ for (const { instructionProfile, retries } of [
           : '将固定阈值用于留出的评分，并对照参考标签计算特异度。见[补充材料](apa-source:supplement#page=2)。'] });
     }
   }
-  const create = methodsFirst ? createReadingSession : createFrozenReading22;
+  const create = methodsFirst ? createFrozenReading23 : createFrozenReading22;
   let session = await create({ ...f.options, instructionProfile, maxTotalCalls: 14 });
   const runRoot = join(f.root, 'runs', 'run'), content = await scienceOutputs(f, template.presentationCatalog, 'run', supplementPath);
   const accept = async (action, path, value) => {
@@ -1243,7 +1243,7 @@ for (const scenario of ['original-page', 'mixed', 'renderer-only']) test({
     baselineMethod.canonical_key = narrow.canonical_key;
   }
   const runRoot = join(f.root, 'runs', 'run');
-  const create = methodsFirst ? createReadingSession : createFrozenReading22;
+  const create = methodsFirst ? createFrozenReading23 : createFrozenReading22;
   let session = await create({ ...f.options, ...(methodsFirst ? { instructionProfile: 'configured-reading-2.3' } : {}),
     includeRepairs: true, maxCalls: 8, maxTotalCalls: 16 });
   const content = await scienceOutputs(f, template.presentationCatalog);

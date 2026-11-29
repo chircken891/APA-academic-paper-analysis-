@@ -12,7 +12,7 @@ const configuredProfiles = Object.freeze({
     resultsToolPreflight: true,
   }),
   [METHODS_FIRST_READING_PROFILE]: Object.freeze({
-    allowCreation: true,
+    allowCreation: false,
     editor: 'reading-editor-1.5',
     sciencePrompt: 'science-configured-2.3.md',
     readingPrompt: 'reading-configured-2.3.md',
