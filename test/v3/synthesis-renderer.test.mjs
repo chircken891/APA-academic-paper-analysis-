@@ -24,8 +24,8 @@ test('idea rendering preserves every nearest work, labeled risk, origin and conv
 });
 
 test('idea links resolve from a nested output note and scores use readable labels', () => {
-  const rendered = renderSynthesisOutput({ mode: 'ideas', outputPath: 'Eval/engineering/check/results.md', output: { answer: '构思', ideas: [{ idea_id: 'I1', statement: '比较', scores: { interest: 6, feasibility: 7, novelty: 5 }, citations: [{ paper_id: 'p1', path: 'Wiki/sources/A paper.md', anchor: '7.2 Future work', claim_origin: 'analyst' }] }] } });
-  assert.ok(rendered.includes('../../../Wiki/sources/A%20paper.md#7.2%20Future%20work'));
+  const rendered = renderSynthesisOutput({ mode: 'ideas', outputPath: 'Eval/engineering/check/results.md', output: { answer: '构思', ideas: [{ idea_id: 'I1', statement: '比较', scores: { interest: 6, feasibility: 7, novelty: 5 }, citations: [{ paper_id: 'p1', path: 'Wiki/sources/李, A+B & C (2).md', anchor: '7.2 Future work: A+B, C & D (in vivo)', claim_origin: 'analyst' }] }] } });
+  assert.ok(rendered.includes('(../../../Wiki/sources/%E6%9D%8E,%20A+B%20&%20C%20%282%29.md#7.2%20Future%20work:%20A+B,%20C%20&%20D%20%28in%20vivo%29)'));
   assert.ok(rendered.includes('有趣性 6/10；可行性 7/10；新颖性 5/10'));
   assert.ok(!rendered.includes('"interest"'));
 });

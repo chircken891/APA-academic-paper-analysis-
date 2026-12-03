@@ -24,6 +24,26 @@ test('captured 2.2 DOCX resource enters publication review and drift blocks it',
   await assert.rejects(() => prepareReadingFirstPublication({ source, vaultRoot, generation: 'resources-docx', evidenceMode: 'synthetic', resources: f.resources }));
 });
 
+test('a reviewed catalogue without shared knowledge binds its figure to the owned Results manifest', async t => {
+  const template = await reviewedReadingFirstFixture(t);
+  const presentation = structuredClone(template.presentationCatalog);
+  delete presentation.knowledge_layout;
+  presentation.knowledge = [];
+  const f = await reviewedReadingFirstFixture(t, { manifestDocx: true, presentation, knowledgePlacementIds: [],
+    controlOptions: { presentationMode: 'writer' } });
+  assert.equal(f.candidate.visual_resources, undefined);
+  const vaultRoot = join(f.root, 'publication-vault');
+  await mkdir(vaultRoot);
+  const source = await captureReadingFirstPublicationSource({ controller: f.controller, presentation: f.candidate });
+  const options = { source, vaultRoot, evidenceMode: 'synthetic', resources: f.resources };
+  const prepared = await prepareReadingFirstPublication(options);
+  assert.equal(prepared.business_writes, 0);
+  assert.equal(prepared.plan.inventory.find(row => row.path === presentation.visuals[0].path).byte_sha256, f.figure.sha256);
+  await assert.rejects(prepareReadingFirstPublication({ ...options,
+    resources: f.resources.filter(row => row.path !== 'Raw/supplement.docx'),
+  }), /RF_PUBLICATION_RESOURCE_UNREGISTERED/);
+});
+
 test('captured DOCX source drift blocks publication preparation', async t => {
   const f = await reviewedReadingFirstFixture(t, { manifestDocx: true });
   const vaultRoot = join(f.root, 'publication-vault'); await mkdir(vaultRoot);

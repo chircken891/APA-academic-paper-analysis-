@@ -11,12 +11,13 @@ import { readCommittedGeneration, assertActiveGeneration, assertIndexGeneration,
 import { buildBilingualIndex } from './phase22-search.mjs';
 import { assertReadingFirstPublicationManifest, parseRegisteredResearchMap, registeredResearchMapPaths, verifyReadingFirstPresentation } from './reading-first-index.mjs';
 import { isSupportedConfiguredReadingProfile, isMethodsFirstReadingProfile } from '../lib/reading-profiles.mjs';
+import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 import { captureReadingFirstPublicationSource, createExternalReadingFirstPublicationSource,
   getReadingFirstRuntimePublicationToolBindings, inspectReadingFirstPublicationSource,
   previewReadingFirstPublicationRebase, readingFirstUsedMethodSources, restoreReadingFirstPublicationSource } from './reading-first-runtime.mjs';
 import { readCommittedReadingFirstKnowledgeRegistry, readKnowledgeRegistryRow } from './reading-first-knowledge-registry.mjs';
 import { bindPublishedKnowledgeReferences, registeredKnowledgeReference } from './reading-first-knowledge.mjs';
-import { createPhase22ContractValidator } from './phase22-contract-loader.mjs';
+import { createPhase22ContractValidator, PHASE22_SCHEMA_IDS } from './phase22-contract-loader.mjs';
 import { readOwnedArtifact } from './owned-artifact-store.mjs';
 import { renderReadingFirstObsidian } from './reading-first-obsidian.mjs';
 import { relocateCanvasLinks, relocateNoteLinks } from './note-relocation.mjs';
@@ -81,10 +82,13 @@ function currentBindings(bindings) {
   for (const row of bindings) if (!same(row, binding(row.path))) fail('P22_REGISTERED_DEPENDENCY_CHANGED', { path: row.path });
 }
 function tools() {
-  return ['./reading-first-publication.mjs', './reading-first-knowledge.mjs', './research-map-canvas.mjs', './reading-source-policy.mjs', './note-relocation.mjs', './reading-resources.mjs', './phase22-publication.mjs', './phase22-review.mjs',
+  return ['./reading-first-publication.mjs', './reading-first-publish.mjs', './reading-first-publication-queue.mjs',
+    './reading-first-knowledge.mjs', './research-map-canvas.mjs', './reading-source-policy.mjs', './note-relocation.mjs', './reading-resources.mjs', './phase22-publication.mjs', './phase22-review.mjs',
     './phase22-active-version.mjs', './phase22-search.mjs', './reading-first-index.mjs', './phase22-managed-markdown.mjs',
-    '../../Schema/phase22/active-index.schema.json', '../../Schema/phase22/reading-first-publication.schema.json',
-    '../../Schema/phase22/review-manifest.schema.json'].map(path => binding(fileURLToPath(new URL(path, import.meta.url))));
+    './phase22-contract-loader.mjs', './phase22-language-spans.mjs', './semantic-package-validator.mjs',
+    './reading-first-knowledge-registry.mjs', './research-map-stages.mjs', '../lib/obsidian-link.mjs',
+    ...PHASE22_SCHEMA_IDS.map(id => '../../Schema/' + id.replace(/-1\.0$/, '') + '.schema.json')]
+    .map(path => binding(fileURLToPath(new URL(path, import.meta.url))));
 }
 function inventoryStamp(rows) {
   return rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) }));
@@ -266,6 +270,9 @@ async function resourceBindings(data, resources, approvedAssets = []) {
   const paths = new Set(), parentPaths = new Set(approvedAssets.map(row => row.parent_resource_path)), result = [];
   let ownedVisuals;
   const manifestRequired = Boolean(data.recipe.binding?.configured_setup?.results_resources);
+  // The renderer serializes visual_resources only for the shared-knowledge layout.
+  // The accepted presentation still contains the visual IDs and source locators.
+  const reviewedVisuals = data.candidate.visual_resources ?? (manifestRequired ? data.presentation?.visuals : []) ?? [];
   if (manifestRequired) ownedVisuals = await integratorVisualResources(data, resources);
   for (const resource of resources) {
     safePath(resource.path);
@@ -280,7 +287,8 @@ async function resourceBindings(data, resources, approvedAssets = []) {
         && row.sha256 === resource.sha256 && row.byte_length === resource.byte_length);
       if (!visuals.length) {
         ownedVisuals ??= await integratorVisualResources(data, resources);
-        const shown = (data.candidate.visual_resources ?? []).find(row => row.path === resource.path);
+        const catalogMatches = reviewedVisuals.filter(row => row.path === resource.path);
+        const shown = catalogMatches.length === 1 ? catalogMatches[0] : null;
         visuals = ownedVisuals.filter(row => row.path === resource.path && row.sha256 === resource.sha256
           && row.byte_length === resource.byte_length && shown?.source_id === row.source_id
           && (!manifestRequired || shown.id === row.id && same(shown.locator, row.locator))
@@ -455,7 +463,7 @@ export function applyReadingFirstSourceDerivation(data, derivation) {
         const end = '<!-- AUTO:END source -->';
         const lines = supplements.map(row => {
           const label = row.title.replace(/[\[\]\r\n]/g, ' ');
-          const href = posix.relative(posix.dirname(note.path), row.path).split('/').map(encodeURIComponent).join('/');
+          const href = posix.relative(posix.dirname(note.path), row.path).split('/').map(encodeObsidianLinkComponent).join('/');
           return '- [' + label + '](' + href + ')';
         });
         const heading = note.language === 'en' ? 'Method sources consulted' : '补缺方法文献';
@@ -772,6 +780,7 @@ export async function buildReadingFirstPublicationReview({ source, vaultRoot, ge
 }
 
 async function buildReview({ source, data, options, base, preimages, projected }) {
+  const toolBindings = tools();
   if (!preimages && data.recipe.knowledge_rebase
     && data.recipe.knowledge_rebase.base_generation_id !== (base.generation?.generation_id ?? null)) {
     fail('RF_PUBLICATION_KNOWLEDGE_CHANGED_SINCE_RENDER', { expected_generation: data.recipe.knowledge_rebase.base_generation_id,
@@ -961,6 +970,7 @@ async function buildReview({ source, data, options, base, preimages, projected }
     dependencies, paths, reader_presentation: { path: manifestPath, sha256: sha(manifestBytes) } };
   const replacedPaths = new Set(previousPaper ? [...Object.values(previousPaper.paths), previousPaper.reader_presentation?.path].filter(Boolean) : []);
   const objects = new Map((base.generation?.objects ?? []).filter(row => !replacedPaths.has(row.path)).map(row => [row.path, clone(row)]));
+  const historicalCanvasOverrides = {};
   for (const path of existingCanvases) {
     const bytes = files.get(path);
     try { parseRegisteredResearchMap(bytes, path); } catch (error) {
@@ -968,7 +978,10 @@ async function buildReview({ source, data, options, base, preimages, projected }
       if (!['RF_PUBLICATION_PRESENTATION_ASSET_MISSING', 'RF_PUBLICATION_PRESENTATION_ASSET_INVALID'].includes(error.code)) throw error;
       continue;
     }
-    objects.get(path).sha256 = sha(bytes);
+    const registered = objects.get(path);
+    const current = sha(bytes);
+    if (registered.sha256 !== current) historicalCanvasOverrides[path] = current;
+    registered.sha256 = current;
   }
   for (const row of output) objects.set(row.path, { path: row.path, kind: row.kind === 'paper' ? 'v3-note' : row.kind,
     sha256: row.kind === 'paper' ? row.managed_hash : row.byte_sha256 });
@@ -1003,7 +1016,7 @@ async function buildReview({ source, data, options, base, preimages, projected }
     ...(data.recipe.knowledge_rebase ? { knowledge_rebase: data.recipe.knowledge_rebase.rebase_fingerprint } : {}),
     presentation: corrections || overwrite ? data.candidate.presentation_fingerprint : outputFingerprint });
   const assetApprovals = options.presentationAssetRegistrations ?? [];
-  const toolBindings = tools(), sourceBindings = [...new Map([...data.source_bindings, ...options.resources.map(row => binding(row.source_path)),
+  const sourceBindings = [...new Map([...data.source_bindings, ...options.resources.map(row => binding(row.source_path)),
     ...(options.citationResources ?? []).map(row => binding(row.source_path)),
     ...assetApprovals.flatMap(row => [row.approval_binding, row.approved_candidate])]
     .map(row => [row.path, row])).values()];
@@ -1033,7 +1046,8 @@ async function buildReview({ source, data, options, base, preimages, projected }
   const result = freeze({ ok: true, status, reviewManifest, outputInventory: output, hashes, diagnostics });
   if (projected) return result;
   const recipe = { source: data.recipe };
-  records.set(result, { source, recipe, sourceBindings, toolBindings, sourcePlan: options.sourceDerivation,
+  records.set(result, { source, recipe, sourceBindings, toolBindings, runtimeToolBindings: data.tool_bindings,
+    historicalCanvasOverrides, sourcePlan: options.sourceDerivation,
     publicationSources: options.publicationSources, sourceOptions: options.citationResources ? {
       vaultRoot: root, resources: options.citationResources, approvals: options.presentationAssetRegistrations, base, matchMetadata: options.sourceMatchMetadata,
     } : null,
@@ -1132,7 +1146,11 @@ export async function prepareReadingFirstPublication(args = {}) {
   const review = await buildReadingFirstPublicationReview({ ...args, source });
   const { dryRunBilingualPublication } = await import('./phase22-publication.mjs');
   const dry = await dryRunBilingualPublication({ vaultRoot: args.vaultRoot, run: review.reviewManifest.identity.run_id, review });
-  return { ...dry, review, sourceInputs: { readingFirst: { source } }, publication_sources: records.get(review).publicationSources };
+  const record = records.get(review);
+  const toolStamps = rows => rows.map(({ path, sha256, byte_length }) => ({ path, sha256, byte_length }));
+  return { ...dry, review, sourceInputs: { readingFirst: { source } }, publication_sources: record.publicationSources,
+    publication_tool_bindings: { publication: toolStamps(record.toolBindings), runtime: toolStamps(record.runtimeToolBindings) },
+    historical_canvas_overrides: clone(record.historicalCanvasOverrides) };
 }
 
 /** Plan sequential writes in memory. Projected outputs never acquire a live review or transaction capability. */

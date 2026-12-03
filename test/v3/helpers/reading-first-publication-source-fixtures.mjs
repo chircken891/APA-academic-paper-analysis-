@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { buildConfiguredReadingInstructions } from '../../../scripts/v3/configured-reading.mjs';
 import { createOwnedArtifactBroker, commitOwnedArtifact } from '../../../scripts/v3/owned-artifact-store.mjs';
 import { readCommittedReadingFirstKnowledgeRegistry } from '../../../scripts/v3/reading-first-knowledge-registry.mjs';
+import { readingPresentationSourceText, sourceOnlyLanguage } from '../../../scripts/v3/reading-language-handoff.mjs';
 import {
   acceptReadingFirstResult, buildReadingFirstHandoff, createReadingFirstDraftRequests,
   createReadingFirstPresentationRequest, createReadingFirstRequests, createReadingFirstReviewRequest,
@@ -18,6 +19,23 @@ import {
 const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const roles = ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'integration'];
 const languages = ['en', 'zh-CN'];
+export function originalLanguageFixture(value, sourceLanguage) {
+  if (Array.isArray(value)) return value.map(item => originalLanguageFixture(item, sourceLanguage));
+  if (!value || typeof value !== 'object') return value;
+  const other = languages.find(language => language !== sourceLanguage);
+  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== other)
+    .map(([key, item]) => [key, originalLanguageFixture(item, sourceLanguage)]));
+}
+
+export function originalLanguageFixtureViews(views, presentation, sourceLanguage) {
+  return views.map(view => ({
+    ...view,
+    knowledge_content: view.knowledge_content ?? (presentation.knowledge ?? []).map(item => ({
+      id: item.id, paragraphs: item.paragraphs[view.language],
+    })),
+    ...(view.language === sourceLanguage ? {} : { presentation_text: readingPresentationSourceText(presentation, view.language) }),
+  }));
+}
 const modules = ['abstract', 'design', 'methods', 'findings', 'discussion', 'limitations', 'conclusion'];
 const titles = {
   en: ['Abstract', 'Study design', 'Methods', 'Findings', 'Discussion', 'Limitations', 'Conclusion'],
@@ -239,6 +257,7 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     } : {}),
   });
   const binding = runBinding.reading_first_binding;
+  const originalLanguage = sourceOnlyLanguage(binding);
   const sourceLocations = binding.configured_setup?.source_locations;
   const supplementTarget = sourceLocations?.find(row => row.source_id === supplement.id)?.vault_path ?? 'Raw/supplement.docx';
   if (sourceLocations) {
@@ -296,7 +315,8 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     artifact: { artifact_id: role, content: JSON.stringify({ context: 'Registered synthetic scientific output for ' + role,
       ...(contentComplete && ['results', 'interpretation', 'integration'].includes(role) ? { result_modules: [{ ...resultModule,
         ...(role === 'integration' ? { section_ids: ['findings'], upstream_refs: ['results', 'interpretation'].map(role => ({ role, module_id: resultModule.id })) } : {}) }] } : {}),
-      ...(role === 'integration' ? { presentation, ...ownedRegistration, ...(methodsFirst ? { method_steps: commentary ? [] : cutoffSteps } : {}) } : {}) }) }, expectedRevision: '1' });
+      ...(role === 'integration' ? { presentation: originalLanguage ? originalLanguageFixture(presentation, originalLanguage) : presentation,
+        ...ownedRegistration, ...(methodsFirst ? { method_steps: commentary ? [] : cutoffSteps } : {}) } : {}) }) }, expectedRevision: '1' });
   const scientificInput = { ...input, profile: 'reading-first-1.0' };
   const handoff = await buildReadingFirstHandoff({ run: { run_id: runId }, dispatchContext: broker.dispatchContext, artifactRoot: root, scientificInput });
   const runControl = { runId, artifactRoot: root, dispatchContext: broker.dispatchContext };
@@ -320,7 +340,7 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     }
     return acceptReadingFirstResult({ controller, request, observation, capability: () => broker.issueCapability({ runId, actorId: request.task.owner_actor_id, role: request.task.role, artifactPath: request.task.artifact_path, revision: request.task.revision }) });
   };
-  const views = languages.map(language => ({ language,
+  let views = languages.map(language => ({ language,
     sections: modules.flatMap((id, index) => {
       const generic = language === 'en' ? 'The supported ' + id + ' explains the synthetic result and its limits.' : '有依据的' + titles[language][index] + '说明合成研究结果及其限制。';
       if (commentary) return [{ id, module_id: id, heading: titles[language][index], paragraphs: [language === 'en'
@@ -339,6 +359,7 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     placements: { visuals: [{ id: 'fig-one', section_id: 'findings', after_paragraph: 0 }],
       knowledge: (options.knowledgePlacementIds ?? ['method']).map(id => ({ id, section_id: 'methods', after_paragraph: 0 })) },
   }));
+  if (originalLanguage) views = originalLanguageFixtureViews(views,presentation,originalLanguage);
   for (const request of created.requests) await complete(request, views.find(view => view.language === request.language));
   for (const request of createReadingFirstDraftRequests({ controller })) {
     const view = views.find(view => view.language === request.language);

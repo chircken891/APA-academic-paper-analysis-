@@ -25,6 +25,17 @@ export function validateRepairScopes(review, views, presentation) {
   }
 }
 
+// An accepted readout issue can locate a staged step more precisely than the whole-map field.
+export function reviewedMapStepTextIds(issue, editor) {
+  const steps = editor?.argument?.stage_map?.step_text;
+  if (editor?.schema_version !== METHODS_READING_EDITOR_PROFILE || !steps
+    || issue.severity !== 'material' || issue.kind !== 'unsupported-readout' || issue.repair_owner !== 'writer'
+    || issue.repair_scope?.status !== 'located' || !issue.repair_scope.section_ids.length
+    || issue.repair_scope.editor_fields.includes('map') || typeof issue.detail !== 'string') return [];
+  const cited = [...issue.detail.matchAll(/\bresearch-map step (S\d+)\b/giu)].map(([, id]) => id.toUpperCase());
+  return [...new Set(cited)].filter(id => Object.hasOwn(steps, id));
+}
+
 export function assertEditorRepairScope(base, revised, review, presentation) {
   const methodsFirst = base.schema_version === METHODS_READING_EDITOR_PROFILE;
   const catalogue = presentation?.knowledge ?? [];
@@ -56,6 +67,16 @@ export function assertEditorRepairScope(base, revised, review, presentation) {
     for (const field of fields) {
       delete left[field];
       delete right[field];
+    }
+  } else {
+    const prior = left.argument?.stage_map?.step_text, revisedText = right.argument?.stage_map?.step_text;
+    for (const issue of materialIssues) for (const id of reviewedMapStepTextIds(issue, left)) {
+      for (const language of issue.affected_languages ?? []) {
+        if (!['en', 'zh-CN'].includes(language) || !Object.hasOwn(prior[id], language)) continue;
+        const text = revisedText?.[id]?.[language];
+        if (typeof text !== 'string' || !text.trim()) fail('READING_FIRST_REPAIR_SCOPE_EXCEEDED');
+        revisedText[id][language] = prior[id][language];
+      }
     }
   }
   for (const language of ['en','zh-CN']) for (const kind of ['overview','sections','methods','visuals']) {

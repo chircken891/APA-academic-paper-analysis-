@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import MarkdownIt from 'markdown-it';
+import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 import { fingerprintV3Json as fingerprint } from './semantic-package-validator.mjs';
 import { draftReadingFirstKnowledgeComparisons, extractOwnKnowledge, compareOwnKnowledge, matchReadingFirstKnowledgeIdentity,
   resolveSharedKnowledgeSources } from './reading-first-knowledge.mjs';
@@ -11,8 +12,7 @@ const strip = value => value.replace(/<!-- KNOWLEDGE_STATE [A-Za-z0-9+/=]+ -->/,
 const entry = (registry, path) => registry.find(row => row.path === path || row.canonical_path === path);
 const key = note => note.id + ':' + (note.language ?? 'shared');
 const markdown = new MarkdownIt();
-const relHref = (from, to) => posix.relative(posix.dirname(from), to).split('/').map(part => encodeURIComponent(part)
-  .replaceAll('(', '%28').replaceAll(')', '%29')).join('/');
+const relHref = (from, to) => posix.relative(posix.dirname(from), to).split('/').map(encodeObsidianLinkComponent).join('/');
 
 function counts(value) {
   const result = new Map();

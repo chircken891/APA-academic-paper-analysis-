@@ -130,25 +130,125 @@ function checkScope(plan, data, paperOverwrite) {
   }
 }
 
-export function summarizeReadingFirstPublication(plan, publicationSources, review) {
+export function summarizeReadingFirstPublication(plan, publicationSources, review, { publication_tool_bindings, historical_canvas_overrides } = {}) {
   const counts = { create: 0, augment: 0, overwrite: 0 };
   const files = plan.inventory.map(({ path, kind, byte_sha256, byte_length, before_sha256, before_byte_length }) => {
     const operation = before_sha256 === null ? 'create' : kind === 'support' ? 'augment' : 'overwrite';
     counts[operation]++;
     return { path, kind, operation, byte_sha256, byte_length, before_sha256, before_byte_length };
   });
+  const observed = [...plan.inventory, ...plan.read_dependencies];
+  const filesystem = {
+    objects: fingerprintV3Json(observed.map(({ path, before_identity }) => ({ path, before_identity }))),
+    parents: Object.fromEntries(observed.flatMap(row => row.parents).map(({ path, ...identity }) => [path, identity])),
+  };
   return { run_id: plan.run_id, analysis_revision: plan.analysis_revision, generation: plan.generation,
     previous_generation: plan.previous_generation, hashes: hashesOf(plan), counts, files,
+    ...(publication_tool_bindings ? { publication_tool_bindings, historical_canvas_overrides, publication_filesystem_basis: filesystem } : {}),
     ...(review?.reviewManifest.dependencies.paper_overwrite ? { paper_overwrite: review.reviewManifest.dependencies.paper_overwrite } : {}),
     ...(review?.reviewManifest.provenance_limits.user_corrections ? { user_corrections: review.reviewManifest.provenance_limits.user_corrections } : {}),
     ...(review?.reviewManifest.provenance_limits.knowledge_render_hashes ? { knowledge_render_hashes: review.reviewManifest.provenance_limits.knowledge_render_hashes } : {}),
     ...(review?.diagnostics.length ? { diagnostics: review.diagnostics } : {}),
     ...(review ? { candidate_source_bindings: { assets: review.reviewManifest.assets,
+      ...(review.reviewManifest.dependencies.presentation_asset_registrations
+        ? { presentation_asset_registrations: review.reviewManifest.dependencies.presentation_asset_registrations } : {}),
       derivation: review.reviewManifest.dependencies.source_derivation ?? null } } : {}),
     ...(publicationSources && Object.values(publicationSources).some(rows => rows.length) ? { publication_sources: publicationSources } : {}) };
 }
 
-function comparePlans(original, derived, record, originalRecord, data) {
+function verifyPublicationTools(original, derived, rebind) {
+  const before = original.publication_tool_bindings, after = derived.publication_tool_bindings;
+  if (!before) {
+    // A legacy exact approval already binds the complete review manifest and inventory hashes.
+    if (same(original.hashes, derived.hashes)) return;
+    fail('RF_ONE_STEP_PUBLICATION_TOOL_EVIDENCE_REQUIRED', { approved_hashes: original.hashes, proposed_hashes: derived.hashes });
+  }
+  const stamp = rows => rows.map(({ path, sha256, byte_length }) => ({ path, sha256, byte_length }));
+  const runtimeRebound = rebind && same(before.runtime, stamp(rebind.previousTools)) && same(after.runtime, stamp(rebind.tools));
+  const changes = [];
+  for (const scope of ['publication', 'runtime']) {
+    if (scope === 'runtime' && runtimeRebound) continue;
+    const old = new Map(before[scope].map(row => [row.path, row]));
+    const next = new Map(after[scope].map(row => [row.path, row]));
+    for (const path of new Set([...old.keys(), ...next.keys()])) {
+      const approved = old.get(path) ?? null, proposed = next.get(path) ?? null;
+      if (!same(approved, proposed)) changes.push({ scope, path, approved, proposed });
+    }
+  }
+  if (changes.length) fail('RF_ONE_STEP_PUBLICATION_TOOLS_CHANGED', { changes });
+}
+
+function onlyPublicationLockParentsAppeared(original, derived) {
+  const before = original.publication_filesystem_basis, after = derived.publication_filesystem_basis;
+  if (original.hashes.review_hash !== derived.hashes.review_hash || before?.objects !== after.objects) return false;
+  const paths = Object.keys(after.parents).filter(path => !Object.hasOwn(before.parents, path));
+  return paths.length > 0 && paths.every(path => ['.apa-v3', '.apa-v3/phase22'].includes(path))
+    && Object.entries(before.parents).every(([path, identity]) => same(identity, after.parents[path]));
+}
+
+function verifyRegistrationDerivation({ original, derived, prepared, changes, registration, record, originalRecord }) {
+  const { plan, review: { reviewManifest } } = prepared;
+  const rows = new Map(plan.inventory.map(row => [row.kind, row]));
+  const manifest = rows.get('manifest'), commit = rows.get('commit');
+  const marker = JSON.parse(commit.bytes);
+  const pair = phase22GenerationPaths(derived.generation);
+  const reference = kind => ({ path: rows.get(kind).path, sha256: rows.get(kind).byte_sha256 });
+  const previousCommit = original.files.find(row => row.kind === 'commit');
+  const parentChanged = original.previous_generation !== derived.previous_generation;
+  const generationChanged = parentChanged || original.generation !== derived.generation;
+  const rebaseChanged = record?.rebase_fingerprint !== originalRecord?.rebase_fingerprint;
+  const displayChanged = registration.some(row => row.kind === 'reader-presentation');
+  const contentChanged = changes.length !== registration.length;
+  const lockParentsAppeared = changes.length === 1 && changes[0].kind === 'commit' && onlyPublicationLockParentsAppeared(original, derived);
+  const refuse = change => fail('RF_ONE_STEP_REBASE_SCOPE', { ...change, changes });
+
+  if (previousCommit.before_sha256 !== commit.before_sha256 && !parentChanged) {
+    refuse(registration.find(row => row.kind === 'commit'));
+  }
+  const previousOverrides = original.historical_canvas_overrides;
+  const currentOverrides = derived.historical_canvas_overrides;
+  if (Object.entries(currentOverrides).some(([path, digest]) => previousOverrides[path] !== digest)
+    || !parentChanged && !same(previousOverrides, currentOverrides)) {
+    refuse({ kind: 'active', path: pair.active, reason: 'historical_canvas_observations_changed' });
+  }
+  for (const change of registration) {
+    const { kind } = change;
+    if (kind === 'reader-presentation') {
+      const presentation = JSON.parse(rows.get(kind).bytes);
+      if (!rebaseChanged || !same(presentation.dependencies, reviewManifest.dependencies)
+        || presentation.targets.presentation !== change.path) refuse(change);
+    } else if (kind === 'active' || kind === 'index') {
+      if (!(generationChanged || contentChanged || displayChanged) || rows.get(kind).path !== pair[kind]
+        || !same(reviewManifest[kind], { path: pair[kind], byte_sha256: rows.get(kind).byte_sha256 })) refuse(change);
+    } else if (kind === 'manifest') {
+      if (!(generationChanged || contentChanged || displayChanged || rebaseChanged)
+        || !same(JSON.parse(manifest.bytes), reviewManifest) || reviewManifest.generation !== derived.generation
+        || reviewManifest.previous_generation !== derived.previous_generation) refuse(change);
+    } else if (!(generationChanged || contentChanged || lockParentsAppeared || registration.some(row => row.kind !== 'commit'))
+      || marker.generation_id !== derived.generation || !same(marker.active, reference('active')) || !same(marker.index, reference('index'))
+      || marker.approval.review_hash !== derived.hashes.review_hash || marker.approval.output_inventory_hash !== derived.hashes.output_inventory_hash) {
+      refuse(change);
+    }
+  }
+}
+
+async function assertQueuedGeneration({ root, run, generation, queuedApproval, evidenceMode, authorization }) {
+  const original = queuedApproval.original.summary.generation;
+  if (generation === undefined || generation === original) return;
+  const { readReadingFirstPublicationQueue } = await import('./reading-first-publication-queue.mjs');
+  const state = await readReadingFirstPublicationQueue({ vaultRoot: root, evidenceMode });
+  const row = state.entries.find(item => item.run === run);
+  const approval = state.approvals.find(item => item.authorization.authorization_id === row?.authorization_id);
+  const binding = queuedApproval.binding;
+  const position = binding?.approved_position;
+  if (row?.status === 'queued' && row.retry_generation === generation
+    && row.approval_sha256 === binding?.queue_approval_sha256 && approval.proposal_sha256 === binding.queue_proposal_sha256
+    && same(approval.authorization, authorization) && same(approval.proposal.entries[position - 1]?.original, queuedApproval.original)
+    && (row.recovered_attempts?.at(-1)?.recovery?.status === 'rolled_back' || row.deferred_attempts?.at(-1)?.error?.code === 'P22_VAULT_LOCKED')) return;
+  fail('RF_ONE_STEP_QUEUE_GENERATION_CHANGED', { approved_generation: original, proposed_generation: generation });
+}
+
+function comparePlans(original, derived, record, originalRecord, data, prepared) {
   if (original.run_id !== derived.run_id || original.analysis_revision !== derived.analysis_revision
     || !same(original.candidate_source_bindings, derived.candidate_source_bindings)
     || !same(original.user_corrections, derived.user_corrections)
@@ -164,7 +264,7 @@ function comparePlans(original, derived, record, originalRecord, data) {
   const publicationAfter = record ? paperHashes(record.candidate) : publicationBefore;
   const knownNodes = new Map((data.candidate.supportNotes ?? []).map(note => [note.path, sha(note.content)]));
   const rebaseNode = (nodes, path) => nodes?.find(row => row.path === path);
-  const changes = [];
+  const changes = [], registrationChanges = [];
   for (const path of new Set([...old.keys(), ...next.keys()])) {
     const before = old.get(path), after = next.get(path);
     if (before?.byte_sha256 === after?.byte_sha256 && before?.before_sha256 === after?.before_sha256 && before?.kind === after?.kind) continue;
@@ -200,8 +300,10 @@ function comparePlans(original, derived, record, originalRecord, data) {
         && paperAfter.after_sha256 === sha(record.candidate.notes.find(note => note.path === path).content));
     const registration = (generationKinds.has(kind) || kind === 'reader-presentation')
       && (!before || before.kind === kind) && (!after || after.kind === kind);
+    if (registration) registrationChanges.push(change);
     if (!shared && !linkOnly && !registration) fail('RF_ONE_STEP_REBASE_SCOPE', { ...change, changes });
   }
+  verifyRegistrationDerivation({ original, derived, prepared, changes, registration: registrationChanges, record, originalRecord });
   return changes;
 }
 
@@ -234,7 +336,7 @@ async function verifyQueuedRuntimeRebind(approved, current, recipe, execution) {
     const { previous } = history[index];
     const previousTools = await snapshotPublicationTools(previous, execution, recipe.binding);
     if (fingerprintV3Json({ ...body, execution_runtime: previous, tool_bindings: previousTools }) === approved.recipe_fingerprint) {
-      return history.slice(index).map(item => item.approval);
+      return { approvals: history.slice(index).map(item => item.approval), previousTools, tools };
     }
   }
   fail('RF_ONE_STEP_QUEUE_REVIEW_CHANGED', { run });
@@ -254,13 +356,13 @@ async function prepareCandidate({ source, initial, request, directory }) {
   const data = selected === source ? initial : await inspectReadingFirstPublicationSource(selected);
   const prepared = await prepareReadingFirstPublication({ ...request, source: selected });
   const observed = Object.hasOwn(rebase, 'base_generation_id') ? rebase.base_generation_id : generationBefore;
-  if (!rebase.record && observed !== prepared.plan.previous_generation) {
+  if (observed !== prepared.plan.previous_generation) {
     fail('RF_PUBLICATION_KNOWLEDGE_CHANGED_SINCE_RENDER', { expected_generation: observed,
       observed_generation: prepared.plan.previous_generation, action: 'refresh_candidate' });
   }
   checkScope(prepared.plan, data, prepared.review.reviewManifest.dependencies.paper_overwrite);
   return { prepared, rebase, selected,
-    summary: summarizeReadingFirstPublication(prepared.plan, prepared.publication_sources, prepared.review) };
+    summary: summarizeReadingFirstPublication(prepared.plan, prepared.publication_sources, prepared.review, prepared) };
 }
 
 /** Read-only formal-vault preparation for an exact queue proposal. */
@@ -477,8 +579,9 @@ async function publishBoundReadingFirstCandidate({ source, root, run, initial, e
   authorization, onPrepared, onRegistered, queuedApproval, evidenceMode, presentationAssetRegistrations, user_corrections, paperOverwrite }) {
   const folder = await publicationDirectory(root, run), attempt = await mkdtemp(join(folder, 'attempt-'));
   const currentSource = sourceStamp(initial), originalSource = queuedApproval?.original.original_source ?? currentSource;
-  const request = { vaultRoot: root, generation, resources, evidenceMode, presentationAssetRegistrations, user_corrections, paperOverwrite };
-  let initialApproval, approval, rebase, summary, registration, transaction, changes, authority, selected, mergeDrafts, runtimeRebind;
+  const request = { vaultRoot: root, generation: generation ?? queuedApproval?.original.summary.generation,
+    resources, evidenceMode, presentationAssetRegistrations, user_corrections, paperOverwrite };
+  let initialApproval, approval, rebase, summary, registration, transaction, changes, authority, selected, mergeDrafts, runtimeRebind, approvedRuntimeTools;
   let displayed = 0;
   let applying = false;
   const reprepare = async () => {
@@ -515,11 +618,12 @@ async function publishBoundReadingFirstCandidate({ source, root, run, initial, e
   try {
     await requireUnusedResult(folder);
     if (queuedApproval && queuedApproval.original.summary.run_id !== run) fail('RF_ONE_STEP_QUEUE_REVIEW_CHANGED', { run });
+    if (queuedApproval) await assertQueuedGeneration({ root, run, generation, queuedApproval, evidenceMode, authorization });
     if (queuedApproval && !same(queuedApproval.original.original_source, currentSource)) {
-      const approvals = await verifyQueuedRuntimeRebind(queuedApproval.original.original_source, currentSource, initial.recipe, execution);
+      approvedRuntimeTools = await verifyQueuedRuntimeRebind(queuedApproval.original.original_source, currentSource, initial.recipe, execution);
       const path = join(attempt, 'RUNTIME-REBIND.json');
       const bytes = json({ schema_version: 'reading-first-publication-runtime-rebind-1.0', run_id: run, queue_approval: queuedApproval.binding,
-        original_source: originalSource, current_source: currentSource, approvals });
+        original_source: originalSource, current_source: currentSource, approvals: approvedRuntimeTools.approvals });
       await writeFile(path, bytes, { flag: 'wx' });
       runtimeRebind = { path, sha256: sha(bytes) };
     }
@@ -539,20 +643,30 @@ async function publishBoundReadingFirstCandidate({ source, root, run, initial, e
       initialApproval = await bindApproval({ ...approvalBase, summary, rebase: rebase.record ? rebase : undefined });
     }
     approval = initialApproval;
-    const assess = () => {
+    const assess = async () => {
       const original = initialApproval.summary;
-      if (!same(original.hashes, summary.hashes)) {
-        return comparePlans(original, summary, rebase.record, queuedApproval?.original.rebase_proof ?? firstRebase, initial);
-      }
-      if (!same(original.files, summary.files) || !same(original.candidate_source_bindings, summary.candidate_source_bindings)
-        || !same(original.user_corrections, summary.user_corrections) || !same(original.paper_overwrite, summary.paper_overwrite)) {
-        fail('RF_ONE_STEP_QUEUE_INVENTORY_CHANGED');
+      try {
+        verifyPublicationTools(original, summary, approvedRuntimeTools);
+        if (!same(original.hashes, summary.hashes)) {
+          return comparePlans(original, summary, rebase.record, queuedApproval?.original.rebase_proof ?? firstRebase, initial, prepared);
+        }
+        const { presentation_asset_registrations: oldAssetApprovals, ...oldSources } = original.candidate_source_bindings ?? {};
+        const { presentation_asset_registrations: newAssetApprovals, ...newSources } = summary.candidate_source_bindings ?? {};
+        const originalHadTools = Boolean(original.publication_tool_bindings);
+        if (!same(original.files, summary.files) || !same(oldSources, newSources)
+          || originalHadTools && oldAssetApprovals !== newAssetApprovals
+          || !same(original.user_corrections, summary.user_corrections) || !same(original.paper_overwrite, summary.paper_overwrite)) {
+          fail('RF_ONE_STEP_QUEUE_INVENTORY_CHANGED');
+        }
+      } catch (error) {
+        await display({ requires_reapproval: true, approval_difference: { code: error.code, ...error.details } });
+        throw error;
       }
       return null;
     };
     const firstRebase = queuedApproval ? null : rebaseProof(rebase.record, summary);
     if (queuedApproval) {
-      changes = assess();
+      changes = await assess();
       await display(changes ? { derived: true, changes } : {});
     }
     const dryRun = async () => {
@@ -561,10 +675,12 @@ async function publishBoundReadingFirstCandidate({ source, root, run, initial, e
     };
     try { await dryRun(); }
     catch (error) {
-      if (!driftCodes.has(error.code)) throw error;
+      const changedPublicationTool = error.code === 'P22_REGISTERED_DEPENDENCY_CHANGED'
+        && summary.publication_tool_bindings.publication.some(row => row.path === error.details?.path);
+      if (!driftCodes.has(error.code) && !changedPublicationTool) throw error;
       prepared = await reprepare();
       await requireIdentityApproval();
-      changes = assess();
+      changes = await assess();
       if (changes) await display({ derived: true, changes });
       await dryRun();
     }

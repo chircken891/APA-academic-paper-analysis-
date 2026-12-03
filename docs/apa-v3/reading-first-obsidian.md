@@ -43,6 +43,8 @@
 
 Nature/Humanizer 用于专业、自然的表达，不限制有效的重点加粗、编号、分层目录、简表、列表或 callout。读者可先浏览重点再读连续解释，不能只把原文按顺序复述。重要条件、结果与局限保持直接可见。
 
+新建运行的 `configured_setup.language_handoff:'source-only-1.0'` 将呈现文字按阶段接收：六科学角色和原文 Writer 仅填写 `[source_language]`，科学阶段只校验原文语言；已有身份名称、别名、路径及引文可以原样引用。Translation 从 `translation_context.presentation_text` 读取按稳定目录地址列出的原文标题、标签、完整图注和读图说明，返回键完全相同、值为目标语言的 `presentation_text`，正文及知识正文仍按原译稿字段返回。运行时合并两语后才进入 Editor、渲染和双语完整性检查。新增共享节点使用最终已接收的中文标题命名。下方双语呈现结构描述合并后的渲染输入；旧冻结绑定沿原合同。
+
 `presentation.schema_version` 保持 `reading-first-obsidian-1.0`。新布局指定 `layout:'writer-modules-1.0'`，与没有 layout 的历史呈现合同区分。
 
 - `modules:[{id,label:{en,"zh-CN"}}]`：按 abstract、design、methods、findings、discussion、limitations、conclusion 排序，对应原始摘要、研究问题与设计、方法概念与测量、主要发现、讨论、局限、结论与实践含义。Writer 在模块内组织子节；渲染器生成模块及子节两级目录，研究导图放在详细设计之前。

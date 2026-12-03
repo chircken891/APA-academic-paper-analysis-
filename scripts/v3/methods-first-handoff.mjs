@@ -22,13 +22,13 @@ export function validMethodSourceLocation(ref, sources) {
   return locator.kind === 'docx-paragraph' || (locator.kind === 'docx-figure' && text(locator.figure));
 }
 
-export function assertMethodsFirstScience(value, sources) {
+export function assertMethodsFirstScience(value, sources, { sourceLanguage } = {}) {
   const presentation = value?.presentation;
   if (!Array.isArray(presentation?.sections) || !presentation.map) fail('presentation.map');
   const sectionIds = new Set(presentation.sections.map(section => section?.id));
   if (sectionIds.size !== presentation.sections.length || ![...sectionIds].every(text)) fail('presentation.sections');
   let map;
-  try { map = normalizeReadingFirstMap(presentation.map, sectionIds, { methodsFirst: true }); }
+  try { map = normalizeReadingFirstMap(presentation.map, sectionIds, { methodsFirst: true, sourceLanguage }); }
   catch (cause) { fail('presentation.map', { cause: cause.code ?? cause.message }); }
   const pending = new Set(map.steps.map(step => step.id));
   if (!Array.isArray(value.method_steps)) fail('method_steps');

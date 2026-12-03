@@ -85,7 +85,7 @@ test('derive verifies link-only changes when another run creates the same identi
   const f=await reviewedReadingFirstFixture(t);
   const source=await captureReadingFirstPublicationSource({controller:f.controller,presentation:f.candidate});
   const presentation=structuredClone(f.presentationCatalog);
-  presentation.knowledge[0].title['zh-CN']='不同路径的合成方法';
+  presentation.knowledge[0].title['zh-CN']='不同路径, 合成方法+(A&B)';
   const first=await readingFirstPublicationFixture(t,{presentation,runId:'run_'+'a'.repeat(32),paperId:'pap_'+'a'.repeat(32)});
   await applyBilingualPublication(applyReadingFirstFixture(first));
   const original=await inspectReadingFirstPublicationSource(source);
@@ -97,9 +97,10 @@ test('derive verifies link-only changes when another run creates the same identi
   assert.equal(mapping.to_path,data.candidate.supportNotes[0].path);
   assert.equal(derived.record.papers.length,2);
   const encode=path=>encodeURIComponent(path.split('/').at(-1));
+  const target = '%E4%B8%8D%E5%90%8C%E8%B7%AF%E5%BE%84,%20%E5%90%88%E6%88%90%E6%96%B9%E6%B3%95+%28A&B%29.md';
   for (const before of original.candidate.notes) {
     const after=data.candidate.notes.find(note=>note.path===before.path);
-    assert.equal(after.content,before.content.replaceAll(encode(mapping.from_path),encode(mapping.to_path)));
+    assert.equal(after.content,before.content.replaceAll(encode(mapping.from_path),target));
   }
   assert.equal(data.calls_used,original.calls_used);
   assert.deepEqual((await inspectReadingFirstPublicationSource(await restoreReadingFirstPublicationSource(data.recipe))).candidate,data.candidate);

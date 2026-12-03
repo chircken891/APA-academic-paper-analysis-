@@ -5,11 +5,38 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readingFirstViewsFingerprint } from '../../scripts/v3/reading-first-editor.mjs';
-import { exportReadingFirstPreview, inspectReadingFirstCandidate } from '../../scripts/v3/reading-first-preview.mjs';
+import { exportReadingFirstPreview, inspectReadingFirstCandidate, validateReadingFirstPreviewFiles } from '../../scripts/v3/reading-first-preview.mjs';
 import { readingFirstIndexFixture } from './helpers/reading-first-index-fixtures.mjs';
 import { readCommittedReadingFirstKnowledgeRegistry } from '../../scripts/v3/reading-first-knowledge-registry.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+for (const [character, encoded] of [[',', '%2C'], ['+', '%2B'], ['&', '%26'], [';', '%3B'], ['=', '%3D'], ['$', '%24'], ['@', '%40']]) {
+  test(`rejects an encoded reserved path character ${encoded} that Obsidian preserves`, () => {
+    const source = content => ({ path: 'Wiki/note.md', bytes: Buffer.from(content) });
+    const pdf = { path: `Raw/paper${character}file.pdf`, bytes: Buffer.from('pdf') };
+    assert.throws(() => validateReadingFirstPreviewFiles([
+      source(`[source](../Raw/paper${encoded}file.pdf#page=1)`), pdf,
+    ]), { code: 'RF_PREVIEW_LINK_UNRESOLVED' });
+    assert.equal(validateReadingFirstPreviewFiles([
+      source(`[source](../Raw/paper${character}file.pdf#page=1)`), pdf,
+    ]).status, 'passed');
+  });
+}
+
+test('encoded hash in a filename cannot masquerade as a heading separator', () => {
+  assert.throws(() => validateReadingFirstPreviewFiles([
+    { path: 'Wiki/source.md', bytes: Buffer.from('[target](target.md%23Heading)') },
+    { path: 'Wiki/target.md', bytes: Buffer.from('# Heading\n') },
+  ]), { code: 'RF_PREVIEW_LINK_UNRESOLVED' });
+});
+
+test('heading delimiters and literal percent escapes decode only once after the path split', () => {
+  assert.equal(validateReadingFirstPreviewFiles([
+    { path: 'Wiki/source.md', bytes: Buffer.from('[target](target.md#A,%20B%20%23%20C%3F%20%2523)') },
+    { path: 'Wiki/target.md', bytes: Buffer.from('# A, B # C? %23\n') },
+  ]).status, 'passed');
+});
+
 async function fixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'reading-first-preview-'));
   t.after(() => rm(root, { recursive: true, force: true }));

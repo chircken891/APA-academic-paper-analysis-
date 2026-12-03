@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { hostname } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { hostname, tmpdir } from 'node:os';
 import { applyBilingualPublication, inspectBilingualPublicationRecovery } from '../../scripts/v3/phase22-publication.mjs';
 import { fingerprintV3Json } from '../../scripts/v3/semantic-package-validator.mjs';
 import { PHASE22_COMMIT_PATH, readRegisteredCommit } from '../../scripts/v3/phase22-active-version.mjs';
@@ -21,6 +21,7 @@ import { applyReadingFirstFixture, readingFirstPublicationFixture } from './help
 import { reviewedReadingFirstFixture } from './helpers/reading-first-publication-source-fixtures.mjs';
 
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
+const proposalHash = proposal => 'sha256:' + createHash('sha256').update(JSON.stringify(proposal, null, 2) + '\n').digest('hex');
 
 test('same-paper overwrite keeps its exact preimages through queue prepare and publication', async t => {
   const first = await readingFirstPublicationFixture(t, { methodsFirst: true });
@@ -124,6 +125,184 @@ async function approve(f, authorizationId = 'fixture-queue-approval') {
     authorization: { authorization_id: authorizationId, user_reply: f.entries.length === 1 ? '发布' : '全部发布。' } });
   return proposal;
 }
+
+async function toolApprovalFixture(t, count = 1) {
+  const f = await fixture(t, count + 1);
+  f.entries = f.entries.slice(1); // These candidates use the current shared-node policy.
+  const committed = await readingFirstPublicationFixture(t, { vaultRoot: f.vaultRoot,
+    runId: 'prior-tool-approval', generation: 'prior-tool-approval', paperId: 'pap_' + 'd'.repeat(32),
+    title: { en: 'Previously committed study', 'zh-CN': '先前登记的研究' } });
+  assert.equal((await applyBilingualPublication(applyReadingFirstFixture(committed))).status, 'committed');
+  const checkout = fileURLToPath(new URL('../../', import.meta.url));
+  const isolated = await mkdtemp(join(await realpath(tmpdir()), 'apa-publication-tools-'));
+  t.after(() => rm(isolated, { recursive: true, force: true }));
+  await Promise.all(['scripts', 'Schema', 'prompts', 'package.json'].map(path =>
+    cp(join(checkout, path), join(isolated, path), { recursive: true })));
+  await symlink(join(checkout, 'node_modules'), join(isolated, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  // The reviewed source keeps its existing tool bindings. Only the isolated publication dependency changes.
+  const queue = await import(pathToFileURL(join(isolated, 'scripts/v3/reading-first-publication-queue.mjs')).href);
+  const tool = join(isolated, 'scripts/v3/research-map-canvas.mjs');
+  const prepare = () => queue.prepareReadingFirstPublicationQueue({ ...f.options, entries: f.entries });
+  const approveProposal = (proposal, authorization_id = 'isolated-tool-approval') =>
+    queue.approveReadingFirstPublicationQueue({ vaultRoot: f.vaultRoot, proposal, expectedProposalSha256: proposalHash(proposal),
+      authorization: { authorization_id, user_reply: proposal.entries.length > 1 ? '两篇全部发布。' : '发布' } });
+  return { ...f, tool, queue, prepare, approveProposal, support: join(f.vaultRoot, committed.candidate.supportNotes[0].path) };
+}
+
+async function targetPreimages(vaultRoot, ...summaries) {
+  const paths = [...new Set(summaries.flatMap(summary => summary.files.map(row => row.path)))];
+  return Promise.all(paths.map(path => readFile(join(vaultRoot, path)).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  })));
+}
+
+function changedKinds(before, after) {
+  const originals = new Map(before.files.map(row => [row.path, row]));
+  assert.deepEqual(after.files.map(row => row.path), before.files.map(row => row.path));
+  return after.files.filter(row => row.byte_sha256 !== originals.get(row.path).byte_sha256
+    || row.before_sha256 !== originals.get(row.path).before_sha256).map(row => row.kind).sort();
+}
+
+async function checkToolApprovalRefusal(f, approved, preimages, expectedCode, options) {
+  const original = (await readJson(approved.approval_request_paths[0])).proposal.entries[0].original.summary;
+  const approvalBytes = await Promise.all(approved.approval_request_paths.map(path => readFile(path)));
+  const before = await f.queue.readReadingFirstPublicationQueue(f.options);
+  const result = await f.queue.drainReadingFirstPublicationQueue({ ...f.options, ...options });
+  assert.equal(result.status, 'awaiting_reapproval', JSON.stringify(result.error));
+  assert.equal(result.error.code, expectedCode, JSON.stringify(result.error));
+  assert.equal(result.result.business_writes, 0);
+  assert.equal(result.result.registration, undefined);
+  assert.deepEqual(await targetPreimages(f.vaultRoot, original, result.result.summary), preimages);
+  assert.deepEqual(await Promise.all(approved.approval_request_paths.map(path => readFile(path))), approvalBytes);
+  const after = await f.queue.readReadingFirstPublicationQueue(f.options);
+  assert.deepEqual(after.approvals, before.approvals);
+  assert.deepEqual(after.entries.map(({ run, authorization_id, approval_sha256 }) => ({ run, authorization_id, approval_sha256 })),
+    before.entries.map(({ run, authorization_id, approval_sha256 }) => ({ run, authorization_id, approval_sha256 })));
+  assert.deepEqual(after.entries.map(row => row.status), ['awaiting_reapproval', ...before.entries.slice(1).map(row => row.status)]);
+  const attemptFiles = await readdir(dirname(result.result.review_path));
+  assert.ok(!attemptFiles.includes('DERIVED-APPROVAL.json'));
+  assert.ok(!attemptFiles.includes('REGISTRATION.json'));
+  return result;
+}
+
+test('队列拒绝同代次中仅改变 manifest 和 commit 的实际发布工具漂移', async t => {
+  const f = await toolApprovalFixture(t, 2);
+  const { proposal } = await f.prepare();
+  const approval = await f.approveProposal(proposal);
+  const original = proposal.entries[0].original.summary;
+  await appendFile(f.tool, '\n// Synthetic publisher-only change.\n');
+  const current = (await f.prepare()).proposal.entries[0].original.summary;
+  assert.equal(current.previous_generation, original.previous_generation);
+  assert.equal(current.previous_generation, 'prior-tool-approval');
+  assert.deepEqual(changedKinds(original, current), ['commit', 'manifest']);
+  const before = await targetPreimages(f.vaultRoot, original);
+  const blocked = await checkToolApprovalRefusal(f, approval, before, 'RF_ONE_STEP_PUBLICATION_TOOLS_CHANGED');
+  assert.deepEqual(blocked.result.summary.hashes, current.hashes);
+  assert.deepEqual(blocked.error.details.changes, [{ scope: 'publication', path: f.tool,
+    approved: original.publication_tool_bindings.publication.find(row => row.path === f.tool),
+    proposed: current.publication_tool_bindings.publication.find(row => row.path === f.tool) }]);
+  const retry = await f.queue.drainReadingFirstPublicationQueue({ ...f.options,
+    captureSource: () => assert.fail('A queue head requiring approval must not be retried automatically.') });
+  assert.equal(retry.status, 'awaiting_reapproval');
+  assert.deepEqual(await targetPreimages(f.vaultRoot, original), before);
+});
+
+test('队列在展示清单后复查实际发布工具，合法共享页变更也不能覆盖漂移', async t => {
+  const f = await toolApprovalFixture(t);
+  const { proposal } = await f.prepare();
+  const approval = await f.approveProposal(proposal);
+  const original = proposal.entries[0].original.summary;
+  const manual = Buffer.concat([await readFile(f.support), Buffer.from('\nManual edit while viewing the queue inventory.\n')]);
+  // Seed the human edit after approval so the displayed plan is a legitimate same-generation rebase.
+  await writeFile(f.support, manual);
+  let shown, shownDifference;
+  const before = await targetPreimages(f.vaultRoot, original);
+  const blocked = await checkToolApprovalRefusal(f, approval, before, 'RF_ONE_STEP_PUBLICATION_TOOLS_CHANGED', {
+    onPrepared: async summary => {
+      if (summary.requires_reapproval) {
+        shownDifference = summary.approval_difference;
+        return;
+      }
+      assert.equal(summary.derived, true);
+      assert.equal(summary.previous_generation, original.previous_generation);
+      assert.ok(summary.changes.some(row => row.kind === 'support'));
+      shown = summary;
+      await appendFile(f.tool, '\n// Synthetic change after displaying the approved plan.\n');
+    },
+  });
+  assert.ok(shown);
+  assert.deepEqual(shownDifference, { code: blocked.error.code, ...blocked.error.details });
+  assert.match(JSON.stringify(blocked.error.details), /research-map-canvas\.mjs/);
+  assert.deepEqual(changedKinds(shown, blocked.result.summary), ['commit', 'manifest']);
+  assert.deepEqual(await readFile(f.support), manual);
+});
+
+test('同代次共享页合法变基独立于其他论文画布的新登记观察', async t => {
+  const f = await toolApprovalFixture(t);
+  const { proposal } = await f.prepare();
+  const approval = await f.approveProposal(proposal);
+  const original = proposal.entries[0].original.summary;
+  const registered = await readRegisteredCommit(f.options);
+  const mapPath = join(f.vaultRoot, registered.generation.objects.find(row => row.path.endsWith('research-map.en.canvas')).path);
+  const canvas = await readJson(mapPath);
+  canvas.nodes[0].x += 75;
+  const editedCanvas = Buffer.from(JSON.stringify(canvas));
+  await writeFile(mapPath, editedCanvas);
+  const editedNote = Buffer.concat([await readFile(f.support), Buffer.from('\nManual note edit in the same generation.\n')]);
+  await writeFile(f.support, editedNote);
+  const before = await targetPreimages(f.vaultRoot, original);
+  const blocked = await checkToolApprovalRefusal(f, approval, before, 'RF_ONE_STEP_REBASE_SCOPE');
+  assert.equal(blocked.error.details.reason, 'historical_canvas_observations_changed');
+  assert.deepEqual(await readFile(f.support), editedNote);
+  assert.deepEqual(await readFile(mapPath), editedCanvas);
+});
+
+test('队列外直接复用批准时拒绝改用未批准的目标代次', async t => {
+  const f = await toolApprovalFixture(t);
+  const { proposal, proposal_sha256 } = await f.prepare();
+  const approval = await f.approveProposal(proposal);
+  const { original, input: { run, runRoot, resources } } = proposal.entries[0];
+  const approvalBytes = await readFile(approval.approval_request_paths[0]);
+  const before = await targetPreimages(f.vaultRoot, original.summary);
+  const queueBefore = await f.queue.readReadingFirstPublicationQueue(f.options);
+  const binding = { queue_proposal_sha256: proposal_sha256, queue_approval_sha256: queueBefore.entries[0].approval_sha256, approved_position: 1 };
+  const { publishReadingFirstCandidate } =
+    await import(pathToFileURL(join(dirname(f.tool), 'reading-first-publish.mjs')).href);
+  const result = await publishReadingFirstCandidate({ vaultRoot: f.vaultRoot, run, generation: 'different-unapproved-generation', resources,
+    source: await f.options.captureSource({ run, runRoot, vaultRoot: f.vaultRoot }), evidenceMode: 'synthetic',
+    authorization: JSON.parse(approvalBytes).authorization, queuedApproval: { original, binding, count: 1 }, onPrepared() {},
+    onRegistered: () => assert.fail('The changed generation must not acquire a transaction.') });
+  assert.equal(result.status, 'awaiting_reapproval', JSON.stringify(result.error));
+  assert.equal(result.error.code, 'RF_ONE_STEP_QUEUE_GENERATION_CHANGED');
+  assert.equal(result.business_writes, 0);
+  assert.deepEqual(await targetPreimages(f.vaultRoot, original.summary), before);
+  assert.deepEqual(await readFile(approval.approval_request_paths[0]), approvalBytes);
+  assert.deepEqual(await f.queue.readReadingFirstPublicationQueue(f.options), queueBefore);
+  await assert.rejects(lstat(join(f.vaultRoot, '.apa-v3', 'phase22', 'generations', 'different-unapproved-generation')), { code: 'ENOENT' });
+  assert.ok((await readdir(dirname(result.review_path))).every(name => name !== 'DERIVED-APPROVAL.json' && name !== 'REGISTRATION.json'));
+});
+
+for (const drift of [false, true]) test('旧队列提案缺发布工具证据时按精确清单恢复 ' + (drift ? '需重批' : '清单一致'), async t => {
+  const f = await toolApprovalFixture(t);
+  const { proposal } = await f.prepare();
+  const original = proposal.entries[0].original.summary;
+  delete original.publication_tool_bindings;
+  delete original.historical_canvas_overrides;
+  delete original.publication_filesystem_basis;
+  const approval = await f.approveProposal(proposal);
+  if (drift) {
+    await appendFile(f.tool, '\n// Synthetic publisher change with an old approval.\n');
+    const before = await targetPreimages(f.vaultRoot, original);
+    const blocked = await checkToolApprovalRefusal(f, approval, before, 'RF_ONE_STEP_PUBLICATION_TOOL_EVIDENCE_REQUIRED');
+    assert.deepEqual(changedKinds(original, blocked.result.summary), ['commit', 'manifest']);
+  } else {
+    const result = await f.queue.drainReadingFirstPublicationQueue(f.options);
+    assert.equal(result.status, 'complete', JSON.stringify(result.error));
+    assert.equal(result.published[0].approval_record, result.published[0].original_approval_record);
+    assert.deepEqual(result.published[0].hashes, original.hashes);
+  }
+});
 
 test('明确的自然语言发布指令完成队列并保留用户原话', async t => {
   const cases = [

@@ -1032,7 +1032,8 @@ function captureMaintenanceBindings(authority, review) {
   if (inventory.sha256 !== authority.inventory_sha256) fail('P22_MAINTENANCE_INVENTORY_MISMATCH');
   const profile = review.reviewManifest.profile;
   const tools = profile === KNOWLEDGE_ADDITION_PROFILE ? KNOWLEDGE_ADDITION_TOOL_URLS : profile === MAP_REFRESH_PROFILE ? MAP_REFRESH_TOOL_URLS : [
-    ...(profile === NOTE_RELOCATION_PROFILE ? ['./note-relocation.mjs'] : ['./knowledge-merge.mjs', './reading-first-knowledge.mjs']), './phase22-publication.mjs',
+    ...(profile === NOTE_RELOCATION_PROFILE ? ['./note-relocation.mjs'] : ['./knowledge-merge.mjs', './reading-first-knowledge.mjs']),
+    '../lib/obsidian-link.mjs', './phase22-publication.mjs',
   ];
   return { source_bindings: [inventory],
     tool_bindings: tools.map(path => fileBinding(fileURLToPath(new URL(path, import.meta.url)))),

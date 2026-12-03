@@ -4,7 +4,8 @@ import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectApaConfig, resolveApaConfig } from '../lib/apa-config.mjs';
-import { DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, configuredReadingProfile } from '../lib/reading-profiles.mjs';
+import { DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, configuredReadingProfile, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
+import { SOURCE_ONLY_LANGUAGE_HANDOFF } from './reading-language-handoff.mjs';
 import { deriveConfiguredMaxCalls } from './configured-reading.mjs';
 import { assertReadingFirstRegisteredSourcesCurrent } from './reading-first-publication.mjs';
 import { readReadingFirstPublicationQueue } from './reading-first-publication-queue.mjs';
@@ -180,6 +181,7 @@ export async function prepareReadingBatch({ vaultRoot, batchId = 'batch-' + rand
             run_id: runId, run_root: runRoot, snapshot_hash: captured.snapshot_hash, snapshot_fingerprint: captured.fingerprint,
             configuration_fingerprint: inspection.fingerprint, options,
             sources: prepared.scientificInput.sources, source_access: READ_ONLY_SOURCE_ACCESS, source_locations: prepared.source_locations,
+            ...(isContentCompleteReadingProfile(options.instructionProfile) ? { language_handoff: SOURCE_ONLY_LANGUAGE_HANDOFF } : {}),
             ...(input.paperId ? { paper_id: input.paperId } : {}) };
           const bytes = batchRecord(marker);
           writeFileSync(join(runRoot, BATCH_RUN_FILE), bytes, { flag: 'wx' });

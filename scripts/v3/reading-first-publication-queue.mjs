@@ -65,6 +65,21 @@ function entryInput(row) {
     ...(paperOverwrite === undefined ? {} : { paperOverwrite }) };
 }
 
+function validPublicationTools(summary) {
+  const tools = summary.publication_tool_bindings;
+  const filesystem = summary.publication_filesystem_basis;
+  if (tools === undefined) return summary.historical_canvas_overrides === undefined && filesystem === undefined;
+  const validTools = rows => Array.isArray(rows) && rows.length > 0
+    && new Set(rows.map(row => row?.path)).size === rows.length
+    && rows.every(row => isAbsolute(row?.path ?? '') && resolve(row.path) === row.path && digest(row.sha256)
+      && Number.isSafeInteger(row.byte_length) && row.byte_length >= 0);
+  const overrides = summary.historical_canvas_overrides;
+  return tools && validTools(tools.publication) && validTools(tools.runtime)
+    && digest(filesystem?.objects) && filesystem.parents && !Array.isArray(filesystem.parents) && typeof filesystem.parents === 'object'
+    && Object.values(filesystem.parents).every(row => typeof row?.dev === 'string' && typeof row.ino === 'string')
+    && overrides && typeof overrides === 'object' && !Array.isArray(overrides) && Object.values(overrides).every(digest);
+}
+
 function validateProposal(proposal, root) {
   if (proposal?.schema_version !== PROPOSAL || proposal.vault_root !== root
     || !['actual', 'synthetic'].includes(proposal.evidence_mode) || !Array.isArray(proposal.entries) || !proposal.entries.length) {
@@ -79,6 +94,7 @@ function validateProposal(proposal, root) {
       || summary?.run_id !== run || !same(summary.user_corrections ?? [], user_corrections ?? [])
       || !same(summary.paper_overwrite?.request, paperOverwrite)
       || !identifier(summary.generation) || generations.has(summary.generation)
+      || !validPublicationTools(summary)
       || !digest(summary.hashes?.review_hash) || !digest(summary.hashes?.output_inventory_hash)
       || !digest(source?.recipe_fingerprint) || !digest(source?.candidate_fingerprint) || !digest(source?.reading_review_fingerprint)
       || !Array.isArray(summary.files) || !summary.files.length || summary.files.some(row => {

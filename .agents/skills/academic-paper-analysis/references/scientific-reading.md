@@ -1,5 +1,7 @@
 # V3 scientific reading and source review
 
+新建运行冻结 `configured_setup.language_handoff:'source-only-1.0'`。Translation 之前，六科学角色、补缺角色和原文 Writer 只用文章实际原文语言新写分析、知识解释、标题、图注、读图说明及导图标签；禁止提前生成另一语言的对应内容。已有节点名称、别名、路径和原始引文作为身份或来源引用原样保留。只有 Translation 生成另一语言的正文、知识内容及展示文字；后续 Editor 和 Verifier 仅整理、核查已有双语，翻译补写仍交 Translation。已冻结旧绑定沿原合同恢复。
+
 Read for authorized scientific-input, source-review, or reading-quality work in Phase 20 and later V3 packages. This guidance does not authorize a new production route, change a parser/reference contract, or prove independent review, human gold, rendering or publication.
 
 ## Assign the role

@@ -4,6 +4,7 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
+import { assertPresentationTranslationText } from './reading-language-handoff.mjs';
 
 const legacyProfile = 'translation-progress-1.0';
 const structureProfile = 'reading-translation-progress-1.1';
@@ -78,13 +79,22 @@ function boundProgressManifest({ artifactRoot, task, instructionProfile }) {
   if (isContentCompleteReadingProfile(instructionProfile)) {
     if (profile !== structureProfile) fail();
   } else if (manifest && profile !== legacyProfile && !(instructionProfile === undefined && profile === structureProfile)) fail();
-  return { path, manifest };
+  const presentationText = task.translation_context_path === undefined ? undefined
+    : readJson(pathFor(artifactRoot,task.translation_context_path)).translation_context?.presentation_text;
+  return { path, manifest, presentationText };
 }
 
-function checkProgress(manifest, { task, runId, sourceView, nativeOutput, expectedCompleted }) {
+function presentationPairs(source, nativeOutput) {
+  const translated = nativeOutput?.presentation_text ?? {};
+  assertPresentationTranslationText(source, translated, { partial: true });
+  return Object.fromEntries(Object.entries(translated).map(([id, translation]) =>
+    [id, { source_fingerprint: fingerprint(source[id]), translation_fingerprint: fingerprint(translation) }]));
+}
+
+function checkProgress(manifest, { task, runId, sourceView, nativeOutput, expectedCompleted, presentationText }) {
   const source_fingerprint = fingerprint(sourceView);
   const sourceSections = items(sourceView,'sections'), sourceKnowledge = items(sourceView,'knowledge_content');
-  let completed_sections = {}, completed_knowledge = {};
+  let completed_sections = {}, completed_knowledge = {}, completed_presentation_text = {};
   if (manifest) {
     const strict = manifest.profile === structureProfile;
     if (manifest.run_id !== runId || manifest.task_id !== task.task_id || manifest.source_fingerprint !== source_fingerprint || !strict && !nativeOutput) fail();
@@ -94,6 +104,14 @@ function checkProgress(manifest, { task, runId, sourceView, nativeOutput, expect
       for (const [id, value] of Object.entries(stored)) if (JSON.stringify(current[id]) !== JSON.stringify(value)) fail();
     }
     completed_sections = manifest.completed_sections; completed_knowledge = manifest.completed_knowledge;
+    if (presentationText !== undefined) {
+      completed_presentation_text = manifest.completed_presentation_text;
+      if (!completed_presentation_text || typeof completed_presentation_text !== 'object' || Array.isArray(completed_presentation_text)) fail();
+      const translated = nativeOutput?.presentation_text ?? {};
+      const locked = Object.fromEntries(Object.keys(completed_presentation_text).filter(id => Object.hasOwn(translated,id)).map(id => [id, translated[id]]));
+      const current = presentationPairs(presentationText, { presentation_text: locked });
+      for (const [id, value] of Object.entries(completed_presentation_text)) if (JSON.stringify(current[id]) !== JSON.stringify(value)) fail();
+    }
     if (strict) {
       // Unlocked draft fragments can still be corrected by the original task.
       const locked = (key, complete) => (nativeOutput?.[key] ?? []).filter(row => Object.hasOwn(complete, row.id));
@@ -102,25 +120,34 @@ function checkProgress(manifest, { task, runId, sourceView, nativeOutput, expect
   }
   if (expectedCompleted) {
     if (source_fingerprint !== expectedCompleted.source_fingerprint) fail();
-    for (const [oldRows,newRows] of [[expectedCompleted.completed_sections,completed_sections],[expectedCompleted.completed_knowledge,completed_knowledge]])
+    for (const [oldRows,newRows] of [[expectedCompleted.completed_sections,completed_sections],[expectedCompleted.completed_knowledge,completed_knowledge],
+      [expectedCompleted.completed_presentation_text,completed_presentation_text]])
       for (const [id,value] of Object.entries(oldRows ?? {})) if (JSON.stringify(newRows[id]) !== JSON.stringify(value)) fail();
   }
   return { source_fingerprint, progress_fingerprint:manifest ? fingerprint(manifest) : null, completed_sections, completed_knowledge,
-    remaining_sections:[...sourceSections.keys()].filter(id=>!Object.hasOwn(completed_sections,id)), remaining_knowledge:[...sourceKnowledge.keys()].filter(id=>!Object.hasOwn(completed_knowledge,id)) };
+    remaining_sections:[...sourceSections.keys()].filter(id=>!Object.hasOwn(completed_sections,id)), remaining_knowledge:[...sourceKnowledge.keys()].filter(id=>!Object.hasOwn(completed_knowledge,id)),
+    ...(presentationText === undefined ? {} : { completed_presentation_text,
+      remaining_presentation_text: Object.keys(presentationText).filter(id=>!Object.hasOwn(completed_presentation_text,id)) }) };
 }
 
 export function checkTranslationProgress(options = {}) {
-  const { manifest } = boundProgressManifest(options);
-  return checkProgress(manifest, options);
+  const { manifest, presentationText } = boundProgressManifest(options);
+  return checkProgress(manifest, { ...options, presentationText });
 }
 
-export function writeTranslationProgress({ artifactRoot, task, runId, sourceView, nativeOutput, instructionProfile } = {}) {
+export function prepareTranslationProgressUpdate({ artifactRoot, task, runId, sourceView, nativeOutput, instructionProfile } = {}) {
   const options = { artifactRoot, task, runId, sourceView, nativeOutput, instructionProfile };
-  const { path, manifest: saved } = boundProgressManifest(options);
-  checkProgress(saved, options);
+  const { path, manifest: saved, presentationText } = boundProgressManifest(options);
+  checkProgress(saved, { ...options, presentationText });
   const profile = saved?.profile ?? legacyProfile;
   if (profile === structureProfile) assertTranslationStructure(sourceView, nativeOutput, { partial: true });
-  const manifest = {profile, run_id:runId, task_id:task.task_id, source_fingerprint:fingerprint(sourceView), completed_sections:pairs(sourceView,nativeOutput,'sections'), completed_knowledge:pairs(sourceView,nativeOutput,'knowledge_content')};
+  const manifest = {profile, run_id:runId, task_id:task.task_id, source_fingerprint:fingerprint(sourceView), completed_sections:pairs(sourceView,nativeOutput,'sections'), completed_knowledge:pairs(sourceView,nativeOutput,'knowledge_content'),
+    ...(presentationText === undefined ? {} : { completed_presentation_text: presentationPairs(presentationText,nativeOutput) })};
+  return { path, manifest, progress: checkProgress(manifest, { ...options, presentationText }) };
+}
+
+export function writeTranslationProgress(options = {}) {
+  const { path, manifest } = prepareTranslationProgressUpdate(options);
   writeJson(path, manifest);
   return checkTranslationProgress(options);
 }
@@ -134,10 +161,13 @@ export function evaluateTranslationContinuation({ progress, previousProgress, pr
     || kind === 'host_confirmed' && (typeof stopReason.source_reference !== 'string' || !stopReason.source_reference.trim())) {
     throw new Error('READING_TRANSLATION_STOP_REASON_INVALID');
   }
-  const count = value => Object.keys(value?.completed_sections ?? {}).length + Object.keys(value?.completed_knowledge ?? {}).length;
+  const count = value => Object.keys(value?.completed_sections ?? {}).length + Object.keys(value?.completed_knowledge ?? {}).length
+    + Object.keys(value?.completed_presentation_text ?? {}).length;
   const result = { reason_kind:kind, completed_sections:progress.completed_sections, completed_knowledge:progress.completed_knowledge,
-    remaining_sections:progress.remaining_sections, remaining_knowledge:progress.remaining_knowledge };
-  if (!progress.remaining_sections.length && !progress.remaining_knowledge.length) return { ...result, action:'complete', unknown_zero_progress_retry:false };
+    remaining_sections:progress.remaining_sections, remaining_knowledge:progress.remaining_knowledge,
+    ...(progress.remaining_presentation_text === undefined ? {} : {
+      completed_presentation_text: progress.completed_presentation_text, remaining_presentation_text: progress.remaining_presentation_text }) };
+  if (!progress.remaining_sections.length && !progress.remaining_knowledge.length && !progress.remaining_presentation_text?.length) return { ...result, action:'complete', unknown_zero_progress_retry:false };
   const unexplained = kind === 'unknown' && count(progress) <= count(previousProgress);
   if (unexplained && priorUnknownZeroProgress > 0) return { ...result, action:'reconcile', code:'READING_TRANSLATION_ZERO_PROGRESS', unknown_zero_progress_retry:false };
   return { ...result, action:'continue', unknown_zero_progress_retry:unexplained };
@@ -154,14 +184,17 @@ export function prepareTranslationInputs({artifactRoot,task,runId,payload,instru
   };
   const source_view_ref = ref('source_view_path',source_view), translation_context_ref = ref('translation_context_path',context);
   const progressPath = pathFor(artifactRoot, task.progress_path);
+  const localizedCatalogue = context.translation_context?.presentation_text !== undefined;
   if (isContentCompleteReadingProfile(instructionProfile) && !existsSync(progressPath)) {
     writeJson(progressPath, { profile: structureProfile, run_id: runId, task_id: task.task_id, source_fingerprint: fingerprint(source_view),
-      completed_sections: {}, completed_knowledge: {} }, { flag: 'wx' });
+      completed_sections: {}, completed_knowledge: {}, ...(localizedCatalogue ? { completed_presentation_text: {} } : {}) }, { flag: 'wx' });
   }
   const nativePath = pathFor(artifactRoot,task.native_path);
   const nativeOutput = existsSync(nativePath) ? readJson(nativePath) : undefined;
   const progress = checkTranslationProgress({artifactRoot,task,runId,sourceView:source_view,nativeOutput,instructionProfile});
-  return {instructionPayload:{language,source_view_ref,translation_context_ref,progress_path:progressPath,progress_checkpoint:{artifact_root:resolve(artifactRoot),run_id:runId,task_id:task.task_id,source_path:task.source_view_path,native_path:task.native_path,progress_path:task.progress_path},remaining_sections:progress.remaining_sections,remaining_knowledge:progress.remaining_knowledge},progress};
+  return {instructionPayload:{language,source_view_ref,translation_context_ref,progress_path:progressPath,progress_checkpoint:{artifact_root:resolve(artifactRoot),run_id:runId,task_id:task.task_id,source_path:task.source_view_path,native_path:task.native_path,progress_path:task.progress_path,
+    ...(localizedCatalogue ? { context_path: task.translation_context_path } : {})},remaining_sections:progress.remaining_sections,remaining_knowledge:progress.remaining_knowledge,
+    ...(localizedCatalogue ? { remaining_presentation_text: progress.remaining_presentation_text } : {})},progress};
 }
 
 export function verifyTranslationInputReferences(input) {
@@ -181,9 +214,9 @@ export function validateTranslationInputPayload(input, payload) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [command, artifactRoot, runId, taskId, sourcePath, nativePath, progressPath] = process.argv.slice(2);
-  if (command !== 'checkpoint' || !progressPath) throw new Error('Usage: checkpoint <artifactRoot> <runId> <taskId> <sourcePath> <nativePath> <progressPath>');
-  const task = {task_id:taskId,progress_path:progressPath};
+  const [command, artifactRoot, runId, taskId, sourcePath, nativePath, progressPath, contextPath] = process.argv.slice(2);
+  if (command !== 'checkpoint' || !progressPath) throw new Error('Usage: checkpoint <artifactRoot> <runId> <taskId> <sourcePath> <nativePath> <progressPath> [contextPath]');
+  const task = {task_id:taskId,progress_path:progressPath,...(contextPath ? { translation_context_path:contextPath } : {})};
   const result = writeTranslationProgress({artifactRoot,task,runId,sourceView:readJson(pathFor(artifactRoot,sourcePath)),nativeOutput:readJson(pathFor(artifactRoot,nativePath))});
   process.stdout.write(JSON.stringify(result) + '\n');
 }

@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join, posix, resolve } from 'node:path';
 import YAML from 'yaml';
 import MarkdownIt from 'markdown-it';
+import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
 import { freezePhase22Value } from './phase22-freeze.mjs';
 import { assertActiveGeneration, assertActiveIndexContract, assertRegisteredCommit, INDEX_READING_FIRST_PROFILE,
@@ -30,7 +31,7 @@ const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex'
 const json = value => Buffer.from(JSON.stringify(value) + '\n');
 const decode = bytes => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 const pathKey = path => path.normalize('NFC').toLowerCase();
-const encodePath = value => value.split('/').map(part => encodeURIComponent(part).replaceAll('(', '%28').replaceAll(')', '%29')).join('/');
+const encodePath = value => value.split('/').map(encodeObsidianLinkComponent).join('/');
 
 function read(root, path, optional = false) {
   if (normalizeIndexPath(path) !== path) fail('P22_KNOWLEDGE_MERGE_PATH_INVALID', { path });
@@ -43,7 +44,7 @@ function read(root, path, optional = false) {
 }
 
 function toolHashes() {
-  return Object.fromEntries(['./knowledge-merge.mjs', './reading-first-knowledge.mjs', './phase22-active-version.mjs', './phase22-publication.mjs', './phase22-review.mjs',
+  return Object.fromEntries(['./knowledge-merge.mjs', '../lib/obsidian-link.mjs', './reading-first-knowledge.mjs', './phase22-active-version.mjs', './phase22-publication.mjs', './phase22-review.mjs',
     './phase22-search.mjs', './reading-first-index.mjs', './phase22-managed-markdown.mjs', '../../Schema/phase22/review-manifest.schema.json',
     '../../Schema/phase22/active-index.schema.json', '../../Schema/phase22/reading-first-publication.schema.json',
     '../../Schema/phase22/publication-transaction.schema.json'].map(path => [path, sha(readFileSync(new URL(path, import.meta.url)))]));
@@ -192,7 +193,7 @@ function rewriteLinks(text, path, mapping, activePaths, anchorOverrides, anchors
       let anchor;
       try { anchor = localAnchors.get(decodeURIComponent(value.slice(1))); } catch { return raw; }
       if (!anchor) return raw;
-      const href = '#' + (wiki ? anchor : encodeURIComponent(anchor));
+      const href = '#' + (wiki ? anchor : encodeObsidianLinkComponent(anchor));
       return angle ? '<' + href + '>' : href;
     }
     if (!value || /^[?#/]|^[a-z][a-z0-9+.-]*:/i.test(value)) return raw;
@@ -204,7 +205,7 @@ function rewriteLinks(text, path, mapping, activePaths, anchorOverrides, anchors
     if (!replacement) return raw;
     const wanted = anchorOverrides.get(old)?.get(anchor) ?? anchor;
     if (wanted && !anchors.get(replacement).has(wanted)) fail('P22_KNOWLEDGE_MERGE_ANCHOR_MISSING', { path, old, replacement, anchor: wanted });
-    const fragment = wanted === anchor ? suffix : suffix.slice(0, suffix.indexOf('#') + 1) + (wiki ? wanted : encodeURIComponent(wanted));
+    const fragment = wanted === anchor ? suffix : suffix.slice(0, suffix.indexOf('#') + 1) + (wiki ? wanted : encodeObsidianLinkComponent(wanted));
     const newPath = wiki ? (decoded.endsWith('.md') ? replacement : replacement.slice(0, -3))
       : encodePath(posix.relative(posix.dirname(path), replacement));
     return angle ? '<' + newPath + fragment + '>' : newPath + fragment;

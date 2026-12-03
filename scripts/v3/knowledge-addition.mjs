@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join, posix, resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
+import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit } from './phase22-active-version.mjs';
 import { createPhase22ContractValidator } from './phase22-contract-loader.mjs';
 import { buildBilingualIndex } from './phase22-search.mjs';
@@ -12,7 +13,7 @@ import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
 
 export const KNOWLEDGE_ADDITION_PROFILE = 'phase22-knowledge-addition-1.0';
 export const KNOWLEDGE_ADDITION_TOOL_URLS = Object.freeze([
-  './knowledge-addition.mjs', './reading-first-knowledge.mjs', './reading-first-knowledge-registry.mjs',
+  './knowledge-addition.mjs', '../lib/obsidian-link.mjs', './reading-first-knowledge.mjs', './reading-first-knowledge-registry.mjs',
   './reading-first-index.mjs', './phase22-active-version.mjs', './phase22-search.mjs', './phase22-managed-markdown.mjs',
   './phase22-contract-loader.mjs', './maintenance-publication.mjs', './phase22-review.mjs', './phase22-publication.mjs',
   '../../Schema/phase22/reading-first-publication.schema.json', '../../Schema/phase22/review-manifest.schema.json',
@@ -37,7 +38,7 @@ const localized = (value, valid) => keys(value, languages) && languages.every(la
 const toolHashes = () => Object.fromEntries(KNOWLEDGE_ADDITION_TOOL_URLS.map(path => [new URL(path).pathname.split('/').at(-1), sha(readFileSync(new URL(path)))]));
 const inventoryStamp = rows => rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) }));
 const stamp = review => hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes });
-const href = (from, to) => posix.relative(posix.dirname(from), to).split('/').map(part => encodeURIComponent(part).replaceAll('(', '%28').replaceAll(')', '%29')).join('/');
+const href = (from, to) => posix.relative(posix.dirname(from), to).split('/').map(encodeObsidianLinkComponent).join('/');
 
 function list(value, valid) {
   return Array.isArray(value) && value.every(valid);
@@ -212,7 +213,7 @@ export async function buildKnowledgeAdditionReview({ vaultRoot, runId, generatio
     additions.push(entry);
     nodes.push({ path: note.path, candidate_index: spec.candidate_index, applications: spec.applications });
     for (const language of languages) {
-      const anchor = encodeURIComponent(language === 'en' ? 'English' : '中文');
+      const anchor = encodeObsidianLinkComponent(language === 'en' ? 'English' : '中文');
       addIndexLink(notes[language], spec.index_lines[language], item.title[language], `${href(notes[language].path, note.path)}#${anchor}`);
     }
   }

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, lstatSync, realpathSync } from 'node:fs';
 import { resolve, join, posix } from 'node:path';
+import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
 import { readRegisteredCommit, assertRegisteredCommit, assertActiveGeneration, phase22GenerationPaths } from './phase22-active-version.mjs';
 import { inspectManagedNote } from './phase22-managed-markdown.mjs';
@@ -37,7 +38,7 @@ function bytesAt(root, path, missing = false) {
   return readFileSync(cursor);
 }
 function toolHashes() {
-  return Object.fromEntries(['./note-relocation.mjs', './phase22-review.mjs', './phase22-publication.mjs',
+  return Object.fromEntries(['./note-relocation.mjs', '../lib/obsidian-link.mjs', './phase22-review.mjs', './phase22-publication.mjs',
     './phase22-active-version.mjs', './phase22-search.mjs', './reading-first-index.mjs', './phase22-managed-markdown.mjs',
     '../../Schema/phase22/review-manifest.schema.json', '../../Schema/phase22/reading-first-publication.schema.json']
     .map(path => [path, sha(readFileSync(new URL(path, import.meta.url)))]));
@@ -66,8 +67,7 @@ function relocateLinks(text, from, to, mapping, wikiDestination) {
     const absolute = posix.normalize(posix.join(posix.dirname(from), decoded));
     const target = mapping.get(absolute) ?? absolute;
     if (target === absolute && posix.dirname(from) === posix.dirname(to)) return raw;
-    const relative = posix.relative(posix.dirname(to), target).split('/').map(part => encodeURIComponent(part)
-      .replaceAll('(', '%28').replaceAll(')', '%29')).join('/') + suffix;
+    const relative = posix.relative(posix.dirname(to), target).split('/').map(encodeObsidianLinkComponent).join('/') + suffix;
     return angle ? '<' + relative + '>' : relative;
   };
   let result = text.replace(/(\]\()(<[^>\r\n]+>|[^\s)]+)(?=[\s)])/g, (_, prefix, target) => prefix + href(target));

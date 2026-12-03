@@ -9,6 +9,7 @@ const SNAPSHOT_PROFILE = 'reading-runtime-snapshot-1.0';
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = (code, details) => { throw Object.assign(new Error(code), { code, ...(details ? { details } : {}) }); };
 const cliPath = 'scripts/v3/reading-session-cli.mjs';
+export const READING_CLI_COMPACTION_ACK_PROFILE = 'explicit-boundary-ack-1.0';
 
 async function verifyBootstrapFiles(manifest, repoRoot) {
   const { fingerprint, ...body } = manifest;
@@ -124,12 +125,25 @@ async function inputBytes(path) {
 }
 async function run() {
   const [command,...args]=process.argv.slice(2); const options={};
-  for (let i=0;i<args.length;i+=2) { if (!args[i]?.startsWith('--') || args[i+1] === undefined) throw new Error('READING_CLI_ARGUMENT_INVALID'); options[args[i].slice(2)]=args[i+1]; }
+  for (let i=0;i<args.length;i+=2) {
+    if (!args[i]?.startsWith('--') || args[i+1] === undefined) fail('READING_CLI_ARGUMENT_INVALID');
+    const name = args[i].slice(2);
+    if (name === 'ack-compaction-boundary' && Object.hasOwn(options, name)) fail('READING_CLI_ARGUMENT_INVALID');
+    options[name] = args[i+1];
+  }
+  const ackCompactionBoundary = options['ack-compaction-boundary'];
+  if (ackCompactionBoundary !== undefined) {
+    if (!['resume', 'next'].includes(command)) fail('READING_CLI_COMPACTION_ACK_COMMAND_INVALID');
+    const { COMPACTION_BOUNDARIES } = await import('./reading-compaction.mjs');
+    if (!COMPACTION_BOUNDARIES.includes(ackCompactionBoundary)) fail('READING_CLI_COMPACTION_ACK_MISMATCH');
+  }
   // Check before opening a session: a dispatch intent persisted without an export target has no exit.
   if (['create','resume','next'].includes(command) && !options['export-dir']) throw new Error('READING_CLI_EXPORT_DIRECTORY_REQUIRED');
   const inspection=['inspect-candidate','inspect-continuation'].includes(command);
   if (inspection && options['runtime-input']) throw new Error('READING_CLI_READ_ONLY');
-  if (!['create','resume','next','event','inspect-candidate','inspect-continuation'].includes(command)) fail('READING_CLI_COMMAND_INVALID');
+  if (!['create','resume','next','event','inspect-candidate','inspect-continuation','execute-external'].includes(command)) fail('READING_CLI_COMMAND_INVALID');
+  if (command === 'execute-external' && (!options['run-root'] || !options['action-id']
+    || Object.keys(options).some(key => !['run-root', 'action-id', 'runtime-input'].includes(key)))) fail('READING_CLI_EXTERNAL_INPUT_INVALID');
   const bytes = command === 'create' ? await inputBytes(options.input) : null;
   const input = bytes && JSON.parse(bytes.toString('utf8'));
   const execution = command === 'create'
@@ -149,6 +163,11 @@ async function run() {
       verifyReadingRuntimeSnapshot(execution);
     }
     if (resolve(execution.manifest.repo_root) !== CODE_ROOT) {
+      if (ackCompactionBoundary !== undefined) {
+        await verifyBootstrapFiles(execution.manifest, execution.repoRoot).catch(error => addSnapshotDiagnostic(error, execution.manifest.code_root));
+        const snapshotCli = await import(pathToFileURL(join(execution.manifest.repo_root, cliPath)).href);
+        if (snapshotCli.READING_CLI_COMPACTION_ACK_PROFILE !== READING_CLI_COMPACTION_ACK_PROFILE) fail('READING_CLI_COMPACTION_ACK_REBIND_REQUIRED');
+      }
       const snapshotInput = execution.instructionProfile !== undefined && input.instructionProfile === undefined
         ? Buffer.from(JSON.stringify({ ...input, instructionProfile: execution.instructionProfile })) : bytes;
       await launchSnapshot({ execution, command, options, bytes: snapshotInput });
@@ -201,21 +220,32 @@ async function launchSnapshot({ execution, command, options, bytes }) {
 async function executeCommand({ command, options, input, execution, inspection }) {
   const { readReadingRuntimeTerminal, registerReadingRuntimeCleanupFiles } = execution ? await import('./reading-runtime-cleanup.mjs') : {};
   if (execution && await readReadingRuntimeTerminal(execution)) fail('READING_SESSION_TERMINATED');
-  const { assertReadingSessionOutputPath, createReadingSession, resumeReadingSession, nextReadingAction, recordReadingEvent } = await import('./reading-session.mjs');
+  const { assertReadingSessionOutputPath, createReadingSession, resumeReadingSession, nextReadingAction, recordReadingEvent, executeReadingExternalAction } = await import('./reading-session.mjs');
   const { capturedHostEvidence, normalizeHostReceipt } = await import('./reading-host-evidence.mjs');
   const executionContext = execution && { ...execution, consumerHeld: true };
+  const ackCompactionBoundary = options['ack-compaction-boundary'];
   let session;
   if (command === 'create') session=await createReadingSession(input, executionContext);
-  else session=await resumeReadingSession({runRoot:options['run-root'],readOnly:inspection}, executionContext);
+  else {
+    try {
+      session = await resumeReadingSession({ runRoot: options['run-root'], readOnly: inspection || ackCompactionBoundary !== undefined }, executionContext);
+    } catch (error) {
+      if (ackCompactionBoundary !== undefined && error.code === 'READING_SESSION_HANDOFF_RECONCILIATION_REQUIRED') fail('READING_CLI_COMPACTION_ACK_MISMATCH');
+      throw error;
+    }
+  }
   if (!inspection && options['export-dir']) assertReadingSessionOutputPath(session, options['export-dir']);
   const registerHostFile = path => execution && registerReadingRuntimeCleanupFiles({ ...execution, files: [{ path, kind: 'host' }] });
+  let runtimeEvent;
   if (options['runtime-input']) {
-    const runtimeEvent = JSON.parse((await inputBytes(options['runtime-input'])).toString('utf8'));
+    runtimeEvent = JSON.parse((await inputBytes(options['runtime-input'])).toString('utf8'));
     if (runtimeEvent.kind !== 'runtime-evidence') throw new Error('READING_CLI_RUNTIME_INPUT_INVALID');
-    await recordReadingEvent(session,runtimeEvent);
+    if (ackCompactionBoundary === undefined) await recordReadingEvent(session,runtimeEvent);
   }
   let result;
-  if (inspection) {
+  if (command === 'execute-external') {
+    result = await executeReadingExternalAction(session, { actionId: options['action-id'] });
+  } else if (inspection) {
     result=await recordReadingEvent(session,{kind:command,...(options.revision ? {revision:Number(options.revision)} : {})});
   } else if (command === 'event') {
     const event=JSON.parse((await inputBytes(options.input)).toString('utf8'));
@@ -237,7 +267,7 @@ async function executeCommand({ command, options, input, execution, inspection }
     if (event.observation && (options['raw-result'] || options.source)) event.observation=normalizeHostReceipt(event.observation,{strict:true});
     result=await recordReadingEvent(session,event);
   } else {
-    result=await nextReadingAction(session);
+    result = await nextReadingAction(session, { ackCompactionBoundary, runtimeEvent });
     if (result.action === 'dispatch') {
       const path=await exportReadingAction(options['export-dir'],result); await registerHostFile(path); result={...result,export_path:path};
     }

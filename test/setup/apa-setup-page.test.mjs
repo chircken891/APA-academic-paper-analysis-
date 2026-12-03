@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { renderApaSetupPage } from '../../scripts/setup/apa-setup-page.mjs';
+import { APA_MANAGED_OPENCODE_GO } from '../../scripts/lib/apa-api-credential.mjs';
 import { collectModelSet, configDifferences, copySetupPayload, createOperation, createSetupNavigator, createSetupResults, describeChanges, describeValue, fieldValue, flattenConfig, groupCurrent, modelGroupSummary, modelGroups, mountApaSetup, serializePayload, setupPages, unknownConfigKeys } from '../../Templates/apa-setup/page.js';
 import { loadApaConfig, applyApaConfigOperation, exportApaConfig, inspectApaConfig } from '../../scripts/lib/apa-config.mjs';
 import { fields, readinessMessages } from '../../Templates/apa-setup/page.js';
@@ -575,10 +576,15 @@ test('a group choice writes the same model to every key in the group', () => {
   assert.throws(() => collectModelSet({ config: {}, groupSelections: { writing: { mode: '' } } }), /原文写作/);
 });
 
-test('group and individual selection of the same key is refused', () => {
+test('individual choices override group values before computing changes', () => {
   const choice = { mode: 'follow-main' };
-  assert.throws(() => collectModelSet({ config: {}, groupSelections: { presentation: choice }, roleSelections: { 'models.roles.translation': choice } }), /翻译.*translation.*二选一/);
-  assert.throws(() => collectModelSet({ config: {}, groupSelections: { judgment: choice }, roleSelections: { 'models.overrides.evidence': choice } }), /证据梳理.*evidence.*二选一/);
+  const verifier = { mode: 'explicit', model: 'think-model', reasoning_effort: 'high' };
+  const set = collectModelSet({
+    config: { models: { roles: { 'independent-verifier': verifier } } },
+    groupSelections: { judgment: choice },
+    roleSelections: { 'models.roles.independent-verifier': { mode: 'explicit', model: 'think-model', effort: 'high' } }
+  });
+  assert.deepEqual(set, { 'models.overrides.evidence': choice, 'models.overrides.integration': choice });
   assert.deepEqual(Object.keys(collectModelSet({ config: {}, groupSelections: { analysis: choice }, roleSelections: { 'models.overrides.methods': choice } })).sort(), ['models.overrides.methods', 'models.science']);
 });
 
@@ -659,16 +665,146 @@ test('importing an old backup without translation neither lists it nor clears an
   assert.equal(mountFake({ models: current.models }).named('models.roles.translation-model').value, 'think-model');
 });
 
-test('the page collects a group choice through its own preview and refuses a doubly chosen role', async () => {
+test('the page previews individual overrides regardless of selection order', async () => {
   const page = mountFake({});
   page.choose('group-presentation', { model: 'think-model', effort: 'high' });
   const result = await page.preview();
   const expected = { mode: 'explicit', model: 'think-model', reasoning_effort: 'high' };
   assert.deepEqual(result.set, { 'models.roles.reading-editor': expected, 'models.roles.translation': expected });
   page.choose('models.roles.translation', { mode: 'follow-main' });
-  const conflict = await page.preview();
-  assert.equal(conflict.set, null);
-  assert.match(conflict.message, /翻译.*二选一/);
+  const overrides = { 'models.roles.reading-editor': expected, 'models.roles.translation': { mode: 'follow-main' } };
+  assert.deepEqual((await page.preview()).set, overrides);
+  const reversed = mountFake({});
+  reversed.choose('models.roles.translation', { mode: 'follow-main' });
+  reversed.choose('group-presentation', { model: 'think-model', effort: 'high' });
+  assert.deepEqual((await reversed.preview()).set, overrides);
+});
+
+test('API role choices come from the detected catalog and use a managed reference without a credential field', async () => {
+  const htmlData = html => JSON.parse(html.match(/<script id="apa-setup-data" type="application\/json">([^<]+)/)[1]);
+  const baseline = htmlData(renderApaSetupPage({ snapshot }));
+  assert.equal(baseline.setupDefaults.externalApi, undefined);
+  const externalApiCapabilities = {
+    provider: 'opencode-go',
+    accountCatalogConfirmed: true,
+    models: [
+      { id: 'deepseek-v4.1-flash', efforts: [{ value: 'high', status: 'observed' }, { value: 'max', status: 'declared' }] },
+      { id: 'plain-chat-model', efforts: [], imageInput: false, reasoningSupported: true },
+      { id: 'another-chat-model', efforts: [{ value: 'low', status: 'declared' }, { value: 'medium', status: 'declared' }], imageInput: true, reasoningSupported: true }
+    ]
+  };
+  const { setupDefaults } = htmlData(renderApaSetupPage({ snapshot, externalApiCapabilities }));
+  assert.deepEqual(setupDefaults.externalApi.models, externalApiCapabilities.models);
+  assert.equal(setupDefaults.externalApi.credential_env, APA_MANAGED_OPENCODE_GO);
+  setupDefaults.externalApi.roleLimits = { results: '结果与图表需要原页读图工具。', translation: '翻译需要分段进度工具。' };
+  const page = mountFake({}, hostProfile, setupDefaults);
+  assert.equal(page.named('models.query-api-model'), undefined);
+  const prefix = 'models.roles.translation';
+  const translationField = page.named(`${prefix}-mode`).parent.parent;
+  const hint = translationField.children.find(node => node.textContent.includes('翻译需要分段进度工具'));
+  assert.equal(hint.hidden, true);
+  const groupGrid = page.fieldset('关键判断').parent;
+  assert.deepEqual(groupGrid.children.map(node => node.tag), ['fieldset', 'fieldset', 'fieldset', 'fieldset']);
+  const analysisHint = page.fieldset('专项分析').children.find(node => node.textContent.includes('结果与图表需要原页读图工具'));
+  assert.equal(analysisHint.hidden, true);
+  page.choose('group-analysis', { mode: 'external-api' });
+  assert.equal(analysisHint.hidden, false);
+  delete setupDefaults.externalApi.roleLimits.results;
+  const analysisModel = page.named('group-analysis-api-model');
+  analysisModel.value = 'plain-chat-model';
+  analysisModel.dispatchEvent(new Event('change'));
+  assert.match(analysisHint.textContent, /需要可接收图像的模型/);
+  analysisModel.value = 'another-chat-model';
+  analysisModel.dispatchEvent(new Event('change'));
+  assert.equal(analysisHint.hidden, true);
+  const analysisToggle = page.named('group-analysis-mode').parent.parent.children[0].children[0].children[0];
+  analysisToggle.checked = false;
+  analysisToggle.dispatchEvent(new Event('change'));
+  assert.equal(analysisHint.hidden, true);
+  page.choose(prefix, { mode: 'external-api' });
+  assert.equal(hint.hidden, false);
+  const model = page.named(`${prefix}-api-model`);
+  const effort = page.named(`${prefix}-api-effort`);
+  assert.ok(page.named(`${prefix}-mode`).children.some(node => node.textContent === '通过 API 执行'));
+  assert.equal(page.named(`${prefix}-credential-env`), undefined);
+  assert.equal(model.value, '');
+  assert.equal(effort.value, '');
+  assert.deepEqual(model.children.map(node => node.value), ['', 'deepseek-v4.1-flash', 'plain-chat-model', 'another-chat-model']);
+  assert.equal(effort.parent.hidden, true);
+  assert.deepEqual(effort.children.map(node => node.value), ['']);
+  model.value = 'deepseek-v4.1-flash';
+  model.dispatchEvent(new Event('change'));
+  assert.deepEqual(effort.children.map(node => node.value), ['', 'high', 'max']);
+  assert.match(effort.children[1].textContent, /已实测/);
+  assert.match(effort.children[2].textContent, /接口声明/);
+  effort.value = 'max';
+  assert.deepEqual((await page.preview()).set[prefix], {
+    mode: 'external-api', provider: 'opencode-go', model: model.value, reasoning_effort: 'max', credential_env: APA_MANAGED_OPENCODE_GO,
+    capabilities: { efforts: ['high', 'max'], reasoning_supported: true }
+  });
+  model.value = 'another-chat-model';
+  model.dispatchEvent(new Event('change'));
+  assert.deepEqual(effort.children.map(node => node.value), ['', 'low', 'medium']);
+  assert.equal(effort.value, '');
+  model.value = 'plain-chat-model';
+  model.dispatchEvent(new Event('change'));
+  assert.equal(effort.parent.hidden, true);
+  assert.deepEqual((await page.preview()).set[prefix], {
+    mode: 'external-api', provider: 'opencode-go', model: model.value, credential_env: APA_MANAGED_OPENCODE_GO,
+    capabilities: { efforts: [], reasoning_supported: true, image_input: false }
+  });
+  page.choose(prefix, { mode: 'follow-main' });
+  assert.equal(hint.hidden, true);
+
+  const imported = { schema_version: 'apa-config-export-1.0', answers: {
+    schema_version: 'apa-local-config-1.0',
+    models: { roles: { 'english-writer': {
+      mode: 'external-api', provider: 'opencode-go', model: 'plain-chat-model', credential_env: APA_MANAGED_OPENCODE_GO,
+      capabilities: { efforts: [], reasoning_supported: true, image_input: false }
+    } } }
+  } };
+  const input = page.document.getElementById('import-file');
+  input.files = [{ text: async () => JSON.stringify(imported) }];
+  input.dispatchEvent(new Event('change'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.named('models.roles.english-writer-api-model').value, 'plain-chat-model');
+  assert.deepEqual(page.document.querySelectorAll('[name="import-change"]').map(entry => entry.dataset.key), ['models.roles.english-writer']);
+});
+
+test('a maintenance page retains saved API choices and their references without reopening catalog options', async () => {
+  const savedChoice = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'max', credential_env: 'APA_TEST_GO_KEY' };
+  const saved = { ...snapshot, config: { ...config, models: { roles: { translation: savedChoice } } } };
+  const html = renderApaSetupPage({ snapshot: saved });
+  const { setupDefaults } = JSON.parse(html.match(/<script id="apa-setup-data" type="application\/json">([^<]+)/)[1]);
+  assert.deepEqual(setupDefaults.externalApi.models, []);
+  assert.equal(setupDefaults.externalApi.credential_env, undefined);
+  const page = mountFake(saved.config, hostProfile, setupDefaults);
+  assert.equal(page.named('models.roles.english-writer-api-model'), undefined);
+  assert.equal(page.named('models.roles.translation-api-model').value, savedChoice.model);
+  assert.equal(page.named('models.roles.translation-api-effort').value, savedChoice.reasoning_effort);
+  assert.equal(page.named('models.roles.translation-credential-env'), undefined);
+  assert.equal(describeValue(savedChoice, 'models.roles.translation'), '通过 API 执行 · deepseek-v4.1-flash · max');
+  const otherModel = { mode: 'external-api', provider: 'opencode-go', model: 'plain-chat-model', credential_env: APA_MANAGED_OPENCODE_GO,
+    capabilities: { efforts: [], reasoning_supported: false } };
+  const imported = { schema_version: 'apa-config-export-1.0', answers: { ...saved.config, models: { roles: {
+    translation: savedChoice, 'english-writer': savedChoice, 'chinese-writer': otherModel
+  } } } };
+  const input = page.document.getElementById('import-file');
+  input.files = [{ text: async () => JSON.stringify(imported) }];
+  input.dispatchEvent(new Event('change'));
+  await new Promise(resolve => setImmediate(resolve));
+  const offered = page.document.querySelectorAll('[name="import-change"]');
+  assert.deepEqual(offered.map(entry => entry.dataset.key), ['models.roles.english-writer', 'models.roles.chinese-writer']);
+  assert.deepEqual(JSON.parse(offered[0].dataset.value), savedChoice);
+  assert.deepEqual(JSON.parse(offered[1].dataset.value), otherModel);
+  assert.deepEqual(collectModelSet({
+    config: saved.config,
+    externalApi: { ...setupDefaults.externalApi, credential_env: APA_MANAGED_OPENCODE_GO,
+      models: [{ id: savedChoice.model, efforts: [{ value: 'high', status: 'observed' }] }] },
+    roleSelections: { 'models.roles.translation': { mode: 'external-api', apiModel: savedChoice.model, apiEffort: 'high' } }
+  }), { 'models.roles.translation': { ...savedChoice, reasoning_effort: 'high', capabilities: {
+    efforts: ['high'], reasoning_supported: true
+  } } });
 });
 
 test('page accepts legacy profile and shows outstanding limits', t => {

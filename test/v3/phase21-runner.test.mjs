@@ -7,13 +7,14 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
 
-import { createCurrentMineruBaselinePort, emitApprovedRunStep, ingestObservedRunStep, runFiniteRoleSequence } from '../../scripts/v3/phase21-runner.mjs';
+import { createCurrentMineruBaselinePort, createExternalApiDispatch, emitApprovedRunStep, ingestObservedRunStep, runFiniteRoleSequence } from '../../scripts/v3/phase21-runner.mjs';
 import { createOwnedArtifactBroker } from '../../scripts/v3/owned-artifact-store.mjs';
 import { createPhase21ContractValidator } from '../../scripts/v3/phase21-contract-loader.mjs';
 import { runMineru as publicRunMineru } from '../../scripts/lib/mineru-runner.mjs';
 import { createEvaluationLedger } from '../../scripts/v3/phase21-evaluation-driver.mjs';
-import { createApaRoleModelPolicy } from '../../scripts/apa-model-policy.mjs';
+import { APA_CONFIGURED_ROLES, createApaRoleModelPolicy, createConfiguredApaRoleModelPolicy } from '../../scripts/apa-model-policy.mjs';
 import { prepareReadingSources } from '../../scripts/v3/reading-source-policy.mjs';
+import { fingerprintV3Json } from '../../scripts/v3/semantic-package-validator.mjs';
 
 const execFileAsync = promisify(execFile);
 const hash = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
@@ -49,6 +50,32 @@ const hostControls = packet => ({ packet, run: { run_id: packet.run_id }, dispat
 const hostReply = (packet, step, raw = '{"agent_id":"fixture-agent","status":"running"}') => ({
   action_id: step.action_id, run_id: packet.run_id, input_fingerprint: step.input_fingerprint, port: 'current-collaboration',
   tool_call: { name: step.action, arguments: structuredClone(step.arguments) }, raw_result_text: raw,
+});
+
+test('external dispatch freezes the model capability and omits a reasoning argument when no levels exist', () => {
+  const runRoot = join(tmpdir(), 'external-apa-role-fixture');
+  const instruction = join(runRoot, 'methods.md');
+  const bytes = Buffer.from('fixture');
+  const configuration = {
+    dispatch_message_profile: 'instruction-path-1.0',
+    instruction_file: { path: instruction, sha256: hash(bytes), byte_length: bytes.length }
+  };
+  const mainSession = { model: 'gpt-6.1-sol', reasoning_effort: 'high' };
+  const model = { model: 'mimo-v2.6-flash', external_api: { provider: 'opencode-go', credential_env: 'APA_GO_FIXTURE',
+    capabilities: { efforts: [], reasoning_supported: true, image_input: true } } };
+  const budget = { authorization_id: 'api-budget', roles: ['methods'], max_tasks: 1, max_requests: 2, max_tokens: 512 };
+  const dispatch = createExternalApiDispatch({ model, role: 'methods', message: instruction, outputPath: join(runRoot, 'methods.json'), configuration, budget });
+  const packet = {
+    ...hostPacket(), ...dispatch, workflow_profile: 'reading-first-1.0', allowed_output_root: runRoot,
+    requested_model: model.model, instruction_fingerprint: hash(Buffer.from(instruction)), configuration_fingerprint: fingerprintV3Json(configuration),
+    role_model_policy: createConfiguredApaRoleModelPolicy(mainSession, { ...Object.fromEntries(APA_CONFIGURED_ROLES.map(role => [role, mainSession])), methods: model })
+  };
+  const step = emitApprovedRunStep(hostControls(packet));
+  assert.equal(Object.hasOwn(step.arguments, 'reasoning_effort'), false);
+  assert.deepEqual(step.arguments.capabilities, model.external_api.capabilities);
+  const changed = structuredClone(packet);
+  changed.host_action_scope.arguments.capabilities.image_input = false;
+  assert.throws(() => emitApprovedRunStep(hostControls(changed)), /HOST_EXTERNAL_API_SCOPE_INVALID/);
 });
 
 test('native observation correlates registered source metadata while preserving the complete packet scope', () => {

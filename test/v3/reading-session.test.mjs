@@ -15,8 +15,8 @@ import * as readingRuntime from '../../scripts/v3/reading-first-runtime.mjs';
 import { createOwnedArtifactBroker, commitOwnedArtifact, readOwnedArtifact } from '../../scripts/v3/owned-artifact-store.mjs';
 import { readingFirstViewsFingerprint } from '../../scripts/v3/reading-first-editor.mjs';
 import { buildReadingSessionTasks } from '../../scripts/v3/reading-session-tasks.mjs';
-import { createReadingSession, resumeReadingSession, nextReadingAction as nextAction, recordReadingEvent } from '../../scripts/v3/reading-session.mjs';
-import { reviewedReadingFirstFixture, syntheticThresholdStages } from './helpers/reading-first-publication-source-fixtures.mjs';
+import { createReadingSession, resumeReadingSession, nextReadingAction as nextAction, recordReadingEvent, executeReadingExternalAction } from '../../scripts/v3/reading-session.mjs';
+import { originalLanguageFixture, originalLanguageFixtureViews, reviewedReadingFirstFixture, syntheticThresholdStages } from './helpers/reading-first-publication-source-fixtures.mjs';
 import { applyReadingFirstFixture, readingFirstPublicationFixture } from './helpers/reading-first-publication-fixtures.mjs';
 import { applyBilingualPublication } from '../../scripts/v3/phase22-publication.mjs';
 import { publishReadingFirstCandidate } from '../../scripts/v3/reading-first-publish.mjs';
@@ -24,10 +24,30 @@ import { prepareReadingFirstPublication } from '../../scripts/v3/reading-first-p
 import { readingFirstIndexFixture } from './helpers/reading-first-index-fixtures.mjs';
 import { writeTranslationProgress } from '../../scripts/v3/reading-translation-progress.mjs';
 import { createFrozenReading22, createFrozenReading23 } from './helpers/frozen-configured-reading.mjs';
+import { executeOpenCodeGoRole, OPENCODE_GO_ENDPOINT } from '../../scripts/v3/opencode-go-executor.mjs';
+import { executeOpenCodeGoResultsTool, normalizeOpenCodeGoVisualAssignment } from '../../scripts/v3/opencode-go-results.mjs';
 
 const continuationCapability = () => ({ status: 'detected', method: 'ContinueTask target prompt', scope: 'current-session',
   evidence: [{ source: 'tool-schema', reference: 'synthetic ContinueTask schema' }], limitations: [],
   continuation: { tool: 'ContinueTask', handle_argument: 'target', instruction_argument: 'prompt', same_context: true, original_host_accessible: true } });
+
+test('new 2.4 science dispatch binds the actual original language and rejects early translation', async t => {
+  const f = await configuredFixture(t, { systemTemp: true });
+  const session = await createReadingSession({ ...f.options, sourceLanguage: 'zh-CN' });
+  const action = await nextAction(session);
+  const instruction = await readFile(action.arguments.prompt, 'utf8');
+  assert.match(instruction, /Original paper language: zh-CN/);
+  assert.match(instruction, /Translation alone produces the other language/);
+  const event = { action_id: action.action_id, observation: observe(action) };
+  await recordReadingEvent(session, { ...event, kind: 'host_observation' });
+  const native = join(f.root, 'runs', 'run', 'native', 'evidence.json');
+  await mkdir(join(f.root, 'runs', 'run', 'native'), { recursive: true });
+  await writeFile(native, JSON.stringify({ role: 'evidence', abstract: { en: 'Early translation', 'zh-CN': '原文' } }));
+  await assert.rejects(() => recordReadingEvent(session, { ...event, kind: 'result' }), { code: 'SCIENCE_CONTENT_INVALID' });
+  await writeFile(native, JSON.stringify({ role: 'evidence', abstract: { 'zh-CN': '原文' }, registered_match: { title: { en: 'Registered', 'zh-CN': '已登记' } } }));
+  const receipt = await recordReadingEvent(session, { ...event, kind: 'result' });
+  assert.equal(receipt.role, 'evidence');
+});
 
 // 2.2 accepts only host receipts whose raw text is captured in an absolute evidence file.
 const receiptRoot = mkdtempSync(join(tmpdir(), 'apa-session-receipts-'));
@@ -40,12 +60,318 @@ const withEvidence = observation => {
 const observe = (action, handle = 'host-' + action.action_id) => withEvidence({ action_id: action.action_id, run_id: action.run_id, input_fingerprint: action.input_fingerprint, port: action.port,
   tool_call: { name: action.host_action, arguments: action.arguments }, raw_result_text: JSON.stringify({ agent_id: handle }) });
 
+function syntheticOpenCodeGo(t, handler) {
+  const credentialEnv = 'APA_SYNTHETIC_TOKEN';
+  const prior = process.env[credentialEnv];
+  process.env[credentialEnv] = ['oc', 'sk', 'fixture-token-12345678'].join('_');
+  t.after(() => {
+    if (prior === undefined) delete process.env[credentialEnv];
+    else process.env[credentialEnv] = prior;
+  });
+  let count = 0;
+  return t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, OPENCODE_GO_ENDPOINT);
+    const body = JSON.parse(options.body), index = ++count;
+    const { name, args } = handler(body, index);
+    return Response.json({ id: 'fixture-completion-' + index, model: body.model, choices: [{
+      message: { role: 'assistant', content: null, tool_calls: [
+        { id: 'fixture-call-' + index, type: 'function', function: { name, arguments: JSON.stringify(args) } }
+      ] }, finish_reason: 'tool_calls',
+    }] });
+  });
+}
+
 const configuredSessionTemplate = async t => {
   const fixture = await reviewedReadingFirstFixture(t, {
     figurePath: 'Figures/run/figure.png', controlOptions: { presentationProfile: 'reading-editor-1.4' },
   });
   return { ...fixture, presentationCatalog: { ...fixture.presentationCatalog, source_pdf: 'Clippings/paper.pdf' } };
 };
+
+test('external Evidence uses the frozen route, assigned text and owned acceptance in a fresh CLI process', async t => {
+  const f = await configuredFixture(t, { systemTemp: true });
+  const runRoot = join(f.root, 'runs', 'run'), parseRoot = join(f.root, 'parse', 'run');
+  await mkdir(parseRoot, { recursive: true });
+  const inputPath = join(parseRoot, 'synthetic.md'), inputText = 'Synthetic assigned text with fixture measurement 54.';
+  await writeFile(inputPath, inputText);
+  const configPath = join(f.root, 'config', 'apa.local.json');
+  const nativeConfigBytes = await readFile(configPath);
+  const config = JSON.parse(nativeConfigBytes);
+  const choice = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'max', credential_env: 'APA_SYNTHETIC_TOKEN' };
+  config.models.science = choice;
+  config.models.overrides = Object.fromEntries(['methods', 'results', 'interpretation', 'scientific-reading', 'integration'].map(role => [role, config.models.roles['english-writer']]));
+  await writeFile(configPath, JSON.stringify(config));
+  const evidence = { ...f.evidence, external_api: { evidence: { status: 'pass', source: 'observed', reference: 'fixture capability evidence',
+    provider: choice.provider, model: choice.model, reasoning_effort: choice.reasoning_effort, capabilities: ['independent_context', 'file_read', 'owned_write'] } } };
+  const authorization = { authorization_id: 'fixture-owner-approval', roles: ['evidence'], max_tasks: 1, max_requests: 2, max_tokens: 4096 };
+  const session = await createReadingSession({ ...f.options, evidence, externalApiAuthorization: authorization,
+    sciencePayloads: { evidence: { external_api_parser_files: ['synthetic.md'] } } });
+  const action = await nextAction(session);
+  assert.equal(action.port, 'opencode-go');
+  assert.equal(action.host_action, 'apa.opencode-go.execute');
+  assert.deepEqual(action.arguments.execution, authorization);
+  assert.equal(action.arguments.reasoning_effort, 'max');
+  assert.deepEqual(action.arguments.read_paths, [{ path: inputPath, sha256: 'sha256:' + createHash('sha256').update(inputText).digest('hex'), byte_length: Buffer.byteLength(inputText) }]);
+  const { request } = JSON.parse(await readFile(join(runRoot, 'control', 'science-state.json'), 'utf8')).data.entries.evidence;
+  assert.equal(request.packet.endpoint.value, OPENCODE_GO_ENDPOINT);
+  let requests = 0;
+  const expectedNative = { role: 'evidence', source_excerpt: inputText };
+  const returned = await executeOpenCodeGoRole({ runRoot, taskId: action.action_id, role: 'evidence',
+    route: { model: choice.model, reasoning_effort: choice.reasoning_effort, external_api: { provider: choice.provider, credential_env: choice.credential_env } },
+    instruction: request.instruction_file, readPaths: action.arguments.read_paths, outputPath: request.packet.host_action_scope.output_path,
+    maxRequests: authorization.max_requests, maxTokens: authorization.max_tokens, env: { APA_SYNTHETIC_TOKEN: ['oc', 'sk', 'fixture-token-12345678'].join('_') },
+    fetch: async (url, options) => {
+      requests++;
+      assert.equal(url, OPENCODE_GO_ENDPOINT);
+      const body = JSON.parse(options.body);
+      assert.equal(body.model, choice.model);
+      assert.equal(body.reasoning_effort, 'max');
+      assert.equal(body.max_tokens, 4096);
+      if (requests === 2) assert.ok(body.messages.some(row => row.role === 'tool' && row.content.includes(inputText)));
+      const call = requests === 1 ? { name: 'read_assigned_text', arguments: JSON.stringify({ path: inputPath }) }
+        : { name: 'submit_owned_json', arguments: JSON.stringify({ json: JSON.stringify(expectedNative) }) };
+      return new Response(JSON.stringify({ id: 'fixture-response-' + requests, model: choice.model,
+        choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'fixture-tool-' + requests, type: 'function', function: call }] }, finish_reason: 'tool_calls' }] }), { status: 200 });
+    } });
+  assert.equal(returned.status, 'observed', JSON.stringify(returned));
+  assert.equal(requests, 2);
+  await writeFile(configPath, nativeConfigBytes);
+  const runtimePath = join(runRoot, 'runtime-evidence.json');
+  await writeFile(runtimePath, JSON.stringify({ kind: 'runtime-evidence', hostProfile: f.profile, evidence }));
+  const cli = fileURLToPath(new URL('../../scripts/v3/reading-session-cli.mjs', import.meta.url));
+  const executed = await promisify(execFile)(process.execPath, [cli, 'execute-external', '--run-root', runRoot, '--action-id', action.action_id,
+    '--runtime-input', runtimePath], { env: { ...process.env, APA_SYNTHETIC_TOKEN: '' } });
+  const accepted = JSON.parse(executed.stdout);
+  assert.equal(accepted.status, 'observed');
+  assert.equal(accepted.result.role, 'evidence');
+  const owned = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: accepted.result.artifact_id });
+  assert.deepEqual(JSON.parse(owned.bytes), expectedNative);
+  const state = JSON.parse(await readFile(join(runRoot, 'control', 'science-state.json'), 'utf8')).data;
+  assert.equal(state.entries.evidence.observation.observed_model, choice.model);
+  assert.equal(state.executionLedger.length, 1);
+  assert.equal(state.executionLedger[0].status, 'observed');
+});
+
+test('external Evidence and Methods inspect only their assigned source and return owned artifacts', async t => {
+  const python = await promisify(execFile)(process.platform === 'win32' ? 'python' : 'python3',
+    ['-c', 'import sys, fitz; print(sys.executable)']).catch(() => null);
+  if (!python) return t.skip('synthetic image fixture requires Python and fitz');
+  const f = await configuredFixture(t, { systemTemp: true });
+  const runRoot = join(f.root, 'runs', 'run'), parseRoot = join(f.root, 'parse', 'run');
+  await mkdir(parseRoot, { recursive: true });
+  await writeFile(join(parseRoot, 'synthetic.md'), 'Synthetic source with an assigned PDF page.');
+  const configPath = join(f.root, 'config', 'apa.local.json');
+  const config = JSON.parse(await readFile(configPath, 'utf8'));
+  config.parser.python = python.stdout.trim();
+  const roles = ['evidence', 'methods'];
+  const choice = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'high',
+    credential_env: 'APA_SYNTHETIC_TOKEN', capabilities: { efforts: ['high', 'max'], reasoning_supported: true, image_input: true } };
+  for (const role of roles) config.models.overrides[role] = choice;
+  await writeFile(configPath, JSON.stringify(config));
+  const source = f.options.scientificInput.sources[0];
+  await promisify(execFile)(config.parser.python, ['-c',
+    'import sys, fitz; d=fitz.open(); p=d.new_page(width=100, height=100); p.insert_text((20, 30), "Synthetic panel"); d.save(sys.argv[1])',
+    source.path]);
+  const bytes = await readFile(source.path);
+  source.sha256 = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+  source.byte_length = bytes.length;
+  f.evidence.results_tools.python.path = config.parser.python;
+  f.evidence.external_api = Object.fromEntries(roles.map(role => [role, {
+    status: 'pass', source: 'observed', reference: 'synthetic visual read', provider: choice.provider,
+    model: choice.model, reasoning_effort: choice.reasoning_effort, capabilities: ['independent_context', 'file_read', 'owned_write', 'visual_read'],
+  }]));
+  const session = await createReadingSession({ ...f.options,
+    sciencePayloads: {
+      evidence: { external_api_parser_files: ['synthetic.md'], external_api_visual_source_ids: [source.id] },
+      methods: { external_api_visual_source_ids: [source.id] },
+    },
+    externalApiAuthorization: { authorization_id: 'visual-read-test', roles, max_tasks: 2, max_requests: 4, max_tokens: 4096 },
+  });
+  let activeRole;
+  const transport = syntheticOpenCodeGo(t, (body, index) => {
+    const step = (index - 1) % 4;
+    const names = body.tools.map(entry => entry.function.name);
+    const crop = { source_id: source.id, page: 1, rect: [10, 10, 90, 60] };
+    assert.ok(names.includes('inspect_assigned_visual'));
+    assert.ok(!names.includes('produce_results_resources') && !names.includes('finalize_results_resources'));
+    if (step === 0) return { name: 'inspect_assigned_visual', args: { ...crop, source_id: 'not-assigned' } };
+    if (step === 1) {
+      assert.equal(JSON.parse(body.messages.at(-1).content).error, 'OPENCODE_GO_RESULTS_SOURCE_NOT_ASSIGNED');
+      return { name: 'produce_results_resources', args: { ...crop, id: 'forbidden', filename: 'forbidden.png' } };
+    }
+    if (step === 2) {
+      assert.equal(JSON.parse(body.messages.at(-1).content).error, 'OPENCODE_GO_TOOL_UNSUPPORTED');
+      return { name: 'inspect_assigned_visual', args: crop };
+    }
+    assert.match(body.messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/png;base64,/);
+    return { name: 'submit_owned_json', args: { json: JSON.stringify({ role: activeRole }) } };
+  });
+  for (const role of roles) {
+    activeRole = role;
+    const action = await nextReadingAction(session);
+    assert.equal(action.role, role, JSON.stringify(action));
+    assert.equal(action.port, 'opencode-go');
+    const accepted = await executeReadingExternalAction(session, { actionId: action.action_id });
+    assert.equal(accepted.status, 'observed', JSON.stringify(accepted));
+    const owned = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: accepted.result.artifact_id });
+    assert.deepEqual(JSON.parse(owned.bytes), { role });
+  }
+  assert.equal(transport.mock.callCount(), 8);
+  assert.deepEqual(await readdir(join(runRoot, 'resources', 'results')), []);
+});
+
+for (const mode of ['explicit', 'text-only', 'empty IDs', 'omitted IDs', 'derived page', 'unknown locator'])
+test(`external Results uses ${mode} for enrichment through the session`, async t => {
+  const visual = mode !== 'text-only', derivative = ['derived page', 'unknown locator'].includes(mode);
+  const python = await promisify(execFile)(process.platform === 'win32' ? 'python' : 'python3',
+    ['-c', 'import sys, fitz; print(sys.executable)']).catch(() => null);
+  if (!python) return t.skip('synthetic image fixture requires Python and fitz');
+  const f = await configuredFixture(t, { systemTemp: true });
+  const runRoot = join(f.root, 'runs', 'run');
+  const configPath = join(f.root, 'config', 'apa.local.json');
+  const config = JSON.parse(await readFile(configPath, 'utf8'));
+  config.parser.python = python.stdout.trim();
+  const choice = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'high',
+    credential_env: 'APA_SYNTHETIC_TOKEN', capabilities: { efforts: ['high', 'max'], reasoning_supported: true, image_input: true } };
+  config.models.overrides.results = choice;
+  await writeFile(configPath, JSON.stringify(config));
+  const source = f.options.scientificInput.sources[0];
+  await promisify(execFile)(config.parser.python, ['-c',
+    'import sys, fitz; d=fitz.open(); p=d.new_page(width=100, height=100); p.insert_text((20, 30), "Synthetic panel"); d.new_page(width=100, height=100); d.save(sys.argv[1])',
+    source.path]);
+  const bytes = await readFile(source.path);
+  source.sha256 = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+  source.byte_length = bytes.length;
+  f.evidence.results_tools.python.path = config.parser.python;
+  f.evidence.external_api = { results: { status: 'pass', source: 'observed', reference: 'synthetic Results tool context',
+    provider: choice.provider, model: choice.model, reasoning_effort: choice.reasoning_effort,
+    capabilities: ['independent_context', 'file_read', 'owned_write', 'visual_read', 'resource_process'] } };
+  const template = await reviewedReadingFirstFixture(t, { instructionProfile: 'configured-reading-2.4', figurePath: 'Figures/run/figure.png' });
+  const derivativeId = 'figure-source-page';
+  const ids = mode === 'explicit' ? [source.id] : derivative ? [derivativeId] : [];
+  const page = 1;
+  const enrichmentSources = [];
+  if (derivative) {
+    const snapshot = Buffer.from('Synthetic description of a bounded source.');
+    const path = join(f.root, 'page-description.txt');
+    await writeFile(path, snapshot);
+    enrichmentSources.push({ id: derivativeId, path, kind: 'original_page', parent_source_id: source.id,
+      locator: mode === 'derived page' ? `apa-source:${source.id}#page=${page}` : 'unknown printed page',
+      sha256: 'sha256:' + createHash('sha256').update(snapshot).digest('hex'), byte_length: snapshot.length, scope: 'one page', version: '1' });
+  }
+  const gap = { id: 'figure-detail', question: 'What is the assigned detail?', impact: 'Changes interpretation.', severity: 'material',
+    owner_role: 'results', source_kind: visual ? 'original_page' : 'unreported',
+    ...(mode === 'omitted IDs' ? {} : { source_ids: ids }), target_sections: ['Study'] };
+  const session = await createReadingSession({ ...f.options,
+    enrichmentPolicy: { sources: enrichmentSources, allow_targeted_methods: false },
+    sciencePayloads: { results: { external_api_visual_source_ids: [source.id] } },
+    externalApiAuthorization: { authorization_id: 'results-test', roles: ['results'], max_tasks: 2, max_requests: 4, max_tokens: 4096 },
+  });
+  for (const role of ['evidence', 'methods']) {
+    const action = await nextReadingAction(session);
+    assert.equal(action.role, role, JSON.stringify(action));
+    const observation = observe(action), event = { action_id: action.action_id, observation };
+    await recordReadingEvent(session, { kind: 'host_observation', ...event });
+    await mkdir(join(runRoot, 'native'), { recursive: true });
+    const extra = template.handoff.science.find(entry => entry.receipt.role === role)?.content;
+    await writeFile(join(runRoot, 'native', role + '.json'), JSON.stringify({
+      role, ...(extra?.method_steps ? { method_steps: extra.method_steps } : {}),
+    }));
+    await recordReadingEvent(session, { kind: 'result', ...event });
+  }
+  const action = await nextReadingAction(session);
+  assert.equal(action.role, 'results', JSON.stringify(action));
+  assert.equal(action.port, 'opencode-go');
+  const readState = async () => JSON.parse(await readFile(join(runRoot, 'control', 'science-state.json'), 'utf8')).data;
+  const assignment = (await readState()).entries.results.request.packet.backend.configuration.external_results;
+  assert.deepEqual(assignment.sources, [source]);
+  assert.equal(assignment.python, config.parser.python);
+  assert.equal(assignment.figures_dir, 'Figures/run/');
+  const resultModules = template.handoff.science.find(entry => entry.receipt.role === 'results').content.result_modules;
+  const transport = syntheticOpenCodeGo(t, (body, index) => {
+    const crop = { source_id: source.id, page: 1, rect: [10, 10, 90, 60] };
+    assert.equal(body.model, choice.model);
+    if (index === 1) return { name: 'inspect_assigned_visual', args: crop };
+    if (index === 2) {
+      assert.match(body.messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/png;base64,/);
+      return { name: 'produce_results_resources', args: { ...crop, id: 'fig-one', filename: 'figure.png' } };
+    }
+    if (index === 3) return { name: 'finalize_results_resources', args: {} };
+    if (index === 4) {
+      const { resource_manifest } = JSON.parse(body.messages.at(-1).content);
+      return { name: 'submit_owned_json', args: { json: JSON.stringify({ role: 'results', resource_manifest, result_modules: resultModules }) } };
+    }
+    const names = body.tools.map(entry => entry.function.name);
+    assert.equal(names.includes('inspect_assigned_visual'), visual);
+    assert.ok(!names.includes('produce_results_resources') && !names.includes('finalize_results_resources'));
+    const assignedId = derivative ? derivativeId : source.id;
+    if (visual && index === 5) return { name: 'inspect_assigned_visual', args: { ...crop, source_id: derivative ? source.id : 'not-assigned' } };
+    if (visual && index === 6) {
+      assert.equal(JSON.parse(body.messages.at(-1).content).error, 'OPENCODE_GO_RESULTS_SOURCE_NOT_ASSIGNED');
+      return { name: 'inspect_assigned_visual', args: { ...crop, source_id: assignedId, page: derivative ? page + 1 : page } };
+    }
+    if (derivative && index === 7) {
+      assert.equal(JSON.parse(body.messages.at(-1).content).error, 'OPENCODE_GO_RESULTS_PAGE_NOT_ASSIGNED');
+      return { name: 'inspect_assigned_visual', args: { ...crop, source_id: assignedId, page } };
+    }
+    if (visual) assert.match(body.messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/png;base64,/);
+    return { name: 'submit_owned_json', args: { json: JSON.stringify({ run_id: 'run', role: 'results', resolutions: [{
+      gap_id: gap.id, classification: visual ? 'paper_fact' : 'background', status: visual ? 'recovered' : 'unreported',
+      explanation: visual ? 'The panel provides the detail.' : 'The supplied materials do not report the detail.',
+      consequence: 'This constrains interpretation.', target_sections: gap.target_sections, source_ids: visual ? [assignedId] : [],
+    }] }) } };
+  });
+  const accepted = await executeReadingExternalAction(session, { actionId: action.action_id });
+  assert.equal(accepted.status, 'observed', JSON.stringify(accepted));
+  assert.equal(transport.mock.callCount(), 4);
+  const state = await readState();
+  const owned = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: accepted.result.artifact_id });
+  const result = JSON.parse(owned.bytes);
+  assert.equal(result.resource_manifest.path, assignment.owned_manifest_path);
+  assert.deepEqual(result.resource_manifest, state.results_resources.resource_manifest);
+  const resources = JSON.parse((await readOwnedArtifact({ artifactRoot: runRoot, artifactId: state.results_resources.receipt.artifact_id })).bytes).resources;
+  assert.deepEqual(resources[0].parent, { path: source.path, sha256: source.sha256, byte_length: source.byte_length });
+  assert.equal(resources[0].path, 'Figures/run/figure.png');
+  for (const role of ['interpretation', 'scientific-reading', 'integration']) {
+    const action = await nextReadingAction(session);
+    assert.equal(action.role, role, JSON.stringify(action));
+    const observation = observe(action), event = { action_id: action.action_id, observation };
+    await recordReadingEvent(session, { kind: 'host_observation', ...event });
+    const content = template.handoff.science.find(entry => entry.receipt.role === role)?.content;
+    const presentation = { ...template.presentationCatalog, source_pdf: 'Clippings/paper.pdf',
+      sources: [{ id: source.id, path: 'Clippings/paper.pdf', kind: 'main' }],
+      visuals: template.presentationCatalog.visuals.map(item => ({ ...item, source_id: source.id, locator: { kind: 'pdf-page', page: 1 } })) };
+    const input = role === 'integration' ? { ...content, presentation, important_gaps: [gap], visual_handoff: { resource_manifest: result.resource_manifest } } : content;
+    await writeFile(join(runRoot, 'native', role + '.json'), JSON.stringify(originalLanguageFixture(input, 'en')));
+    await recordReadingEvent(session, { kind: 'result', ...event });
+  }
+  if (mode === 'unknown locator') {
+    await assert.rejects(() => nextReadingAction(session), { code: 'READING_FIRST_ENRICHMENT_VISUAL_LOCATOR_REQUIRED' });
+    assert.equal(transport.mock.callCount(), 4);
+    return;
+  }
+  const enrichment = await nextReadingAction(session);
+  assert.equal(enrichment.summary.task.id, 'enrich-initial-results', JSON.stringify(enrichment));
+  assert.equal(enrichment.port, 'opencode-go');
+  const enriched = await executeReadingExternalAction(session, { actionId: enrichment.action_id });
+  assert.equal(enriched.status, 'observed', JSON.stringify(enriched));
+  assert.equal(transport.mock.callCount(), derivative ? 8 : visual ? 7 : 5);
+  const enrichmentReceipt = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'reading-enrich-initial-results' });
+  assert.equal(JSON.parse(enrichmentReceipt.bytes).resolutions[0].gap_id, gap.id);
+  assert.equal((await nextReadingAction(session)).summary.task.id, 'en');
+});
+
+test('a page-limited visual assignment rejects all other physical pages', async t => {
+  const runRoot = await mkdtemp(join(tmpdir(), 'apa-page-scope-'));
+  t.after(() => rm(runRoot, { recursive: true, force: true }));
+  const journalRoot = join(runRoot, '.opencode-go', 'task');
+  await mkdir(journalRoot, { recursive: true });
+  const assignment = normalizeOpenCodeGoVisualAssignment({ python: process.execPath,
+    sources: [{ id: 'paper', path: join(runRoot, 'paper.pdf'), sha256: 'sha256:' + '1'.repeat(64), byte_length: 1, page: 2 }],
+  });
+  assert.throws(() => executeOpenCodeGoResultsTool({ assignment, journalRoot, runRoot, name: 'inspect_assigned_visual',
+    args: { source_id: 'paper', page: 1 } }), { code: 'OPENCODE_GO_RESULTS_PAGE_NOT_ASSIGNED' });
+});
 
 // 2.2 Results register a resource manifest and Integration hands off the matching visuals.
 async function scienceOutputs(f, catalog, runId = 'run', supplementPath) {
@@ -293,11 +619,24 @@ for (const { instructionProfile, retries } of [
   assert.equal(plan.recommended_additional_calls,2*retries);
 });
 
-async function startSyntheticDrafting(t, { codex = false, instructionProfile, useDefaultProfile = false, truncatedPaperId = false } = {}) {
+async function startSyntheticDrafting(t, { codex = false, instructionProfile, useDefaultProfile = false, truncatedPaperId = false, externalWriter = false, externalTranslation = false, sourceLanguage = 'en', sessionOptions = {}, prepareTemplate } = {}) {
   const f = await configuredFixture(t, { systemTemp: true, codex });
+  const choice = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'high', credential_env: 'APA_SYNTHETIC_TOKEN' };
+  if (externalWriter || externalTranslation) {
+    const role = externalWriter ? 'english-writer' : 'translation';
+    const path = join(f.root, 'config', 'apa.local.json');
+    const config = JSON.parse(await readFile(path, 'utf8'));
+    config.models.roles[role] = choice;
+    await writeFile(path, JSON.stringify(config));
+    f.evidence.external_api = { [role]: { status: 'pass', source: 'observed', reference: 'fixture capability evidence',
+      provider: choice.provider, model: choice.model, reasoning_effort: choice.reasoning_effort,
+      capabilities: ['independent_context', 'file_read', 'owned_write', ...(externalTranslation ? ['translation_progress'] : [])] } };
+    f.options.externalApiAuthorization = { authorization_id: role + '-test', roles: [role], max_tasks: 1, max_requests: 2, max_tokens: 4096 };
+  }
   const contentComplete = useDefaultProfile || instructionProfile === 'configured-reading-2.4';
   const template = contentComplete
     ? await reviewedReadingFirstFixture(t, { instructionProfile: 'configured-reading-2.4', figurePath: 'Figures/run/figure.png' }) : await configuredSessionTemplate(t);
+  const scienceOverrides = prepareTemplate?.(template);
   const capability = continuationCapability();
   if (codex) Object.assign(capability.continuation, { tool: 'collaboration.followup_task', instruction_argument: 'message' });
   f.profile.capabilities = { task_continuation: capability };
@@ -305,9 +644,13 @@ async function startSyntheticDrafting(t, { codex = false, instructionProfile, us
     f.options.scientificInput.identity.paper_id = 'pap_' + f.options.scientificInput.sources[0].sha256.slice(7, 37);
   }
   const session = contentComplete
-    ? await createReadingSession({ ...f.options, ...(instructionProfile ? { instructionProfile } : {}) }) : await createFrozenReading22(f.options);
+    ? await createReadingSession({ ...f.options, ...sessionOptions, sourceLanguage, ...(instructionProfile ? { instructionProfile } : {}) }) : await createFrozenReading22(f.options);
+  if (contentComplete) {
+    template.views = originalLanguageFixtureViews(template.views, template.presentationCatalog, sourceLanguage);
+    template.editor.views_fingerprint = readingFirstViewsFingerprint(template.views);
+  }
   const runRoot = join(f.root, 'runs', 'run'), content = await scienceOutputs(f, {
-    ...template.presentationCatalog, source_pdf: 'Clippings/paper.pdf',
+    ...(contentComplete ? originalLanguageFixture(template.presentationCatalog, sourceLanguage) : template.presentationCatalog), source_pdf: 'Clippings/paper.pdf',
   });
   const resultEvent = (action, observation = observe(action)) => ({ kind: 'result', action_id: action.action_id, observation });
   const accept = async (currentSession, action, path, value) => {
@@ -323,18 +666,385 @@ async function startSyntheticDrafting(t, { codex = false, instructionProfile, us
     const extra = contentComplete ? {
       ...(upstream?.result_modules ? { result_modules: upstream.result_modules } : {}),
       ...(upstream?.method_steps ? { method_steps: upstream.method_steps } : {}),
+      ...scienceOverrides?.[action.role],
     } : {};
     await accept(session, action, action.role, content(action.role, extra));
   }
-  await accept(session, await nextReadingAction(session), 'en', template.views[0]);
+  const writer = await nextReadingAction(session);
+  if (externalWriter) {
+    assert.equal(writer.port, 'opencode-go');
+    const path = writer.arguments.message, instructionBytes = await readFile(path);
+    const get = name => ({ name, arguments: '' });
+    const requestedFiles = writer.arguments.read_paths;
+    const resultsFile = requestedFiles.find(row => row.path.endsWith('results.json'));
+    const interpretationFile = requestedFiles.find(row => row.path.endsWith('interpretation.json'));
+    assert.ok(resultsFile?.sha256);
+    assert.ok(interpretationFile?.sha256);
+    let calls = 0;
+    const outputPath = join(runRoot, 'native', 'en.json');
+    const returned = await executeOpenCodeGoRole({ runRoot, taskId: writer.action_id, role: 'english-writer',
+      route: { model: choice.model, reasoning_effort: choice.reasoning_effort, external_api: { provider: choice.provider, credential_env: choice.credential_env } },
+      instruction: { path, sha256: 'sha256:' + createHash('sha256').update(instructionBytes).digest('hex'), byte_length: instructionBytes.length },
+      readPaths: requestedFiles, outputPath, maxRequests: 2, maxTokens: 4096, env: { APA_SYNTHETIC_TOKEN: ['oc', 'sk', 'fixture-token-12345678'].join('_') },
+      fetch: async (_url, options) => {
+        const body = JSON.parse(options.body);
+        if (++calls === 2) assert.ok(body.messages.some(row => row.role === 'tool' && row.content.includes('result_modules')));
+        const functionCall = calls === 1 ? { ...get('read_assigned_text'), arguments: JSON.stringify({ path: resultsFile.path }) }
+          : { ...get('submit_owned_json'), arguments: JSON.stringify({ json: JSON.stringify(template.views[0]) }) };
+        return new Response(JSON.stringify({ id: 'fixture-writer-' + calls, model: choice.model, choices: [{
+          message: { role: 'assistant', content: null, tool_calls: [{ id: 'fixture-call-' + calls, type: 'function', function: functionCall }] },
+          finish_reason: 'tool_calls',
+        }] }), { status: 200 });
+      } });
+    assert.equal(returned.status, 'observed', JSON.stringify(returned));
+    const accepted = await executeReadingExternalAction(session, { actionId: writer.action_id });
+    assert.equal(accepted.status, 'observed');
+    assert.deepEqual(JSON.parse((await readOwnedArtifact({ artifactRoot: runRoot, artifactId: accepted.result.receipt.artifact_id })).bytes), template.views[0]);
+  } else await accept(session, writer, sourceLanguage, template.views.find(view => view.language === sourceLanguage));
   return { f, template, session, runRoot, accept, resultEvent };
 }
+
+for (const flawed of [true, false]) test('2.4 conclusion check ' + (flawed ? 'routes overstated claims and misassigned mechanism actions to the source Writer' : 'accepts a properly bounded summary with the correct mechanism direction'), async t => {
+  // Synthetic analogues of the Jones claim-strength and Shi mechanism-direction cases.
+  const source = { source_id: 'paper', locator: { kind: 'pdf-page', page: 1 } };
+  const observation = (statement, direction) => ({ statement, direction, attribution: 'author_report', sources: [source] });
+  const explanation = statement => ({ statement, attribution: 'analyst_interpretation', sources: [source] });
+  const supported = [
+    'In this experiment, the two-by-two design supports joint sufficiency.',
+    'Lactylated GDH1 increased α-KG production, and ALKBH5 used α-KG in the next reaction.',
+  ];
+  const errors = [
+    'The two-by-two design is the only way to establish joint sufficiency.',
+    'The lactylated enzyme GDH1 consumed α-KG in the downstream reaction.',
+  ];
+  const bounded = {
+    en: ['The two-by-two comparison is one way to test joint sufficiency in this experiment.', supported[1]],
+    'zh-CN': ['在本实验中，析因比较是检验联合充分性的一种方法。', '乳酰化的 GDH1 增加 α-KG 的产量，ALKBH5 在后续反应中利用 α-KG。'],
+  };
+  const finalFindings = { en: supported, 'zh-CN': ['在本实验中，析因设计支持联合充分性。', bounded['zh-CN'][1]] };
+  const initialSummary = flawed ? { en: errors, 'zh-CN': ['析因设计是确立联合充分性的唯一方法。', '乳酰化的 GDH1 在下游反应中消耗 α-KG。'] } : bounded;
+  const makeModule = (id, statement, direction, interpretation) => ({
+    id, title: id, question: 'What inference does the comparison support?', sources: [source],
+    comparisons: [{ objects: [id], conditions: ['Under the tested conditions'], observations: [observation(statement, direction)] }],
+    explanations: [explanation(interpretation)],
+  });
+  const modules = [
+    makeModule('joint-sufficiency', supported[0], 'Joint stimulus produced the effect.', bounded.en[0]),
+    makeModule('enzyme-direction', supported[1], 'GDH1 increases production; ALKBH5 uses α-KG.', bounded.en[1]),
+  ];
+  const decision = { module_id: modules[0].id, competing_claims: [errors[0], bounded.en[0]], decision: bounded.en[0], sources: [source] };
+  const expectedSections = ['findings', 'discussion'];
+  const { session, template, accept, runRoot } = await startSyntheticDrafting(t, {
+    useDefaultProfile: true,
+    prepareTemplate: template => {
+      for (const view of template.views) {
+        view.sections.find(section => section.id === 'findings').paragraphs = finalFindings[view.language];
+        view.sections.find(section => section.id === 'discussion').paragraphs = initialSummary[view.language];
+      }
+      return {
+        results: { result_modules: modules.map(module => ({ ...module, explanations: [] })) },
+        interpretation: { result_modules: modules },
+        integration: { result_modules: modules.map(module => ({ ...module, section_ids: expectedSections,
+          upstream_refs: ['results', 'interpretation'].map(role => ({ role, module_id: module.id })) })), integration_decisions: [decision] },
+      };
+    },
+  });
+  const readingAction = async () => {
+    const action = await nextReadingAction(session);
+    const instruction = await readFile(action.arguments.prompt, 'utf8');
+    return { action, instruction, packet: JSON.parse(instruction.split('\n\n').at(-1)) };
+  };
+  await accept(session, (await readingAction()).action, 'zh-CN', template.views[1]);
+  await accept(session, (await readingAction()).action, 'presentation', template.editor);
+  await recordReadingEvent(session, { kind: 'render-assets', renderOptions: {} });
+  const overall = await readingAction();
+  assert.equal(overall.packet.review_scope, 'overall');
+  assert.deepEqual(overall.packet.handoff.required_science.map(item => item.role), ['results', 'interpretation']);
+  for (const item of overall.packet.handoff.required_science) {
+    const owned = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: item.role });
+    assert.deepEqual(item.receipt, owned.receipt);
+    assert.deepEqual(item.modules, JSON.parse(owned.bytes).result_modules);
+    assert.deepEqual(item.modules.flatMap(module => module.sources), [source, source]);
+  }
+  const integration = overall.packet.handoff.science[0].content;
+  assert.deepEqual(integration.integration_decisions, [decision]);
+  assert.deepEqual(integration.result_modules.map(module => module.section_ids), [expectedSections, expectedSections]);
+  for (const note of overall.packet.presentation.notes) {
+    for (const paragraph of [...finalFindings[note.language], ...initialSummary[note.language]]) assert.ok(note.content.includes(paragraph));
+  }
+  assert.ok(overall.instruction.includes('Compare conclusion-shaping summaries in the discussion or conclusion with the corresponding rendered results'),
+    'the dispatched task must compare the overall summaries with the supporting results');
+  assert.ok(/support into sufficiency or necessity.*only route/.test(overall.instruction), 'check claim strength');
+  assert.ok(/subject, affected object and direction.*production, consumption, promotion and inhibition/.test(overall.instruction), 'check mechanism direction');
+  assert.ok(/integration_decisions.*repair_owner:'writer'/s.test(overall.instruction), 'preserve the Integrator decision and route prose repair');
+
+  if (!flawed) {
+    assert.equal((await accept(session, overall.action, 'review', template.review)).status, 'reading_complete');
+    const done = await nextReadingAction(session);
+    assert.equal(done.status, 'reading_complete');
+    assert.equal(done.summary.budget.total_used, 10);
+    return;
+  }
+  const issues = [
+    'Discussion: “only way” overstates the joint-sufficiency Results and Interpretation module (paper p. 1). Retain the experiment-specific support and the Integrator’s bounded decision.',
+    'Discussion: “GDH1 consumed α-KG” misassigns the downstream use in the enzyme-direction Results and Interpretation module (paper p. 1). Lactylated GDH1 increased α-KG production and ALKBH5 used it.',
+  ].map((detail, index) => ({ severity: 'material', kind: index === 0 ? 'claim-strength' : 'mechanism-direction', detail,
+    repair_owner: 'writer', affected_languages: ['en', 'zh-CN'],
+    repair_scope: { status: 'located', section_ids: ['discussion'], knowledge_ids: [], visual_ids: [], editor_fields: [] },
+  }));
+  assert.equal((await accept(session, overall.action, 'review', { ...template.review, issues })).status, 'revision_required');
+  const writer = await readingAction();
+  assert.equal(writer.action.summary.task.id, 'en-r2');
+  assert.deepEqual(writer.packet.issues, issues);
+  const revised = template.views.map(view => ({ ...view, sections: view.sections.map(section => section.id === 'discussion'
+    ? { ...section, paragraphs: bounded[view.language] } : section) }));
+  await accept(session, writer.action, 'en-r2', revised[0]);
+  const translation = await readingAction();
+  assert.equal(translation.action.summary.task.id, 'zh-CN-r2');
+  await accept(session, translation.action, 'zh-CN-r2', revised[1]);
+  await accept(session, (await readingAction()).action, 'presentation-r2', { ...template.editor, views_fingerprint: readingFirstViewsFingerprint(revised) });
+  const local = await readingAction();
+  assert.equal(local.packet.review_scope, 'local');
+  assert.equal(local.packet.handoff, undefined);
+  assert.deepEqual(local.packet.issues, issues);
+  for (const note of local.packet.presentation.notes) {
+    for (const paragraph of bounded[note.language]) assert.ok(note.content.includes(paragraph));
+    for (const paragraph of initialSummary[note.language]) assert.ok(!note.content.includes(paragraph));
+  }
+  assert.equal((await accept(session, local.action, 'review-r2', template.review)).status, 'reading_complete');
+  const done = await nextReadingAction(session);
+  assert.equal(done.status, 'reading_complete');
+  assert.equal(done.summary.budget.total_used, 14);
+  const completed = await inspectReadingFirstPublicationSource(done.publication_source);
+  assert.equal(completed.recipe.checkpoint.state.reviews, 2);
+});
+
+test('external Writer reads accepted science and advances through the original owned result intake', async t => {
+  const { session } = await startSyntheticDrafting(t, { useDefaultProfile: true, externalWriter: true });
+  const next = await nextAction(session);
+  assert.equal(next.action, 'dispatch');
+  assert.equal(next.stage, 'reading');
+  assert.equal(next.port, 'current-collaboration');
+  assert.equal(next.summary.budget.total_used, 8);
+});
+
+for (const { sourceLanguage, correctCaption } of [
+  { sourceLanguage: 'en', correctCaption: false },
+  { sourceLanguage: 'zh-CN', correctCaption: false },
+  { sourceLanguage: 'en', correctCaption: true },
+]) test(`2.4 source-only original-page chart handoff (${sourceLanguage}, ${correctCaption ? 'visual correction' : 'new chart knowledge'})`, async t => {
+  const { f, template, runRoot, session: start, accept } = await startSyntheticDrafting(t, {
+    useDefaultProfile: true, sourceLanguage,
+    sessionOptions: { maxTotalCalls: 16, ...(correctCaption ? { enrichmentPolicy: { sources: [], allow_targeted_methods: true } } : {}) },
+  });
+  let session = start;
+  const targetLanguage = sourceLanguage === 'en' ? 'zh-CN' : 'en';
+  const viewFor = language => template.views.find(view => view.language === language);
+  const next = () => nextReadingAction(session);
+  const submit = async (file, value, action) => accept(session, action ?? await next(), file, value);
+  const packet = async action => JSON.parse((await readFile(action.arguments.prompt, 'utf8')).split('\n\n').at(-1));
+  const restart = async () => {
+    session = await resumeReadingSession({ runRoot });
+    await recordReadingEvent(session, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+  };
+  await submit(targetLanguage, viewFor(targetLanguage));
+  await submit('presentation', template.editor);
+  await recordReadingEvent(session, { kind: 'render-assets', renderOptions: {} });
+  const integration = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'integration' });
+  const handoff = JSON.parse(integration.bytes).presentation;
+  const [visual] = handoff.visuals;
+  const imagePath = join(runRoot, 'resources', 'results', 'figure.png');
+  const imageBytes = await readFile(imagePath);
+  const issue = {
+    severity: 'material', kind: 'chart-type-coverage', detail: 'Identify the chart shown on the assigned original page.',
+    repair_owner: 'science', affected_languages: ['en', 'zh-CN'],
+    repair_scope: { status: 'located', section_ids: ['findings'], knowledge_ids: correctCaption ? ['method'] : [], visual_ids: [visual.id], editor_fields: [] },
+    scientific_gap: { id: 'chart-panel-f', question: 'How is intensity displayed?', impact: 'It controls interpretation.',
+      severity: 'material', owner_role: 'results', source_kind: 'original_page', source_ids: [visual.source_id], target_sections: ['findings'] },
+  };
+  const first = await submit('review', { ...template.review, issues: [issue] });
+  if (!correctCaption) {
+    assert.equal(first.status, 'completed_with_limits');
+    const scope = { issue_id: 'issue-1', visual_id: visual.id, source_id: visual.source_id, panel: 'f' };
+    const plan = await recordReadingEvent(session, { kind: 'inspect-continuation', original_page_chart_repair: scope });
+    assert.equal(plan.can_continue, true, JSON.stringify(plan));
+    await recordReadingEvent(session, { kind: 'authorize-continuation', authorization: {
+      authorization_id: 'original-page-2.4', reason: 'Inspect the assigned original-page panel.', original_page_chart_repair: scope,
+      checkpoint_fingerprint: plan.checkpoint_fingerprint, issue_ids: plan.issue_ids, max_additional_calls: 0, max_additional_review_rounds: 0,
+    } });
+  } else assert.equal(first.status, 'revision_required');
+
+  const localized = (en, zh) => ({ en, 'zh-CN': zh });
+  const chartId = correctCaption ? 'method' : 'intensity-colors';
+  const chartLabel = localized('False-color intensity plot', '伪彩色强度图');
+  const panelLabel = localized('Intensity region', '强度区域');
+  const chartDefinition = localized(['Read intensity by matching the color to the legend.'], ['按色标将颜色对应到信号强度。']);
+  const display = structuredClone(template.presentationCatalog);
+  const [displayVisual] = display.visuals;
+  if (correctCaption) {
+    displayVisual.label = localized('Figure one, intensity', '图一 强度');
+    displayVisual.caption = localized('Recovered caption identifies the scale.', '更正的图注标明色标。');
+  } else {
+    display.knowledge.push({ id: chartId, kind: 'method', source_kind: 'method-background', title: chartLabel, paragraphs: chartDefinition });
+  }
+  displayVisual.chart_types = [{ knowledge_id: chartId, label: chartLabel, panel: 'f', panel_label: panelLabel }];
+  const sourceResult = originalLanguageFixture({
+    role: 'results', run_id: 'run', resolutions: [{ gap_id: issue.scientific_gap.id, classification: 'paper_fact', status: 'recovered',
+      explanation: localized('Color encodes the measured intensity.', '颜色编码测得的强度。')[sourceLanguage],
+      consequence: localized('Read intensity from the legend.', '按色标读取强度。')[sourceLanguage],
+      source_ids: [visual.source_id], target_sections: ['findings'] }],
+    visual_corrections: [{ visual_id: visual.id, source_id: visual.source_id, page: visual.locator.page,
+      label: displayVisual.label, caption: displayVisual.caption, chart_types: displayVisual.chart_types }],
+    ...(correctCaption ? {} : { chart_knowledge: display.knowledge.at(-1) }),
+  }, sourceLanguage);
+  const enrichment = await next();
+  assert.match(enrichment.arguments.prompt, /enrich-late-results\.txt$/);
+  if (!correctCaption) {
+    assert.match((await packet(enrichment)).original_page_chart_repair.result_contract, /source_language/);
+    for (const field of ['title', 'paragraphs']) {
+      const bilingual = structuredClone(sourceResult);
+      bilingual.chart_knowledge[field][targetLanguage] = display.knowledge.at(-1)[field][targetLanguage];
+      await assert.rejects(() => submit('enrich-late-results', bilingual, enrichment), {
+        code: 'READING_FIRST_ENRICHMENT_RESULT_INVALID', details: { field: `chart_knowledge.${field}.${targetLanguage}` },
+      });
+    }
+  }
+  await submit('enrich-late-results', sourceResult, enrichment);
+  await restart();
+
+  const revised = originalLanguageFixtureViews(template.views.map(view => {
+    const result = structuredClone(view);
+    delete result.knowledge_content;
+    result.enrichment_consumption = [{ gap_id: issue.scientific_gap.id, section_heading: view.sections.find(item => item.id === 'findings').heading }];
+    return result;
+  }), display, sourceLanguage);
+  const writer = await next();
+  const writerPacket = await packet(writer);
+  assert.deepEqual(writerPacket.handoff.presentation.visuals[0].caption, { [sourceLanguage]: displayVisual.caption[sourceLanguage] });
+  assert.deepEqual(writerPacket.handoff.presentation.visuals[0].chart_types, sourceResult.visual_corrections[0].chart_types);
+  assert.equal(writerPacket.handoff.presentation.knowledge_layout, 'shared-bilingual-1.0');
+  if (!correctCaption) assert.deepEqual(writerPacket.handoff.presentation.knowledge.at(-1), sourceResult.chart_knowledge);
+  const sourceView = revised.find(view => view.language === sourceLanguage);
+  assert.equal(sourceView.presentation_text, undefined);
+  if (!correctCaption) assert.deepEqual(sourceView.knowledge_content.at(-1), { id: chartId, paragraphs: chartDefinition[sourceLanguage] });
+  await submit(`${sourceLanguage}-r2`, sourceView, writer);
+  const translation = await next();
+  const { translation_context_ref } = await packet(translation);
+  const { translation_context: context } = JSON.parse(await readFile(translation_context_ref.path, 'utf8'));
+  const chartAddress = `visuals/${visual.id}/chart_types/0/label`;
+  assert.equal(context.presentation_text[chartAddress], chartLabel[sourceLanguage]);
+  const panelAddress = `visuals/${visual.id}/chart_types/0/panel_label`;
+  assert.equal(context.presentation_text[panelAddress], panelLabel[sourceLanguage]);
+  assert.equal(context.presentation_text[`visuals/${visual.id}/caption`], displayVisual.caption[sourceLanguage]);
+  const targetView = revised.find(view => view.language === targetLanguage);
+  assert.equal(targetView.presentation_text[chartAddress], chartLabel[targetLanguage]);
+  assert.equal(targetView.presentation_text[panelAddress], panelLabel[targetLanguage]);
+  if (!correctCaption) assert.deepEqual(targetView.knowledge_content.at(-1), { id: chartId, paragraphs: chartDefinition[targetLanguage] });
+  await submit(`${targetLanguage}-r2`, targetView, translation);
+  let editor = await next(), editorFile = 'presentation-r2';
+  const editorPacket = await packet(editor);
+  assert.deepEqual(editorPacket.presentation.visuals[0].caption, displayVisual.caption);
+  if (!correctCaption) assert.deepEqual(editorPacket.presentation.knowledge.find(item => item.id === chartId).title, chartLabel);
+  const editorResult = { ...template.editor, views_fingerprint: readingFirstViewsFingerprint(revised) };
+  if (correctCaption) {
+    assert.equal((await submit(editorFile, { ...editorResult, outside_scope: true }, editor)).status, 'completed_with_limits');
+    const plan = await recordReadingEvent(session, { kind: 'inspect-continuation' });
+    assert.equal(plan.can_continue, true, JSON.stringify(plan));
+    assert.deepEqual(plan.remaining_task_keys, ['presentation-r3', 'review-r2']);
+    const approve = chartTypes => recordReadingEvent(session, { kind: 'authorize-continuation', authorization: {
+      authorization_id: 'authorized-panel-correction', reason: 'Reuse the accepted chart label with the confirmed panel reference.',
+      checkpoint_fingerprint: plan.checkpoint_fingerprint, issue_ids: plan.issue_ids,
+      max_additional_calls: plan.required_additional_calls, max_additional_review_rounds: 0,
+      chart_type_corrections: [{ visual_id: visual.id, chart_types: chartTypes }],
+    } });
+    const correction = { ...sourceResult.visual_corrections[0].chart_types[0], panel: 'f,g' };
+    for (const invalid of [[], [{ ...correction, label: chartLabel }], [{ ...correction, label: { [sourceLanguage]: 'New unreviewed label' } }]]) {
+      await assert.rejects(() => approve(invalid), { code: 'READING_FIRST_VISUAL_CORRECTION_INVALID' });
+    }
+    assert.equal((await approve([correction])).status, 'authorized');
+    await restart();
+    editor = await next();
+    editorFile = 'presentation-r3';
+    assert.deepEqual((await packet(editor)).presentation.visuals[0].chart_types,
+      [{ ...displayVisual.chart_types[0], panel: 'f,g' }]);
+  }
+  const edited = await submit(editorFile, editorResult, editor);
+  assert.equal(edited.status, 'pending_review', JSON.stringify(edited));
+  assert.equal((await submit('review-r2', template.review)).status, 'reading_complete');
+  const complete = await next();
+  const source = await inspectReadingFirstPublicationSource(complete.publication_source);
+  const rebuilt = await inspectReadingFirstPublicationSource(await readingRuntime.restoreReadingFirstPublicationSource(source.recipe));
+  assert.deepEqual(rebuilt.candidate, source.candidate);
+  const [repairedVisual] = source.presentation.visuals;
+  assert.deepEqual({ id: repairedVisual.id, path: repairedVisual.path, source_id: repairedVisual.source_id, locator: repairedVisual.locator },
+    { id: visual.id, path: visual.path, source_id: visual.source_id, locator: visual.locator });
+  assert.deepEqual(repairedVisual.caption, displayVisual.caption);
+  assert.deepEqual(await readFile(imagePath), imageBytes);
+  assert.deepEqual((await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'integration' })).bytes, integration.bytes);
+  const checked = await recordReadingEvent(session, { kind: 'inspect-candidate' });
+  assert.equal(checked.status, 'passed');
+  const support = source.candidate.supportNotes.find(note => note.id === chartId);
+  assert.ok(support, chartId);
+  const supportText = await readFile(join(checked.output_root, support.path), 'utf8');
+  for (const note of source.candidate.notes) {
+    const rendered = await readFile(join(checked.output_root, note.path), 'utf8');
+    const navigation = rendered.split(note.language === 'en' ? '## Figures and tables' : '## 图表导航').at(-1);
+    assert.ok(navigation.includes(`[${displayVisual.label[note.language]}](#^rf-visual-${visual.id})`));
+    assert.ok(rendered.includes(`[${chartLabel[note.language]}](../methods/${encodeURIComponent(basename(support.path))}#`));
+    assert.ok(rendered.includes(panelLabel[note.language]));
+    assert.ok(rendered.includes(displayVisual.caption[note.language]));
+    if (!correctCaption) assert.ok(supportText.includes(chartDefinition[note.language][0]));
+  }
+});
+
+test('external Translation checkpoints a translated section and accepts the complete owned view through the session', async t => {
+  const { session, runRoot, template } = await startSyntheticDrafting(t, { useDefaultProfile: true, externalTranslation: true });
+  const action = await nextReadingAction(session);
+  assert.equal(action.port, 'opencode-go');
+  const record = JSON.parse(await readFile(action.summary.state_ref, 'utf8'));
+  const { request } = record.state.request_entries.find(entry => entry.request.emittedStep.action_id === action.action_id);
+  const translation = request.packet.backend.configuration.external_translation;
+  assert.equal(translation.taskId, request.task.task_id);
+  assert.equal(translation.runId, action.run_id);
+  for (const field of ['sourceViewRef', 'contextRef']) {
+    assert.ok(action.arguments.read_paths.some(row => row.path === translation[field].path && row.sha256 === translation[field].sha256));
+  }
+  const expected = template.views[1];
+  const transport = syntheticOpenCodeGo(t, (body, index) => {
+    if (index === 1) return { name: 'checkpoint_translation', args: { json: JSON.stringify({ sections: expected.sections.slice(0, 1) }) } };
+    assert.equal(index, 2);
+    const progress = JSON.parse(body.messages.at(-1).content);
+    assert.equal(progress.remaining_sections.includes(expected.sections[0].id), false);
+    const remainder = { ...expected, sections: expected.sections.slice(1) };
+    return { name: 'submit_owned_json', args: { json: JSON.stringify(remainder) } };
+  });
+  const accepted = await executeReadingExternalAction(session, { actionId: action.action_id });
+  assert.equal(accepted.status, 'observed', JSON.stringify(accepted));
+  assert.equal(transport.mock.callCount(), 2);
+  const owned = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: accepted.result.receipt.artifact_id });
+  assert.deepEqual(JSON.parse(owned.bytes), expected);
+  const next = await nextAction(session);
+  assert.equal(next.action, 'dispatch');
+  assert.equal(next.port, 'current-collaboration');
+  const nextState = JSON.parse(await readFile(next.summary.state_ref, 'utf8'));
+  assert.equal(nextState.state.request_entries.find(entry => entry.request.emittedStep.action_id === next.action_id).request.task.role, 'reading-editor');
+});
 
 test('a checkpointed paper identity correction preserves accepted default 2.4 work through rendering, review and publication recovery', async t => {
   const { f, template, session, runRoot, accept } = await startSyntheticDrafting(t, {
     useDefaultProfile: true, truncatedPaperId: true,
   });
-  await accept(session, await nextReadingAction(session), 'zh-CN', template.views[1]);
+  const translation = await nextReadingAction(session);
+  const translationInstruction = await readFile(translation.arguments.prompt, 'utf8');
+  const translationPacket = JSON.parse(translationInstruction.split('\n\n').at(-1));
+  const { translation_context: translationContext } = JSON.parse(await readFile(translationPacket.translation_context_ref.path, 'utf8'));
+  const sourceCaption = template.presentationCatalog.visuals[0].caption;
+  assert.equal(translationContext.presentation_text['visuals/fig-one/caption'], sourceCaption.en);
+  assert.equal(translationPacket.remaining_presentation_text.includes('visuals/fig-one/caption'), true);
+  const incomplete = structuredClone(template.views[1]);
+  delete incomplete.presentation_text['visuals/fig-one/caption'];
+  await assert.rejects(() => accept(session, translation, 'zh-CN', incomplete), { code: 'READING_FIRST_TRANSLATION_STRUCTURE_INVALID' });
+  await accept(session, translation, 'zh-CN', template.views[1]);
   await accept(session, await nextReadingAction(session), 'presentation', template.editor);
   const before = await nextAction(session);
   assert.equal(before.kind, 'render-assets');
@@ -345,13 +1055,16 @@ test('a checkpointed paper identity correction preserves accepted default 2.4 wo
     'reading/en.json', 'reading/zh-CN.json', 'reading/presentation.json'].map(path => join(runRoot, path))];
   const originalBytes = await Promise.all(protectedPaths.map(path => readFile(path)));
   const { prepared } = JSON.parse(originalBytes[1]).data;
+  const acceptedCatalog = JSON.parse(originalBytes[2]).presentation;
+  assert.deepEqual(acceptedCatalog.visuals[0].caption, { en: sourceCaption.en });
+  assert.deepEqual(Object.keys(acceptedCatalog.knowledge[0].title), ['en']);
   const binding = prepared.runControl.reading_first_binding;
   assert.equal(binding.configured_setup.instruction_profile, 'configured-reading-2.4');
   assert.equal(binding.handoff_profile, 'science-index-1.1');
   assert.equal(binding.configured_setup.frozen_support.science_index.metadata.profile, 'science-index-1.1');
   assert.equal(binding.presentation_profile, 'reading-editor-1.5');
   assert.deepEqual(binding.configured_setup.prompt_files.map(file => basename(file.path)),
-    ['science-configured-2.4.md', 'reading-configured-2.4.md', 'reading-editor-1.5.md']);
+    ['science-configured-2.4.md', 'reading-configured-2.4.md', 'reading-editor-1.5.md', 'source-only-1.0.md']);
   const event = { kind: 'identity-correction', authorization: {
     run_id: 'run', authorization_id: 'approved-truncation-repair', user_reply: '授权',
     checkpoint_fingerprint: checkpoint.checkpoint_fingerprint,
@@ -416,7 +1129,11 @@ test('a checkpointed paper identity correction preserves accepted default 2.4 wo
   for (const note of candidate.notes) {
     const content = await readFile(join(candidateRoot, note.path), 'utf8');
     assert.match(content, new RegExp('paper_id:.*' + identity.paper_id + '\\b'));
+    const language = note.path.endsWith('.en.md') ? 'en' : 'zh-CN';
+    assert.equal(content.includes(sourceCaption[language]), true);
   }
+  assert.ok(candidate.supportNotes.some(note => note.path.startsWith('Wiki/methods/')
+    && note.path.includes(template.presentationCatalog.knowledge[0].title['zh-CN'])));
   await assert.rejects(() => recordReadingEvent(completedSession, { ...event,
     authorization: { ...event.authorization, authorization_id: 'different-approval' } }),
     { code: 'READING_FIRST_PAPER_ID_CORRECTION_INVALID' });
@@ -1602,9 +2319,10 @@ for (const total of [10, 11]) test(`initial enrichment reserves the full chain a
   else { assert.equal(next.action, 'dispatch'); assert.match(next.arguments.prompt, /enrich-initial-evidence/); }
 });
 
-for (const scenario of [{ sourceLanguage: 'en' }, { sourceLanguage: 'zh-CN' }, { sourceLanguage: 'en', noRepairs: true }, { sourceLanguage: 'en', shortBudget: true }, { sourceLanguage: 'en', translationOnly: true }, { sourceLanguage: 'en', translationOnly: true, extraReview: true }, { sourceLanguage: 'en', visualCorrection: true }, { sourceLanguage: 'en', visualCorrection: true, chartTypeCorrection: true }, { sourceLanguage: 'en', blockedRecovery: true }, { sourceLanguage: 'en', visualCorrection: true, editorRecovery: true }, { sourceLanguage: 'en', methodArchive: 'new' }, { sourceLanguage: 'en', methodArchive: 'duplicate' }]) test(`late session repair ${JSON.stringify(scenario)}`, async t => {
-  const { sourceLanguage, noRepairs, shortBudget, translationOnly, visualCorrection, editorRecovery, chartTypeCorrection, blockedRecovery, extraReview, methodArchive } = scenario;
-  const f = await configuredFixture(t, { systemTemp: Boolean(methodArchive) }), template = await configuredSessionTemplate(t);
+for (const scenario of [{ sourceLanguage: 'en' }, { sourceLanguage: 'zh-CN' }, { sourceLanguage: 'en', noRepairs: true }, { sourceLanguage: 'en', shortBudget: true }, { sourceLanguage: 'en', shortBudget: true, transferToCodex: true }, { sourceLanguage: 'en', translationOnly: true }, { sourceLanguage: 'en', translationOnly: true, extraReview: true }, { sourceLanguage: 'en', visualCorrection: true }, { sourceLanguage: 'en', visualCorrection: true, chartTypeCorrection: true }, { sourceLanguage: 'en', blockedRecovery: true }, { sourceLanguage: 'en', visualCorrection: true, editorRecovery: true }, { sourceLanguage: 'en', methodArchive: 'new' }, { sourceLanguage: 'en', methodArchive: 'duplicate' }, { sourceLanguage: 'en', methodArchive: 'new', punctuatedMethod: true }]) test(`late session repair ${JSON.stringify(scenario)}`, async t => {
+  const { sourceLanguage, noRepairs, shortBudget, transferToCodex, translationOnly, visualCorrection, editorRecovery, chartTypeCorrection, blockedRecovery, extraReview, methodArchive, punctuatedMethod } = scenario;
+  const methodFilename = punctuatedMethod ? 'method, CD8+ & (中文).pdf' : 'method.pdf';
+  const f = await configuredFixture(t, { systemTemp: Boolean(methodArchive), ...(transferToCodex ? { host: 'dsh' } : {}) }), template = await configuredSessionTemplate(t);
   if (visualCorrection) {
     template.presentationCatalog.sources = [{ id: 'paper', path: template.presentationCatalog.source_pdf }];
     template.presentationCatalog.visuals[0].source_id = 'paper';
@@ -1613,11 +2331,15 @@ for (const scenario of [{ sourceLanguage: 'en' }, { sourceLanguage: 'zh-CN' }, {
   if (blockedRecovery) f.profile.capabilities = { task_continuation: continuationCapability() };
   let session = await createFrozenReading22({ ...f.options, sourceLanguage, includeRepairs: !noRepairs, maxTotalCalls: shortBudget ? 14 : 15, enrichmentPolicy: { sources: [], allow_targeted_methods: true } });
   const runRoot = join(f.root, 'runs', 'run'), content = await scienceOutputs(f, template.presentationCatalog);
+  let transferred = false;
   const accept = async (action, path, value) => {
     assert.equal(action.action, 'dispatch');
     const instructionPath = join(runRoot, 'instructions', path + '.txt');
     const nativePath = join(runRoot, 'native', path + '.json');
-    assert.equal(action.arguments.prompt, instructionPath);
+    if (transferred) {
+      assert.equal(action.host_action, 'collaboration.spawn_agent');
+      assert.deepEqual(action.arguments, { task_name: action.arguments.task_name, message: instructionPath, model: 'codex-test', reasoning_effort: 'medium', fork_turns: 'none' });
+    } else assert.equal(action.arguments.prompt, instructionPath);
     const instruction = await readFile(instructionPath, 'utf8');
     assert.ok(instruction.split(/\r?\n/).some(line => line.endsWith(': ' + nativePath)), 'expected the assigned native output path in ' + instructionPath);
     const observation = observe(action);
@@ -1657,6 +2379,30 @@ for (const scenario of [{ sourceLanguage: 'en' }, { sourceLanguage: 'zh-CN' }, {
     assert.equal(plan.can_continue,true);
     assert.equal(plan.required_additional_calls,1);
     assert.equal(plan.remaining_task_keys[0],'enrich-late-evidence');
+    if (transferToCodex) {
+      const initialCheckpoint = await readFile(terminal.summary.state_ref);
+      const dispatch = { tool: 'collaboration.spawn_agent', model_argument: 'model', effort_argument: 'reasoning_effort', instruction_argument: 'message', task_name_argument: 'task_name', fresh_context: { argument: 'fork_turns', value: 'none' }, result_handle: f.profile.dispatch.result_handle };
+      const hostProfile = { ...f.profile, host: 'codex', dispatch, session: { model: 'codex-test', reasoning_effort: 'medium' }, models: [{ model: 'codex-test', reasoning_efforts: ['medium'] }] };
+      const evidence = { ...f.evidence, current_host: { name: 'codex', reference: 'synthetic Codex session' }, dispatch: { ...f.evidence.dispatch, tool: dispatch.tool }, fresh_context: { source: 'tool-schema', reference: 'synthetic Codex tool', ...dispatch.fresh_context } };
+      const path = join(f.root, 'config', 'apa.local.json'), config = JSON.parse(await readFile(path));
+      config.host = { name: 'codex', dispatch };
+      const choice = { mode: 'explicit', ...hostProfile.session };
+      config.models = { science: choice, overrides: {}, roles: Object.fromEntries(Object.keys(config.models.roles).map(role => [role, choice])) };
+      await writeFile(path, JSON.stringify(config));
+      const inspected = await recordReadingEvent(session, { kind: 'inspect-host-transfer' });
+      assert.equal(inspected.can_transfer, true);
+      assert.equal(inspected.checkpoint_fingerprint, plan.checkpoint_fingerprint);
+      const event = { kind: 'authorize-host-transfer', hostProfile, evidence, authorization: { authorization_id: 'switch-to-codex', user_reply: 'Use Codex for the remaining work.', checkpoint_fingerprint: inspected.checkpoint_fingerprint } };
+      await assert.rejects(() => recordReadingEvent(session, { ...event, authorization: { ...event.authorization, checkpoint_fingerprint: 'sha256:' + '0'.repeat(64) } }), /HOST_TRANSFER_CHECKPOINT_INVALID/);
+      assert.equal((await recordReadingEvent(session, event)).recorded, true);
+      assert.deepEqual(await readFile(terminal.summary.state_ref), initialCheckpoint);
+      session = await resumeReadingSession({ runRoot });
+      assert.equal((await recordReadingEvent(session, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence })).status, 'blocked');
+      assert.equal((await recordReadingEvent(session, { kind: 'runtime-evidence', hostProfile, evidence })).status, 'pass');
+      assert.equal((await recordReadingEvent(session, event)).recorded, true);
+      assert.deepEqual(await recordReadingEvent(session, { kind: 'inspect-continuation' }), plan);
+      transferred = true;
+    }
     await recordReadingEvent(session,{kind:'authorize-continuation',authorization:{authorization_id:'late-gap-budget',
       reason:'Approved late gap and downstream repairs',checkpoint_fingerprint:plan.checkpoint_fingerprint,issue_ids:plan.issue_ids,
       max_additional_calls:plan.recommended_additional_calls,max_additional_review_rounds:0}});
@@ -1666,7 +2412,7 @@ for (const scenario of [{ sourceLanguage: 'en' }, { sourceLanguage: 'zh-CN' }, {
   if (methodArchive) {
     const folder = join(runRoot, 'sources', 'enrich-late-evidence');
     await mkdir(folder, { recursive: true });
-    const path = join(folder, 'method.pdf'), bytes = Buffer.from('Synthetic accepted method document');
+    const path = join(folder, methodFilename), bytes = Buffer.from('Synthetic accepted method document');
     await writeFile(path, bytes);
     if (methodArchive === 'duplicate') await writeFile(join(f.root, 'Clippings', 'same-method.pdf'), bytes);
     archivedMethod = { id: 'used-method', path, sha256: 'sha256:' + createHash('sha256').update(bytes).digest('hex'), byte_length: bytes.length,
@@ -1793,6 +2539,20 @@ for (const scenario of [{ sourceLanguage: 'en' }, { sourceLanguage: 'zh-CN' }, {
     await recordReadingEvent(session, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
   }
   const done = await nextReadingAction(session);
+  if (transferToCodex) {
+    assert.equal(done.summary.budget.initial_dispatches, 15);
+    assert.equal(done.summary.budget.total_limit, 15);
+    const ready = await inspectReadingFirstPublicationSource(done.publication_source);
+    const entries = ready.recipe.checkpoint.state.request_entries;
+    const original = entries.filter(entry => !entry.request.packet.backend.configuration.host_transfer_authorization_id);
+    const transferred = entries.filter(entry => entry.request.packet.backend.configuration.host_transfer_authorization_id === 'switch-to-codex');
+    assert.equal(original.length, 4);
+    assert.equal(transferred.length, 5);
+    assert.ok(original.every(entry => entry.consumed && entry.request.emittedStep.action === 'Agent' && entry.request.packet.requested_model === 'm'));
+    assert.ok(transferred.every(entry => entry.consumed && entry.request.emittedStep.action === 'collaboration.spawn_agent' && entry.request.packet.requested_model === 'codex-test'));
+    assert.equal(ready.recipe.binding.host.name, 'dsh');
+    await readingRuntime.restoreReadingFirstPublicationSource(ready.recipe);
+  }
   if (extraReview) {
     assert.equal(done.summary.budget.total_limit, 17);
     const ready = await inspectReadingFirstPublicationSource(done.publication_source);
@@ -1822,8 +2582,13 @@ for (const scenario of [{ sourceLanguage: 'en' }, { sourceLanguage: 'zh-CN' }, {
       resources: [{ path: inspected.presentation.source_pdf, source_path: original.path, sha256: original.sha256, byte_length: original.byte_length },
         ...inspected.results_resource_manifest.resources.map(({ path, source_path, sha256, byte_length }) => ({ path, source_path, sha256, byte_length }))] });
     assert.equal(result.status, 'committed', JSON.stringify(result.error));
-    const report = result.publication_sources, target = methodArchive === 'new' ? 'Raw/run/method.pdf' : 'Clippings/same-method.pdf';
-    for (const note of inspected.candidate.notes) assert.ok((await readFile(join(f.root, note.path), 'utf8')).includes('../../' + target));
+    const report = result.publication_sources, target = methodArchive === 'new' ? 'Raw/run/' + methodFilename : 'Clippings/same-method.pdf';
+    for (const note of inspected.candidate.notes) {
+      const content = await readFile(join(f.root, note.path), 'utf8');
+      const destinations = [...content.matchAll(/\]\(([^)\n]+)\)/g)].map(match => decodeURI(match[1]));
+      assert.ok(destinations.includes('../../' + target));
+      if (punctuatedMethod) assert.doesNotMatch(content, /method%2C|CD8%2B|%26|\(中文\)\.pdf\)/);
+    }
     if (methodArchive === 'new') {
       assert.equal(report.raw_supplements[0].path, target);
       assert.equal(report.raw_supplements[0].title, archivedMethod.title);

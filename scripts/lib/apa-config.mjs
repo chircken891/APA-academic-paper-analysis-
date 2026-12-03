@@ -7,7 +7,7 @@ import { inspectHostCapabilities } from './apa-host-capabilities.mjs';
 import { evaluateReadingPreflight } from './reading-preflight.mjs';
 export { evaluateReadingPreflight } from './reading-preflight.mjs';
 import { deriveSetupIssues } from './apa-setup-issues.mjs';
-import { APA_SCIENCE_ROLES } from '../apa-model-policy.mjs';
+import { APA_SCIENCE_ROLES, conflictingHostFixedArguments, openCodeGoRoleCapability } from '../apa-model-policy.mjs';
 
 export { APA_SCIENCE_ROLES };
 
@@ -24,6 +24,13 @@ const checkQueryPreferences = new Ajv({ allErrors: true }).compile(configSchema.
 const checkHostProfileShape = new Ajv({ allErrors: true }).addSchema(configSchema, 'apa-config').getSchema('apa-config#/definitions/hostProfile');
 const checkIssueLedgerShape = new Ajv({ allErrors: true }).addSchema(configSchema, 'apa-config').getSchema('apa-config#/definitions/issueLedger');
 export const APA_REASONING_EFFORTS = Object.freeze([...configSchema.definitions.reasoningEffort.enum]);
+const externalApiFields = configSchema.definitions.externalApiChoice.properties;
+export const APA_EXTERNAL_API_OPTION = Object.freeze({
+  provider: externalApiFields.provider.const,
+  modelPattern: externalApiFields.model.pattern,
+  effortPattern: externalApiFields.reasoning_effort.pattern,
+  credentialEnvPattern: externalApiFields.credential_env.pattern
+});
 export const APA_QUERY_DEFAULTS = Object.freeze({ answer_language: 'question', detail: 'adaptive', audience: 'adaptive' });
 const clone = value => structuredClone(value);
 const blank = () => ({ schema_version: APA_CONFIG_VERSION });
@@ -44,6 +51,16 @@ export function validateApaConfig(config, { repoRoot = process.cwd(), complete =
   if (!['reading', 'query'].includes(capability)) throw error('APA_CONFIG_CAPABILITY_INVALID', 'use reading or query');
   const validShape = checkSchema(config);
   const errors = validShape ? [] : checkSchema.errors.map(item => `${item.instancePath || '/'} ${item.message}`);
+  if (validShape && config.host?.dispatch?.fixed_arguments) {
+    for (const key of conflictingHostFixedArguments(config.host.dispatch)) errors.push(`host.dispatch.fixed_arguments.${key} conflicts with a mapped dispatch argument`);
+  }
+  if (validShape) {
+    for (const [key, choice] of modelChoiceEntries(config)) {
+      if (choice?.mode === 'external-api' && !openCodeGoRoleCapability(externalRoleModel(choice))) {
+        errors.push(`${key} must select a model and effort from its API capability declaration`);
+      }
+    }
+  }
   for (const [key, value] of Object.entries(config?.paths ?? {})) {
     if (typeof value === 'string' && !contained(repoRoot, absolute(repoRoot, value))) errors.push(`paths.${key} must be inside repository`);
   }
@@ -71,6 +88,17 @@ function modelChoiceEntries(config) {
     ...APA_CONFIG_ROLES.map(role => [`models.roles.${role}`, config?.models?.roles?.[role]])];
 }
 
+function externalRoleModel({ model, reasoning_effort, provider, credential_env, capabilities }) {
+  return {
+    model, ...(reasoning_effort === undefined ? {} : { reasoning_effort }),
+    external_api: { provider, credential_env, ...(capabilities === undefined ? {} : { capabilities: clone(capabilities) }) }
+  };
+}
+
+export function hasSavedExternalApi(config) {
+  return modelChoiceEntries(config).some(([, choice]) => choice?.mode === 'external-api');
+}
+
 export function loadApaConfig({ repoRoot = process.cwd() } = {}) {
   const configPath = path.resolve(repoRoot, 'config/apa.local.json');
   const exists = fs.existsSync(configPath);
@@ -96,7 +124,10 @@ function set(object, key, value, remove = false) {
 function merge(target, source) {
   for (const [key, value] of Object.entries(source)) {
     if (key === 'schema_version') continue;
-    if (value && typeof value === 'object' && !Array.isArray(value) && !Object.hasOwn(value, 'mode')) {
+    if (key === 'host' && (value?.dispatch?.fixed_arguments || target.host?.dispatch?.fixed_arguments)) {
+      // Fixed arguments belong to the selected host's complete dispatch declaration.
+      target.host = clone(value);
+    } else if (value && typeof value === 'object' && !Array.isArray(value) && !Object.hasOwn(value, 'mode')) {
       target[key] ??= {};
       merge(target[key], value);
     } else target[key] = clone(value);
@@ -184,6 +215,14 @@ export function loadIssueLedger(file) {
 
 function validateHostProfile(profile) {
   if (!checkHostProfileShape(profile)) throw error('APA_HOST_PROFILE_INVALID', checkHostProfileShape.errors.map(item => `${item.instancePath || '/'} ${item.message}`).join('; '));
+  if (profile.dispatch?.fixed_arguments) {
+    const conflicts = conflictingHostFixedArguments(profile.dispatch);
+    const continuation = profile.capabilities?.task_continuation?.continuation;
+    if (continuation?.tool === profile.dispatch.tool && Object.hasOwn(profile.dispatch.fixed_arguments, continuation.handle_argument)) {
+      conflicts.push(continuation.handle_argument);
+    }
+    if (conflicts.length) throw error('APA_HOST_PROFILE_INVALID', `dispatch.fixed_arguments conflicts with mapped arguments: ${conflicts.join(', ')}`);
+  }
   if (new Set(profile.models.map(item => item.model)).size !== profile.models.length) throw error('APA_HOST_PROFILE_INVALID', 'duplicate model');
 }
 
@@ -232,6 +271,7 @@ export function resolveApaConfig({ config, repoRoot = process.cwd(), mainSession
   const validation = validateApaConfig(config, { repoRoot, complete: true, capability });
   if (!validation.valid) throw error('APA_CONFIG_INCOMPLETE', [...validation.errors, ...validation.missing, ...validation.conflicts].join('; '));
   const resolveChoice = choice => {
+    if (choice.mode === 'external-api') return externalRoleModel(choice);
     const pair = choice.mode === 'follow-main' ? mainSession : choice;
     // A host without a reasoning parameter saves no effort; the absence is kept rather than filled with a default.
     if (!pair || typeof pair.model !== 'string' || !pair.model.trim() || pair.reasoning_effort !== undefined && !APA_REASONING_EFFORTS.includes(pair.reasoning_effort)) throw error('APA_MAIN_SESSION_INVALID');

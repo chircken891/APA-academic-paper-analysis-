@@ -1,4 +1,5 @@
 // Read-only interpretation of the current agent's evidence. Never invokes a host or applies settings.
+import { buildHostDispatchArguments, checkHostToolArguments } from '../apa-model-policy.mjs';
 import { inspectAchievement, inspectAdapters } from './apa-host-achievement.mjs';
 
 const checks = [
@@ -10,9 +11,16 @@ const checks = [
   ['threshold_compaction', '阈值自动压缩', '核对安装版本、有效配置后端、计量口径及容量；获批实测时记录触发事件与压缩后信息保留。'],
 ];
 const limited = row => { if (row.status === 'detected') row.status = 'conditional'; };
+const named = value => typeof value === 'string' && Boolean(value.trim());
+const argumentName = value => named(value) && !['__proto__', 'constructor', 'prototype'].includes(value);
+
+export function continuationParentSessionCode(original, current) {
+  if (!named(original) || !named(current)) return 'HOST_CONTINUATION_PARENT_SESSION_UNKNOWN';
+  return original === current ? null : 'HOST_CONTINUATION_PARENT_SESSION_MISMATCH';
+}
 
 /** Resolve only evidence-backed continuation of the original task. No host call or setting write occurs here. */
-export function resolveHostContinuation(profile, { hostName, handle, message } = {}) {
+export function resolveHostContinuation(profile, { hostName, handle, message, originalDispatchArguments, originalParentSessionId, currentParentSessionId } = {}) {
   const finding = profile?.capabilities?.task_continuation;
   const result = (status, code) => ({ status, code });
   if (['unsupported', 'blocked'].includes(finding?.status)) return result(finding.status, 'HOST_CONTINUATION_UNAVAILABLE');
@@ -20,13 +28,51 @@ export function resolveHostContinuation(profile, { hostName, handle, message } =
   if (!hostName || profile.host !== hostName || finding.scope !== 'current-session') return result('blocked', 'HOST_CONTINUATION_HOST_MISMATCH');
   const contract = finding.continuation;
   if (!contract || contract.same_context !== true || contract.original_host_accessible !== true) return result('blocked', 'HOST_CONTINUATION_CONTEXT_UNAVAILABLE');
-  const named = value => typeof value === 'string' && Boolean(value.trim());
-  if (![contract.tool, contract.handle_argument, contract.instruction_argument].every(named)
-    || contract.handle_argument === contract.instruction_argument || ['__proto__', 'constructor', 'prototype'].some(key => [contract.handle_argument, contract.instruction_argument].includes(key))) return result('blocked', 'HOST_CONTINUATION_CONTRACT_INVALID');
+  if (!named(contract.tool) || ![contract.handle_argument, contract.instruction_argument].every(argumentName)
+    || contract.handle_argument === contract.instruction_argument) return result('blocked', 'HOST_CONTINUATION_CONTRACT_INVALID');
   if (!named(handle)) return result('blocked', 'HOST_HANDLE_UNKNOWN');
   if (!named(message)) return result('blocked', 'HOST_CONTINUATION_MESSAGE_REQUIRED');
-  return { status: 'detected', code: null, host_action: contract.tool,
-    arguments: { [contract.handle_argument]: handle, [contract.instruction_argument]: message }, evidence: structuredClone(finding.evidence) };
+  if (contract.requires_same_parent_session === true) {
+    const code = continuationParentSessionCode(originalParentSessionId, currentParentSessionId);
+    if (code) return result('blocked', code);
+  }
+
+  const args = { [contract.handle_argument]: handle, [contract.instruction_argument]: message };
+  const mapping = contract.from_dispatch_arguments;
+  if (mapping !== undefined) {
+    if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return result('blocked', 'HOST_CONTINUATION_CONTRACT_INVALID');
+    const entries = Object.entries(mapping);
+    if (!entries.length || entries.some(([target, source]) => !argumentName(target) || !argumentName(source) || Object.hasOwn(args, target))) {
+      return result('blocked', 'HOST_CONTINUATION_CONTRACT_INVALID');
+    }
+    const missing = entries.filter(([, source]) => !originalDispatchArguments || !Object.hasOwn(originalDispatchArguments, source)
+      || originalDispatchArguments[source] === undefined).map(([target]) => target);
+    if (missing.length) return { ...result('blocked', 'HOST_CONTINUATION_ORIGINAL_ARGUMENTS_MISSING'), missing_arguments: missing };
+    for (const [target, source] of entries) args[target] = structuredClone(originalDispatchArguments[source]);
+  }
+
+  const required = checkHostToolArguments(profile.tool_requirements?.continuation, contract.tool, args);
+  if (required.status === 'blocked') {
+    const missing = required.missing_arguments;
+    return { ...result('blocked', missing?.length ? 'HOST_CONTINUATION_REQUIRED_ARGUMENTS_MISSING' : 'HOST_CONTINUATION_TOOL_REQUIREMENTS_INVALID'),
+      ...(missing?.length ? { missing_arguments: missing } : {}), reason: required.reason };
+  }
+  return { status: 'detected', code: null, host_action: contract.tool, arguments: args, evidence: structuredClone(finding.evidence) };
+}
+
+function inspectContinuation(config, profile, contract) {
+  let originalDispatchArguments;
+  if (contract?.from_dispatch_arguments && profile?.dispatch) {
+    const model = { model: profile.session?.model ?? 'capability-probe' };
+    if (profile.dispatch.effort_argument && profile.session?.reasoning_effort) model.reasoning_effort = profile.session.reasoning_effort;
+    try {
+      originalDispatchArguments = buildHostDispatchArguments(profile.dispatch, { taskName: 'capability_probe', message: 'capability-probe', model });
+    } catch (error) {
+      return { status: 'blocked', code: 'HOST_CONTINUATION_DISPATCH_INVALID', reason: error.message };
+    }
+  }
+  return resolveHostContinuation(profile, { hostName: config.host?.name ?? profile?.host, handle: 'capability-probe', message: 'capability-probe',
+    originalDispatchArguments, originalParentSessionId: 'capability-probe', currentParentSessionId: 'capability-probe' });
 }
 
 function inspectThreshold(row, input) {
@@ -108,10 +154,11 @@ export function inspectHostCapabilities(config, profile, repoRoot = process.cwd(
       }
     }
     if (id === 'task_continuation') {
-      const resolved = resolveHostContinuation(profile, { hostName: config.host?.name ?? profile?.host, handle: 'capability-probe', message: 'capability-probe' });
+      const resolved = inspectContinuation(config, profile, input?.continuation);
       row.status = resolved.status;
       if (input?.continuation) row.continuation = structuredClone(input.continuation);
-      if (resolved.code) row.limitations.push(resolved.code);
+      if (resolved.code) row.limitations.push([resolved.code, ...(resolved.missing_arguments ?? []), resolved.reason].filter(Boolean).join(' '));
+      if (resolved.status === 'detected' && !profile.tool_requirements?.continuation) row.limitations.push('未核实续接工具的必填参数清单。');
       row.limitations.push('检测只解释当前宿主提供的能力证据；不派发任务、不保存配置，真实续接另行记录。');
     }
     if (id === 'threshold_compaction') inspectThreshold(row, input?.threshold);

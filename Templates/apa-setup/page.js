@@ -11,7 +11,7 @@ const skillHelp = { 'nature-writing': '帮助组织科学论证和解释方法�
 export const groups = [
   { id: 'host', title: '运行宿主与子代理派发', help: '阅读时，各角色由当前宿主（如 Codex、Claude Code）派发子代理执行。这里保存的派发方式来自助手对自身环境的检测：用哪个工具、模型和推理强度参数叫什么、怎样保证子代理从全新上下文开始。换宿主后请让助手重新检测，再决定是否更新。' },
   { id: 'query', title: '知识库查询', help: '选择库内回答使用的模型、默认语言、详略和讲解对象。当次问题中的明确要求优先；未配置时跟随问题语言，按问题决定详略和讲解程度。查询只用一个回答任务，不要求配置论文阅读依赖。专题候选复用“存放位置”中的阅读候选目录，表达规则复用“可选写作指导”；保存已有回答不会因这些默认偏好自动重写正文。' },
-  { id: 'models', title: '角色模型', help: '论文阅读的十一个角色按理想的模型分配分成四组，同组一起设置：选择方式、模型和推理强度后写入组内全部角色。下面只说明各组的相对强弱，页面不预选模型，也不推荐具体模型；也可以展开页面下方的“按角色单独设置”逐个修改。同一角色不能既用组设置、又用单独设置。跟随主会话会在新论文运行开始时固定下来，中途改会话设置不会改变该次运行。' },
+  { id: 'models', title: '角色模型', help: '论文阅读的十一个角色分为四组。先为整组选择模型和推理强度，再在“按角色单独设置”中勾选需要单独配置的角色。生成配置时，单独设置优先于组设置，与勾选顺序无关。跟随主会话的模型会在新论文运行开始时固定下来。' },
   { id: 'roles', title: '按角色单独设置（可选）', help: '只有想让某个角色与所在组不同时才填写，这里列出全部十一个角色。专项分析组的角色（研究设计与方法、结果与图表、解释与局限、科学阅读综合）未单独设置时沿用该组的共同模型；证据梳理与内容整合未单独设置时也沿用它。已有单独设置若不再需要，请在“去除配置”中移除该项，恢复继承。', collapsed: true },
   { id: 'paths', title: '工作文件和阅读笔记存到哪里', location: true, help: '三个目录分别存放执行记录、解析资料和最终阅读候选，不需要自己为每篇论文建目录，系统会追加独立运行编号。填写相对于上一步所选项目的路径，例如 Eval/apa-v3/runs；也可用位于该项目内的绝对路径。改路径只影响新运行，不会搬动已有文件。' },
   { id: 'parser', title: 'MinerU PDF 解析环境放在哪里', location: true, help: 'MinerU 把 PDF 转为后续阅读所需的文字、表格和图片。这一块选择已安装的环境，不选择语言模型。运行目录是必填项，可填写项目内相对路径（如 .runtime/mineru），或已有外部环境的绝对路径；若还没有安装，先让助手检测并报告缺项与安装目标，再决定安装。仅填写路径不会安装软件。' },
@@ -67,28 +67,81 @@ export function describeGroupCurrent(config, group) {
   return current.perKey.map(item => `${roleNames[item.role]}：${item.value === undefined ? '未配置' : describeValue(item.value, item.key)}`).join('；');
 }
 
-const roleLabel = role => `${roleNames[role]}（${role}）`;
 
-export function modelFieldValue(label, values, hostProfile = null) {
+function apiModelFor(option, model, current) {
+  const detected = option?.models.find(item => item.id === model);
+  if (current?.mode !== 'external-api' || current.provider !== option?.provider || current.model !== model) return detected;
+  const efforts = detected?.efforts ?? (current.capabilities?.efforts ?? []).map(value => ({ value, status: 'saved' }));
+  const displayed = detected ?? { id: model, efforts, imageInput: current.capabilities?.image_input };
+  if (!current.reasoning_effort || efforts.some(item => item.value === current.reasoning_effort)) return displayed;
+  return { ...displayed, efforts: [...efforts, { value: current.reasoning_effort, status: 'saved' }] };
+}
+
+function externalApiChoice({ model, reasoning_effort, provider, credential_env }, option, current) {
+  if (!option || provider !== option.provider) throw new Error('此页尚未开启该外部 API 的角色设置。');
+  const detected = apiModelFor(option, model, current);
+  if (!detected) throw new Error('请选择已列出的 API 模型。');
+  if (detected.efforts.length
+    ? !detected.efforts.some(item => item.value === reasoning_effort)
+    : Boolean(reasoning_effort)) throw new Error('请选择此 API 模型的推理档位。');
+  if (typeof credential_env !== 'string' || !new RegExp(option.credentialEnvPattern).test(credential_env)) throw new Error('此选择缺少有效的 API 凭据引用，请让助手更新检测结果。');
+  const live = option.models.find(item => item.id === model);
+  const usableLive = live && (reasoning_effort
+    ? live.efforts.some(item => item.value === reasoning_effort)
+    : !live.efforts.length);
+  const capabilities = usableLive ? {
+    efforts: live.efforts.map(item => item.value),
+    reasoning_supported: live.reasoningSupported ?? Boolean(live.efforts.length),
+    ...(live.imageInput === undefined ? {} : { image_input: live.imageInput })
+  } : current?.capabilities;
+  return {
+    mode: 'external-api', provider, model, ...(reasoning_effort ? { reasoning_effort } : {}), credential_env,
+    ...(capabilities ? { capabilities } : {})
+  };
+}
+
+function validExternalApiBackup(value, option) {
+  const { model, reasoning_effort, credential_env, capabilities } = value;
+  const validEffort = effort => typeof effort === 'string' && new RegExp(option.effortPattern).test(effort);
+  if (typeof model !== 'string' || !new RegExp(option.modelPattern).test(model)
+    || reasoning_effort !== undefined && !validEffort(reasoning_effort)
+    || typeof credential_env !== 'string' || !new RegExp(option.credentialEnvPattern).test(credential_env)
+    || Object.keys(value).some(field => !['mode', 'provider', 'model', 'reasoning_effort', 'credential_env', 'capabilities'].includes(field))) return false;
+  if (capabilities === undefined) return model === 'deepseek-v4.1-flash' && ['high', 'max'].includes(reasoning_effort);
+  if (!capabilities || typeof capabilities.reasoning_supported !== 'boolean' || !Array.isArray(capabilities.efforts)
+    || !capabilities.efforts.every(validEffort) || new Set(capabilities.efforts).size !== capabilities.efforts.length
+    || Object.hasOwn(capabilities, 'image_input') && typeof capabilities.image_input !== 'boolean'
+    || Object.keys(capabilities).some(field => !['efforts', 'reasoning_supported', 'image_input'].includes(field))) return false;
+  return capabilities.efforts.length
+    ? capabilities.reasoning_supported && capabilities.efforts.includes(reasoning_effort)
+    : reasoning_effort === undefined;
+}
+
+export function modelFieldValue(label, values, hostProfile = null, externalApi = null, current) {
   if (!values.mode) throw new Error(`请填写已选择的 ${label}；需要清除时使用去除配置。`);
+  if (values.mode === 'external-api') return externalApiChoice({
+    provider: externalApi?.provider, model: values.apiModel, reasoning_effort: values.apiEffort,
+    credential_env: current?.mode === 'external-api' && current.provider === externalApi?.provider ? current.credential_env : externalApi?.credential_env
+  }, externalApi, current);
   const value = fieldValue({ type: 'model' }, values);
   const efforts = effortOptionsFor(hostProfile, value.model);
   if (values.mode === 'explicit' && (!value.model || !value.reasoning_effort && (efforts === null || efforts.length))) throw new Error(`请填写 ${label} 的模型与推理强度。`);
   return value;
 }
 
-// Merges group choices and individual role choices into the changed keys; a key chosen both ways is refused.
-export function collectModelSet({ config, hostProfile = null, groupSelections = {}, roleSelections = {} }) {
+// Resolve the effective choice for each key before comparing it with the saved configuration.
+export function collectModelSet({ config, hostProfile = null, externalApi = null, groupSelections = {}, roleSelections = {} }) {
   const chosen = {};
   for (const [id, values] of Object.entries(groupSelections)) {
     const group = modelGroups.find(item => item.id === id);
-    const value = modelFieldValue(`${group.title}组`, values, hostProfile);
-    group.keys.forEach((key, index) => {
-      if (key in roleSelections) throw new Error(`${roleLabel(group.roles[index])}同时被“${group.title}”组和“按角色单独设置”选择，请二选一。`);
-      chosen[key] = value;
-    });
+    for (const key of group.keys) {
+      if (Object.hasOwn(roleSelections, key)) continue;
+      chosen[key] = modelFieldValue(`${group.title}组`, values, hostProfile, externalApi, getValue(config, key));
+    }
   }
-  for (const [key, values] of Object.entries(roleSelections)) chosen[key] = modelFieldValue(fields.find(field => field.key === key).label, values, hostProfile);
+  for (const [key, values] of Object.entries(roleSelections)) {
+    chosen[key] = modelFieldValue(fields.find(field => field.key === key).label, values, hostProfile, key === 'models.query' ? null : externalApi, getValue(config, key));
+  }
   return Object.fromEntries(Object.entries(chosen).filter(([key, value]) => JSON.stringify(getValue(config, key)) !== JSON.stringify(value)));
 }
 
@@ -106,6 +159,7 @@ export function describeValue(value, key) {
   if (value === undefined && field?.defaultValue) return `未配置；默认${field.optionNames[field.defaultValue]}`;
   if (value === undefined) return '尚未配置';
   if (value?.mode === 'follow-main') return '跟随主会话（在新运行开始时固定）';
+  if (value?.mode === 'external-api') return `通过 API 执行 · ${value.model}${value.reasoning_effort ? ` · ${value.reasoning_effort}` : ''}`;
   if (value?.mode === 'explicit') return value.reasoning_effort === undefined ? `${value.model}；无推理强度参数` : `${value.model}；推理强度：${optionNames[value.reasoning_effort] || value.reasoning_effort}`;
   if (key === 'host' && value?.dispatch) return describeDispatch(value.name, value.dispatch);
   if (value && typeof value === 'object' && 'enabled' in value) return value.enabled ? `启用；${value.path || '尚未填写 SKILL.md 路径'}` : '不使用';
@@ -146,7 +200,8 @@ export function describeDispatch(name, dispatch) {
   const effort = dispatch.effort_argument ? `推理强度参数 ${dispatch.effort_argument}` : '无推理强度参数';
   const fresh = dispatch.fresh_context ? `新上下文 ${dispatch.fresh_context.argument}=${JSON.stringify(dispatch.fresh_context.value)}` : '默认即新上下文';
   const model = dispatch.model_argument ? `模型参数 ${dispatch.model_argument}` : '不能选择模型（子代理沿用主会话）';
-  return `${name}：${dispatch.tool}（${model}，${effort}，任务参数 ${dispatch.instruction_argument}，${fresh}）`;
+  const fixed = Object.entries(dispatch.fixed_arguments ?? {}).map(([key, value]) => `${key}=${JSON.stringify(value)}`);
+  return `${name}：${dispatch.tool}（${model}，${effort}，任务参数 ${dispatch.instruction_argument}，${fresh}${fixed.length ? `，固定参数 ${fixed.join('、')}` : ''}）`;
 }
 
 // Effort choices for a model: null when no host profile lists it (manual entry keeps the full vocabulary).
@@ -498,7 +553,10 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
   byId('project-root').textContent = repoRoot || '未记录（请让助手以已确认的项目路径重新生成本页）';
   byId('location').textContent = `配置文件${snapshot.exists ? '已读取' : '尚未保存'}：${snapshot.path || 'config/apa.local.json'}`;
   const readiness = readinessMessages(inspection, queryInspection, hostProfile);
-  byId('host-readiness').textContent = readiness.host;
+  const dispatchCheck = inspection?.reading_preflight?.checks?.find(check => check.id === 'dispatch');
+  byId('host-readiness').textContent = dispatchCheck?.argument_coverage?.status === 'blocked'
+    ? `${readiness.host} 派发参数检查受阻。${dispatchCheck.reason}`
+    : readiness.host;
   byId('readiness').textContent = readiness.reading;
   byId('query-readiness').textContent = readiness.query;
   const issueChoices = renderSetupIssues(document, byId('setup-issues'), inspection?.setup_issues ?? [], { onChange: () => clearResult('edit') });
@@ -527,33 +585,91 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     byId(group.location ? 'location-fields' : 'fields').append(container); containers[group.id] = grid; groupElements[group.id] = container;
   }
   // Mode, model and reasoning-effort controls shared by single role rows and group rows.
-  const addModelInputs = (row, name, current) => {
+  const externalApi = setupDefaults?.externalApi ?? null;
+  const addModelInputs = (row, name, current, roles = []) => {
     const inputs = {};
     const inherits = hostProfile?.dispatch?.model_argument === null;
-    if (inherits) row.append(make('p', `${hostProfile.host} 的派发工具不能为子代理选择模型，子代理沿用主会话的模型和推理强度，因此这里只能选“跟随主会话”。`, 'hint'));
-    inputs.mode = addInput(row, '选择方式', `${name}-mode`, current?.mode || (current?.model ? 'explicit' : ''), inherits ? ['', 'follow-main'] : ['', 'explicit', 'follow-main']);
+    const api = current?.mode === 'external-api' ? current : undefined;
+    const allowsApi = externalApi && name !== 'models.query' && (externalApi.models.length > 0 || api);
+    if (inherits) row.append(make('p', `${hostProfile.host} 的原生子代理沿用主会话的模型和推理强度。`, 'hint'));
+    const modes = inherits ? ['', 'follow-main'] : ['', 'explicit', 'follow-main'];
+    if (allowsApi) modes.push('external-api');
+    inputs.mode = addInput(row, '选择方式', `${name}-mode`, current?.mode || (current?.model ? 'explicit' : ''), modes, { ...optionNames, 'external-api': '通过 API 执行' });
+    const native = current?.mode === 'external-api' ? undefined : current;
     if (hostProfile?.models?.length) {
       const detected = hostProfile.models.map(item => item.model);
-      const extra = current?.model && !detected.includes(current.model) ? [current.model] : [];
-      inputs.model = addInput(row, '模型（来自本宿主检测结果）', `${name}-model`, current?.model || '', ['', ...detected, ...extra], { '': '请选择…', ...Object.fromEntries(extra.map(model => [model, `${model}（当前值，本宿主未检测到）`])) });
+      const extra = native?.model && !detected.includes(native.model) ? [native.model] : [];
+      inputs.model = addInput(row, '模型（来自本宿主检测结果）', `${name}-model`, native?.model || '', ['', ...detected, ...extra], { '': '请选择…', ...Object.fromEntries(extra.map(model => [model, `${model}（当前值，本宿主未检测到）`])) });
     } else {
-      inputs.model = addInput(row, '模型标识（填写当前宿主实际支持的名称）', `${name}-model`, current?.model || '');
+      inputs.model = addInput(row, '模型标识（填写当前宿主实际支持的名称）', `${name}-model`, native?.model || '');
       inputs.model.placeholder = '没有检测结果时手动填写；不限定 GPT';
     }
-    inputs.effort = addInput(row, '推理强度', `${name}-effort`, current?.reasoning_effort || '', ['', ...EFFORTS]);
+    inputs.effort = addInput(row, '推理强度', `${name}-effort`, native?.reasoning_effort || '', ['', ...EFFORTS]);
+    let refreshApiEfforts = () => {};
+    let apiHint;
+    if (allowsApi) {
+      const ids = externalApi.models.map(item => item.id);
+      const saved = api?.model && !ids.includes(api.model) ? [api.model] : [];
+      inputs.apiModel = addInput(row, 'API 模型', `${name}-api-model`, api?.model || '', ['', ...ids, ...saved],
+        { '': optionNames[''], ...Object.fromEntries(saved.map(model => [model, `${model}（已保存）`])) });
+      inputs.apiEffort = addInput(row, 'API 推理档位', `${name}-api-effort`, api?.reasoning_effort || '', ['']);
+      if (roles.includes('results') || roles.some(role => externalApi.roleLimits?.[role])) {
+        apiHint = make('p', undefined, 'hint');
+        row.append(apiHint);
+      }
+      refreshApiEfforts = () => {
+        const efforts = apiModelFor(externalApi, inputs.apiModel.value, api)?.efforts ?? [];
+        const keep = inputs.apiEffort.value;
+        const labels = { observed: '已实测', declared: '接口声明', saved: '已保存' };
+        const placeholder = make('option', optionNames['']);
+        placeholder.value = '';
+        inputs.apiEffort.replaceChildren(placeholder, ...efforts.map(({ value, status }) => {
+          const node = make('option', `${optionNames[value] || value}（${labels[status]}）`);
+          node.value = value;
+          return node;
+        }));
+        inputs.apiEffort.value = efforts.some(item => item.value === keep) ? keep : '';
+      };
+      inputs.apiModel.addEventListener('change', refreshApiEfforts);
+      refreshApiEfforts();
+      inputs.apiEffort.value = api?.reasoning_effort || '';
+    }
     const refreshEfforts = () => {
       const options = effortOptionsFor(hostProfile, inputs.model.value.trim());
       const keep = inputs.effort.value;
       const list = options ?? EFFORTS;
       inputs.effort.replaceChildren(...['', ...list].map(option => { const node = make('option', optionNames[option] || option); node.value = option; return node; }));
       inputs.effort.value = list.includes(keep) ? keep : '';
-      inputs.effort.parentElement.hidden = options !== null && options.length === 0;
+      inputs.effort.parentElement.hidden = inherits || inputs.mode.value === 'external-api' || options !== null && options.length === 0;
     };
     inputs.model.addEventListener('change', refreshEfforts);
     inputs.model.addEventListener('input', refreshEfforts);
     refreshEfforts();
     if (inherits) { inputs.model.parentElement.hidden = true; inputs.effort.parentElement.hidden = true; }
-    return { inputs, refreshEfforts };
+    const syncModel = selected => {
+      const api = inputs.mode.value === 'external-api';
+      inputs.mode.disabled = !selected;
+      inputs.model.disabled = inputs.effort.disabled = !selected || inputs.mode.value !== 'explicit';
+      inputs.model.parentElement.hidden = api || inherits;
+      inputs.effort.parentElement.hidden = api || inherits || effortOptionsFor(hostProfile, inputs.model.value.trim())?.length === 0;
+      if (allowsApi) {
+        const model = apiModelFor(externalApi, inputs.apiModel.value, current);
+        const hasEffort = Boolean(model?.efforts.length);
+        inputs.apiModel.disabled = !selected || !api;
+        inputs.apiModel.parentElement.hidden = !api;
+        inputs.apiEffort.disabled = !selected || !api || !hasEffort;
+        inputs.apiEffort.parentElement.hidden = !api || !hasEffort;
+        if (apiHint) {
+          const limits = roles.map(role => externalApi.roleLimits?.[role]).filter(Boolean);
+          if (roles.includes('results') && !externalApi.roleLimits?.results && model?.imageInput === false) {
+            limits.push('结果与图表需要可接收图像的模型。');
+          }
+          apiHint.textContent = limits.join(' ');
+          apiHint.hidden = !selected || !api || !limits.length;
+        }
+      }
+    };
+    return { inputs, refreshEfforts, refreshApiEfforts, syncModel };
   };
   const groupControls = [];
   // One row per model group: the choice is written to every key of the group when previewed.
@@ -567,8 +683,8 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     row.append(make('p', `组内角色：${group.roles.map(role => roleNames[role]).join('、')}。${groupWrites[group.id]}`, 'hint'));
     row.append(make('p', `当前：${describeGroupCurrent(snapshot.config, group)}`, 'hint'));
     const current = groupCurrent(snapshot.config, group);
-    const { inputs, refreshEfforts } = addModelInputs(row, `group-${group.id}`, current.uniform ? current.value : undefined);
-    const sync = () => { for (const [key, input] of Object.entries(inputs)) input.disabled = !selected.checked || (key !== 'mode' && inputs.mode.value !== 'explicit'); };
+    const { inputs, refreshEfforts, syncModel } = addModelInputs(row, `group-${group.id}`, current.uniform ? current.value : undefined, group.roles);
+    const sync = () => syncModel(selected.checked);
     selected.addEventListener('change', sync);
     for (const input of Object.values(inputs)) input.addEventListener('change', sync);
     sync(); containers.models.append(row); groupControls.push({ group, selected, inputs, refreshEfforts });
@@ -589,6 +705,8 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     const inputs = {};
     let modelInputs;
     let refreshEfforts = () => {};
+    let refreshApiEfforts = () => {};
+    let syncModel;
     if (field.type === 'host') {
       if (hostProfile?.dispatch) {
         row.append(make('p', `本次检测：${describeDispatch(hostProfile.host, hostProfile.dispatch)}`, 'hint'));
@@ -598,7 +716,7 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
         selected.disabled = true;
       }
     } else if (field.type === 'model') {
-      ({ inputs: modelInputs, refreshEfforts } = addModelInputs(row, field.key, current));
+      ({ inputs: modelInputs, refreshEfforts, refreshApiEfforts, syncModel } = addModelInputs(row, field.key, current, field.role ? [field.role] : []));
       Object.assign(inputs, modelInputs);
     } else if (field.type === 'skill') {
       if (defaultWritingSkill) {
@@ -618,11 +736,12 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
       inputs.value.addEventListener('input', showActual); showActual(); row.append(actual);
     }
     const sync = () => {
-      for (const [key, input] of Object.entries(inputs)) input.disabled = !selected.checked || (field.type === 'model' && key !== 'mode' && inputs.mode.value !== 'explicit') || (field.type === 'skill' && key === 'path' && !(defaultWritingSkill ? inputs.enabled.checked : inputs.enabled.value === 'true'));
+      if (syncModel) return syncModel(selected.checked);
+      for (const [key, input] of Object.entries(inputs)) input.disabled = !selected.checked || (field.type === 'skill' && key === 'path' && !(defaultWritingSkill ? inputs.enabled.checked : inputs.enabled.value === 'true'));
     };
     selected.addEventListener('change', sync);
     for (const input of Object.values(inputs)) input.addEventListener('change', sync);
-    sync(); containers[field.group].append(row); controls.push({ field, selected, inputs, refreshEfforts });
+    sync(); containers[field.group].append(row); controls.push({ field, selected, inputs, refreshEfforts, refreshApiEfforts });
   }
   const main = document.querySelector('main');
   const edit = byId('edit');
@@ -696,7 +815,7 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     }
     syncNatureSupport(set, true);
     const groupSelections = Object.fromEntries(groupControls.filter(item => item.selected.checked).map(({ group, inputs }) => [group.id, Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.value]))]));
-    Object.assign(set, collectModelSet({ config: snapshot.config, hostProfile, groupSelections, roleSelections }));
+    Object.assign(set, collectModelSet({ config: snapshot.config, hostProfile, externalApi, groupSelections, roleSelections }));
     const hostSettings = thresholdHostSetting(thresholdInput()?.value, inspection?.capability_check?.host || hostProfile?.host);
     const installation = setupDefaults ? {
       ...Object.fromEntries(Object.entries(installControls).map(([id, input]) => [id, input.checked])),
@@ -780,6 +899,12 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     if (imported.schema_version !== 'apa-config-export-1.0' || imported.answers?.schema_version !== 'apa-local-config-1.0') throw new Error('请选择 APA 配置导出文件；操作文件不能作为导出导入。');
     const unknown = unknownConfigKeys(imported.answers);
     if (unknown.length) throw new Error(`导出含未知字段：${unknown.join('、')}`);
+    for (const [key, value] of Object.entries(flattenConfig(imported.answers))) {
+      if (value?.mode !== 'external-api') continue;
+      const option = externalApi && key !== 'models.query' ? externalApi : null;
+      if (!option || value.provider !== option.provider) throw new Error('此页尚未开启该外部 API 的角色设置。');
+      if (!validExternalApiBackup(value, option)) throw new Error('导入的外部 API 设置含无效字段。');
+    }
     byId('differences').replaceChildren();
     const differences = configDifferences(snapshot.config, imported.answers);
     if (!differences.length) byId('differences').append(make('p', '备份中的项目与当前设置一致，无需导入变化。'));
@@ -787,12 +912,24 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
       const label = make('label', `${fieldLabel(difference.key)}：${display(difference.before, difference.key)} → ${display(difference.after, difference.key)}`);
       const checkbox = make('input'); checkbox.type = 'checkbox'; checkbox.name = 'import-change'; checkbox.dataset.key = difference.key; checkbox.dataset.value = JSON.stringify(difference.after); label.prepend(checkbox); byId('differences').append(label);
     }
-    for (const { field, selected, inputs, refreshEfforts } of controls) {
+    for (const { field, selected, inputs, refreshEfforts, refreshApiEfforts } of controls) {
       const value = getValue(imported.answers, field.key); if (value === undefined) continue;
       if (setupDefaults && field.group === 'skills') continue;
       selected.checked = false;
       if (field.type === 'host') continue;
-      if (field.type === 'model') { inputs.mode.value = value.mode || 'explicit'; inputs.model.value = value.model || ''; refreshEfforts(); inputs.effort.value = value.reasoning_effort || ''; }
+      if (field.type === 'model') {
+        if (value.mode === 'external-api' && !Array.from(inputs.apiModel?.children ?? []).some(option => option.value === value.model)) continue;
+        inputs.mode.value = value.mode || 'explicit';
+        if (value.mode === 'external-api') {
+          inputs.apiModel.value = value.model;
+          refreshApiEfforts();
+          inputs.apiEffort.value = value.reasoning_effort || '';
+        } else {
+          inputs.model.value = value.model || '';
+          refreshEfforts();
+          inputs.effort.value = value.reasoning_effort || '';
+        }
+      }
       else if (field.type === 'skill') { inputs.enabled.value = String(value.enabled); inputs.path.value = value.path || ''; }
       else inputs.value.value = value;
       selected.dispatchEvent(new Event('change'));

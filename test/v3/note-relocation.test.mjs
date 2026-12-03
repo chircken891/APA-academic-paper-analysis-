@@ -13,6 +13,14 @@ import { validateReadingFirstPreviewFiles } from '../../scripts/v3/reading-first
 
 const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 
+test('Markdown relocation keeps reserved filename punctuation resolvable and preserves the suffix', () => {
+  const source = 'Wiki/sources/Study.md';
+  const target = 'Clippings/论文, appendix +(A&B).pdf';
+  const links = '[Original](../../Clippings/previous%2C%20name.pdf#page=7) [External](https://example.org/a%2Cb)';
+  assert.equal(relocateNoteLinks(links, source, source, [['Clippings/previous, name.pdf', target]]),
+    '[Original](../../Clippings/%E8%AE%BA%E6%96%87,%20appendix%20+%28A&B%29.pdf#page=7) [External](https://example.org/a%2Cb)');
+});
+
 test('Canvas relocation preserves fragments, aliases and card layout across explicit path mappings', () => {
   const note = 'Wiki/sources/Study.en.md', renamed = 'Wiki/translations/Renamed study.en.md';
   const canvas = 'Figures/run/nested/research-map.en.canvas', target = 'Figures/run/research-map.en.canvas';

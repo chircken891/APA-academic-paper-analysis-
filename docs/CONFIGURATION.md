@@ -4,6 +4,8 @@ README 负责安装、使用和更新说明；`academic-paper-analysis` 负责�
 
 ## 用户选择与应用边界
 
+用户提供 API 和密钥并要求配置阅读角色后，助手调查该服务的模型与思考档位。配置页的“通过 API 执行”展示已接入的模型及其档位，并标明实测或接口声明。用户选择角色、模型和档位并确认应用后，助手在本机登记凭据。已有选择可在普通配置页维护。具体操作见[外部 API 角色接入指引](../.agents/skills/apa-setup/references/external-api-role-models.md)。
+
 首次获取项目，必须先由用户指定或明确确认项目文件夹的绝对路径，之后才可克隆、解压、安装或写入配置。当前会话目录及其子目录不能默认采用；建议用户将所选文件夹设为 agent 工作目录。用户同意后使用项目 `.agents/skills/` 中随仓库提供的三个 APA 技能，默认不安装全局技能，已有全局副本保留。若用户不采用该工作目录或不将技能迁入项目作用域，须说明技能发现和规则作用范围可能变化，保留全局加载方式可能影响日常其他任务。已有工程也以用户明确选定的根目录为目标；同一会话已确认的目录无需重复询问。后续命令使用该目标，支持根目录参数时显式传入；下文 CLI 示例执行时须追加 `--repo-root "<用户确认的项目绝对路径>"`。
 
 安装授权不等于配置选择授权。用户提出“完善配置”“为我配置”“为某某 agent 配置”等配置请求时，助手必须生成并打开本地 HTML，由用户自行选择宿主派发方式、模型与推理强度、输出目录、解析器位置、呈现方式和写作指导；查询偏好可明确选择暂不配置。无法打开时提供页面路径并等待用户自行打开和选择，不以会话问答替代页面。导出配置及挖空或去除配置不强制打开页面，去除范围仍须明确。“你决定”“全部按推荐”不能代替用户选择。
@@ -11,6 +13,8 @@ README 负责安装、使用和更新说明；`academic-paper-analysis` 负责�
 检测报告、推荐值、历史默认、示例和唯一可用选项均不属于用户答案；即使宿主只能跟随主会话，也须解释限制，等待用户选择采用或暂缓。未回答项保持未配置或原值，不为达到 `ready` 自动补齐。已保存且无需改变的配置不重新选择；拟修改或不兼容的字段须取得新的选择。普通只读查询沿用既有运行时默认，不自动把默认值保存成个人配置。
 
 配置页和安装器默认选中 MinerU、全局 MinerU 启动器、Better Embedded Canvas 和五项写作指导。用户可在预览前取消。安装前按最终选择检测并报告已有项、缺项、目标和影响，取得安装授权后执行。页面生成的安装选择随配置操作回传，保存配置时不安装组件。
+
+完善配置时，除非用户明确要求备份，否则应用前不创建配置或宿主设置备份，也不自动执行导出。只有明确的备份／导出请求才进入导出流程。
 
 助手核对用户所选字段、项目绝对路径与前后差异，取得明确应用确认后才使用既有 CLI 保存并回读。用户自行提交完整操作并明确要求应用时，不重复询问已确定的目标及字段；未选择的字段仍不补入。禁止直接编辑个人答案绕过流程，或代操作页面制造用户选择。详细交互见 [apa-setup 技能](../.agents/skills/apa-setup/SKILL.md)。
 
@@ -36,7 +40,7 @@ Controller 的新运行入口使用当前宿主实际提供的 `sessionContext: 
 | query.answer_language | 默认回答语言：question（跟随问题）、zh-CN（中文）、en（英文）；未配置为 question |
 | query.detail | 默认详略：adaptive（按问题需要）、concise（简明）、detailed（详细）；未配置为 adaptive |
 | query.audience | 默认讲解对象：adaptive（按问题需要）、beginner（初学者）、researcher（研究人员）；未配置为 adaptive |
-| host | 子代理派发方式：`{name, dispatch:{tool, model_argument, effort_argument, instruction_argument, task_name_argument, fresh_context}}`。只能采用 apa-setup 宿主档案中的检测结果；新运行冻结此段并按它生成派发参数。`model_argument` 为 null 表示派发工具不能选模型、子代理沿用主会话（此时 `effort_argument` 也为 null），各角色须为 follow-main，否则 `validation.conflicts` 列出冲突并阻止新运行 |
+| host | 原生子代理派发方式，形如 `{name, dispatch:{tool, model_argument, effort_argument, instruction_argument, task_name_argument, fresh_context}}`。采用 apa-setup 宿主档案中的检测结果，新运行冻结此段并据此生成原生派发参数。`model_argument` 为 null 时，原生子代理沿用主会话，`effort_argument` 也为 null。`validation.conflicts` 会列出与该能力冲突的显式原生模型设置。OpenCode Go 角色由会话 CLI 按自身冻结路由执行。 |
 | models.science | 六科学角色共同模型/强度或 follow-main |
 | models.overrides | 可覆盖 evidence、methods、results、interpretation、scientific-reading、integration |
 | models.roles | english-writer、chinese-writer、translation、reading-editor、independent-verifier 分别选择；translation 把已接受的原文语言稿译成另一种语言，新阅读运行必填；暂不用 Editor 也保留设置 |
@@ -54,9 +58,13 @@ Controller 的新运行入口使用当前宿主实际提供的 `sessionContext: 
 
 宿主档案 `apa-host-profile-1.0`（结构见 `Schema/config/apa-config.schema.json` 的 `hostProfile`）由助手检测自身环境后写入本次独立的 `.tmp/apa-setup/<owner>/<detection-id>/host-profile.json`，`owner` 和 `detection-id` 使用 kebab-case，目录须未被占用；旧档案仍可读取，不迁移或覆盖。档案记录宿主名、当前会话、派发工具及参数名、派发工具可接受的模型与各自的推理强度档位，以及每项的来源；派发工具可选记录 `dispatch.result_handle`（`{source:'text', pattern}`，从派发结果文本提取任务句柄的正则，捕获组 1 为句柄），缺省时 APA 不提取句柄。`inspect`/`page` 加 `--host-profile <file>` 时，检查结果增加 `host_check`（派发方式是否一致、模型或强度是否与本宿主不符），页面的模型与强度选项也来自档案。档案是助手的自我报告，不证明派发或模型实际可用。
 
+如果派发工具要求每次使用固定参数，可以在 `dispatch.fixed_arguments` 中登记。配置页会展示固定键和值，用户采用后随宿主声明写入新运行。例如 OpenCode 可使用 `{"agent":"general"}`，并将带强度变体的模型标识作为一个完整选项，如 `provider/model#high`。
+
+宿主档案可用 `tool_requirements.dispatch` 和 `tool_requirements.continuation` 分别登记工具名、全部必填参数名和工具定义来源。阅读预检检查首次派发的参数覆盖，续接能力检查单独报告续接工具的缺项。续接需沿用原任务参数时，在 `capabilities.task_continuation.continuation.from_dispatch_arguments` 中按“续接参数名 → 首次派发参数名”登记。OpenCode 的典型映射为 `{"agent":"agent","description":"description"}`，原句柄用作 `sessionID`，本次续接指令用作 `prompt`。
+
 档案的可选 `capabilities` 提供六项能力的证据：按需读取、子代理排查、短回执、科学阶段恢复、原任务续接与阈值自动压缩。运行代理依据当前真实工具定义、本机版本和帮助、无凭据配置及必要的官方文档调查，并为各项写可选 `achievement`：`state` 为 `achieved`、`needs-setting`、`needs-user-action`、`needs-apa-change` 或 `not-found`，另有 `summary` 和 `steps`；未找到时写出查询位置和缺口。每步包含 `actor`（`apa`、`script`、`user`）、`instruction`、`command`（字符串或 `null`）、`scope`（`current-session`、`new-session`、`instance`、`project-settings`、`user-settings`、`unknown`）、`persistent`、`verify`、`evidence`（`source` 与 `reference`）；可选 `adapter_id` 和 `range`。旧档案缺少该字段时提示重检。`achieved` 表示静态条件具备，实际验证保持 `not_run`；能力报告不改变 `ready`，也不能证明真实派发、模型遵守、压缩或续接成功。
 
-`threshold_compaction` 的非空 `step.command` 必须同时包含 `<N>` 并提供 `range`，否则屏蔽该命令；`effective_target_verified` 为 `false` 时屏蔽该能力的命令。只读调查命令写入 `instruction`、`verify` 或 `evidence`，`step.command` 可为 `null`。`range` 的 `min`、`max` 为数值或 `null`，`unit` 为 `tokens`、`ratio` 或 `percent`，表示命令参数单位。页面通过独立输入框收集用户填写的 token 数；设置预览时核对目标宿主支持的参数。检查实际启用的后端、覆盖目标、作用范围、计量口径和阈值约束；设置由用户选择，具体目标文件、键和值经预览确认后才能应用。所需设置工具应支持预览、确认、备份及回读，宿主设置备份放在 `config/backups/<owner>/`，仅更改用户选中的设置。
+`threshold_compaction` 的非空 `step.command` 必须同时包含 `<N>` 并提供 `range`，否则屏蔽该命令；`effective_target_verified` 为 `false` 时屏蔽该能力的命令。只读调查命令写入 `instruction`、`verify` 或 `evidence`，`step.command` 可为 `null`。`range` 的 `min`、`max` 为数值或 `null`，`unit` 为 `tokens`、`ratio` 或 `percent`，表示命令参数单位。页面通过独立输入框收集用户填写的 token 数；设置预览时核对目标宿主支持的参数。检查实际启用的后端、覆盖目标、作用范围、计量口径和阈值约束；设置由用户选择，具体目标文件、键和值经预览确认后才能应用。所需设置工具应支持预览、确认及回读，仅更改用户选中的设置。应用前默认不备份；用户明确要求时，按其范围另行备份到 `config/backups/<owner>/` 或其指定路径。
 
 科学阶段恢复沿用 `dispatch.result_handle` 的文本正则提取规则，由代理依据真实结果确定格式；静态达成还须核对本库已保存的派发声明与本次检测一致、提取配置与派发结果匹配，记录查询工具及参数并确认原宿主可访问。尚未保存时报告需要配置，由用户选择并确认后再保存。控制器持久化自身状态，不主动查询或等待宿主；真实续接仍需单独验证。DSH 的 `result_handle` 模式匹配其先返回的激活通知（如 `{"kind":"activation","subagentId":"…"}`）。
 
@@ -101,7 +109,7 @@ MinerU 在实际启动解析子进程前，从所选库的 `.runtime/mineru-slot
 
 `node scripts/apa-setup.mjs inspect --capability query` 检查查询配置；`--capability reading` 或不传选项沿用阅读检查。两者的 `ready` 都只是对应配置/文件的就绪状态，`model_availability: 'not_checked'` 表示未检查当前宿主模型、未执行模型任务。页面分别展示查询和阅读状态，因此查询配置就绪与阅读依赖缺失可以同时成立。
 
-阅读运行另用 `evaluateReadingPreflight({inspection,hostProfile,evidence})` 计算 `reading_preflight.status`，值为 `pass`、`blocked` 或 `unknown`。必需条件包括配置与依赖、当前宿主与保存声明一致、实际派发工具及独立上下文、模型与推理强度，以及本次 `file_read`、`control_write`、`input` 的通过证据和引用。静态 `inspect` 不具备全部运行证据时保持未知；会话入口写入并回读控制产物后补入证据，派发前要求全部通过。2.4、2.3 和仍按原合同恢复的 2.2 均要求 `evidence.results_tools` 提供 `python`、`libraries`、`file_read` 和 `visual_read`，各项含状态、`observed` 或 `tool-declaration` 来源、引用以及非空 `method` 和 `observation`；声明来源须如实描述声明内容；Python 路径须与已检测的解析器 Python 一致且文件存在，库清单须包含 `fitz`。缺项分别路由 setup 或 engineering，不修改配置和证据。六项可选高级能力不进入这一门槛。恢复仍核对当前运行条件，并沿用原冻结来源、模型和预算。详见[会话接口](apa-v3/reading-session.md)。
+阅读运行另用 `evaluateReadingPreflight({inspection,hostProfile,evidence})` 计算 `reading_preflight.status`，值为 `pass`、`blocked` 或 `unknown`。预检核对配置、依赖、当前宿主，以及本次 `file_read`、`control_write`、`input` 的通过证据和引用。原生角色检查宿主派发工具、独立上下文、模型与推理强度。OpenCode Go 角色检查对应 API 路由的模型和能力证据。静态 `inspect` 不具备全部运行证据时保持未知。会话入口写入并回读控制产物后补入证据，派发前要求适用检查通过。2.4、2.3 和仍按原合同恢复的 2.2 均要求 `evidence.results_tools` 提供 `python`、`libraries`、`file_read` 和 `visual_read`，各项含状态、`observed` 或 `tool-declaration` 来源、引用以及非空 `method` 和 `observation`。Python 路径须与已检测的解析器 Python 一致且文件存在，库清单须包含 `fitz`。缺项分别路由 setup 或 engineering，配置和证据沿原记录处理。六项可选高级能力不进入这一门槛。恢复仍核对当前运行条件，并沿用原冻结来源、模型和预算。详见[会话接口](apa-v3/reading-session.md)。
 
 `node scripts/apa-setup.mjs export --output <新文件>` 导出答案，CLI 会创建目标父目录。目标已存在时以 `APA_SETUP_EXPORT_EXISTS: <路径>` 拒绝；助手报告该路径并询问用户，同意覆盖时追加 `--overwrite` 直接替换（结果中 `replaced: true`），不覆盖时由用户另行命名后重新导出。助手按技能规则确定完整目标，再传给 `--output`：用户指定路径或文件名时优先采用；仅指定文件名或未指定时使用 `config/backups/<owner>/`，默认文件名为 `apa-config-backup-YYYYMMDD-HHmmss-SSS.json`。`owner` 根据 agent 身份及归属证据确定，不从所选模型推断。CLI 未传 `--output` 时只输出 JSON，相对路径按当前命令目录解析。配置导出不包含代码或论文。完善、字段去除、导出及差异导入均处理 `models.query` 与 `query` 偏好；仅选择查询字段的操作保留科学角色、解析器和目录原值。
 

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
+import { encodeObsidianLinkComponent as headingAnchor } from '../lib/obsidian-link.mjs';
 import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit } from './phase22-active-version.mjs';
 import { createPhase22ContractValidator } from './phase22-contract-loader.mjs';
 import { inspectManagedNote } from './phase22-managed-markdown.mjs';
@@ -14,6 +15,7 @@ import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
 export const MAP_REFRESH_PROFILE = 'phase22-map-refresh-1.0';
 export const MAP_REFRESH_TOOL_URLS = Object.freeze([
   './research-map-refresh.mjs', './research-map-canvas.mjs', './research-map-stages.mjs', './reading-first-editor.mjs', './reading-first-index.mjs',
+  '../lib/obsidian-link.mjs',
   '../../Templates/apa-v3/研究导图模板.canvas',
   './phase22-active-version.mjs', './phase22-search.mjs', './phase22-managed-markdown.mjs', './maintenance-publication.mjs',
   './phase22-review.mjs', './phase22-publication.mjs', '../../Schema/phase22/reading-first-publication.schema.json',
@@ -30,7 +32,8 @@ const toolHashes = () => Object.fromEntries(MAP_REFRESH_TOOL_URLS.map(path => [n
 const inventoryStamp = rows => rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) }));
 const stamp = review => hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes });
 const reference = (path, bytes) => ({ path, byte_sha256: sha(bytes), byte_length: bytes.length });
-const headingAnchor = title => encodeURIComponent(title).replaceAll('%2F', '/').replaceAll('(', '%28').replaceAll(')', '%29');
+// Previously generated notes can still contain over-encoded heading anchors.
+const legacyHeadingAnchor = title => encodeURIComponent(title).replaceAll('%2F', '/').replaceAll('(', '%28').replaceAll(')', '%29');
 const geometryKeys = ['x', 'y', 'width', 'height'];
 const geometry = node => Object.fromEntries(geometryKeys.map(key => [key, node[key]]));
 
@@ -170,17 +173,19 @@ function replaceMap(original, binding, { language, canvasPath, path, methodsFirs
   const mapHeading = `2.1 ${title}`;
   const inserted = `### ${mapHeading}${eol}${eol}` + section;
   const { reading, titleChanges } = renumberCompactDesign(start + tail, { path, inserted });
-  const anchors = new Map([...titleChanges].map(([before, after]) => [headingAnchor(before), { before, after }]));
+  const anchors = new Map([...titleChanges].flatMap(([before, after]) =>
+    [headingAnchor(before), legacyHeadingAnchor(before)].map(anchor => [anchor, { before, after }])));
   const updateLinks = value => value.replace(/\[([^\]\r\n]*)\]\(#([^\s)]+)\)/gu, (match, label, anchor) => {
     const change = anchors.get(anchor);
     if (!change) return match;
     return `[${label === change.before ? change.after : label}](#${headingAnchor(change.after)})`;
   });
   const firstTitle = titleChanges.keys().next().value;
-  const entry = heading => `>   - [${heading}](#${headingAnchor(heading)})${eol}`;
+  const entry = (heading, anchor = headingAnchor(heading)) => `>   - [${heading}](#${anchor})${eol}`;
   const source = binding.regions.find(row => row.id === 'source');
-  if (!source.text.includes(entry(firstTitle))) fail('P22_MAP_REFRESH_DESIGN_CONTENTS_MISSING', { path });
-  const nextSource = updateLinks(source.text.replace(entry(firstTitle), entry(mapHeading) + entry(firstTitle)));
+  const firstEntry = [entry(firstTitle), entry(firstTitle, legacyHeadingAnchor(firstTitle))].find(value => source.text.includes(value));
+  if (!firstEntry) fail('P22_MAP_REFRESH_DESIGN_CONTENTS_MISSING', { path });
+  const nextSource = updateLinks(source.text.replace(firstEntry, entry(mapHeading) + firstEntry));
   const after = Buffer.concat([original.subarray(0, source.from), Buffer.from(nextSource), original.subarray(source.to, region.from),
     Buffer.from(updateLinks(reading)), original.subarray(region.to)]);
   return { bytes: after, managedHash: inspectManagedNote(after).managedHash, titleChanges };

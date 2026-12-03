@@ -84,6 +84,34 @@ test('2.2 refuses missing progress paths and collisions', async () => {
 const strictInstructionProfile = 'configured-reading-2.4';
 const strictProgressProfile = 'reading-translation-progress-1.1';
 const cli = fileURLToPath(new URL('../../scripts/v3/reading-translation-progress.mjs', import.meta.url));
+
+test('a source-only translation continues on unfinished catalogue fields and preserves locked text', t => {
+  const artifactRoot = mkdtempSync(join(tmpdir(), 'apa-catalogue-translation-'));
+  t.after(() => rmSync(artifactRoot, { recursive: true, force: true }));
+  const task = { task_id: 'en', source_view_path: 'r/source.json', translation_context_path: 'r/context.json', progress_path: 'r/progress.json', native_path: 'r/native.json' };
+  const sourceView = { language: 'zh-CN', sections: [{ id: 'findings', module_id: 'findings', heading: '发现', paragraphs: ['研究发现。'] }] };
+  const caption = 'visuals/fig-one/caption', edge = 'map/step_links/0/label';
+  const payload = { language: 'en', source_view: sourceView, translation_context: { presentation_text: { [caption]: '完整原图注。', [edge]: '独立验证样本' } } };
+  const prepared = progress.prepareTranslationInputs({ artifactRoot, task, runId: 'run', payload, instructionProfile: strictInstructionProfile });
+  assert.deepEqual(prepared.instructionPayload.remaining_presentation_text, [caption, edge]);
+  const native = join(artifactRoot,task.native_path);
+  const base = { language: 'en', sections: [{ ...sourceView.sections[0], heading: 'Findings', paragraphs: ['Study findings.'] }] };
+  const cliArgs = [cli,'checkpoint',artifactRoot,'run','en',task.source_view_path,task.native_path,task.progress_path,task.translation_context_path];
+  writeFileSync(native,JSON.stringify({ ...base, presentation_text: { [caption]: 'Complete original caption.' } }));
+  const first = spawnSync(process.execPath,cliArgs,{ encoding:'utf8' });
+  assert.equal(first.status,0,first.stderr);
+  const partial = JSON.parse(first.stdout);
+  assert.deepEqual(partial.remaining_sections,[]);
+  assert.deepEqual(partial.remaining_presentation_text,[edge]);
+  assert.equal(progress.evaluateTranslationContinuation({ progress:partial }).action,'continue');
+  writeFileSync(native,JSON.stringify({ ...base, presentation_text: { [caption]: 'Changed caption.', [edge]: 'Independent validation sample' } }));
+  assert.match(spawnSync(process.execPath,cliArgs,{ encoding:'utf8' }).stderr,/READING_TRANSLATION_PROGRESS_RECONCILE/);
+  writeFileSync(native,JSON.stringify({ ...base, presentation_text: { [caption]: 'Complete original caption.', [edge]: 'Independent validation sample' } }));
+  const last = spawnSync(process.execPath,cliArgs,{ encoding:'utf8' });
+  assert.equal(last.status,0,last.stderr);
+  assert.equal(progress.evaluateTranslationContinuation({ progress:JSON.parse(last.stdout) }).action,'complete');
+});
+
 const translatedSection = { id: 'findings', module_id: 'findings', heading: '发现', paragraphs: ['第一段。', '第二段。'] };
 const translatedKnowledge = {
   id: 'contrast', paragraphs: ['定义。', '用途。'], application_section_ids: ['findings'],

@@ -1,13 +1,14 @@
 import { isDeepStrictEqual } from 'node:util';
 import { configuredReadingUsesExecutionLedger } from '../lib/reading-profiles.mjs';
 import { validateHostReceiptEvidence } from './reading-host-evidence.mjs';
+import { OPENCODE_GO_ACTION, validExternalApiBudget } from '../apa-model-policy.mjs';
 const fail = code => { const error = new Error(code); error.code = code; throw error; };
 const copy = value => structuredClone(value);
 export const usesExecutionLedger = binding => configuredReadingUsesExecutionLedger(binding?.configured_setup?.instruction_profile);
 export const countInitialTasks = ledger => ledger.filter(row => row.kind === 'initial' && row.superseded_by_host_migration !== true).length;
 export function validateExecutionLedger(ledger, limit, options = {}) {
   if (!Array.isArray(ledger) || !Number.isSafeInteger(limit) || limit < 0 || ledger.length > limit) fail('EXECUTION_LEDGER_INVALID');
-  const ids = new Set(), actions = new Set();
+  const ids = new Set(), actions = new Set(), external = new Map();
   for (const row of ledger) {
     if (!row || !['execution_id','task_id','action_id','tool'].every(key => typeof row[key] === 'string' && row[key].trim())
       || !['initial','continuation'].includes(row.kind) || !['prepared','issued','observed'].includes(row.status)
@@ -16,6 +17,14 @@ export function validateExecutionLedger(ledger, limit, options = {}) {
       || row.kind === 'continuation' && !row.handle || row.status === 'observed' && !row.receipt
       || row.superseded_by_host_migration !== undefined && (row.superseded_by_host_migration !== true || row.kind !== 'initial' || row.status !== 'observed')
       || ids.has(row.execution_id) || actions.has(row.action_id)) fail('EXECUTION_LEDGER_INVALID');
+    if (row.tool === OPENCODE_GO_ACTION) {
+      const execution = row.arguments.execution;
+      if (row.kind !== 'initial' || !validExternalApiBudget(execution)) fail('EXECUTION_EXTERNAL_API_AUTHORIZATION_INVALID');
+      const group = external.get(execution.authorization_id) ?? { execution, count: 0 };
+      if (!isDeepStrictEqual(group.execution, execution)) fail('EXECUTION_EXTERNAL_API_AUTHORIZATION_INVALID');
+      if (++group.count > execution.max_tasks) fail('EXECUTION_EXTERNAL_API_BUDGET_EXHAUSTED');
+      external.set(execution.authorization_id, group);
+    }
     if (row.kind === 'continuation' && row.receipt && (row.receipt.execution_id !== row.execution_id || row.receipt.action_id !== row.action_id || row.receipt.agent_id !== row.handle || row.receipt.tool_call?.name !== row.tool || !isDeepStrictEqual(row.receipt.tool_call?.arguments,row.arguments) || typeof row.receipt.raw_result_text !== 'string' || !['observed','outcome_unknown'].includes(row.receipt.status) || (row.status === 'observed') !== (row.receipt.status === 'observed'))) fail('EXECUTION_LEDGER_INVALID');
     if (row.receipt) {
       validateHostReceiptEvidence(row.receipt, options);

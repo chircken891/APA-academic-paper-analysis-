@@ -22,7 +22,7 @@
 
 科学角色先在自身正常阅读中解决可解决的问题。Integrator 将剩余重要问题按来源/研究对象合并，安排一次集中补缺，避免相同问题多人重复查找；同一句“阈值是什么”涉及不同方法时不能合并。
 
-补缺角色按其原职责返回实际 owned 输出。Integrator/Controller 将解释和具体限制合入两语共享上下文；Writer 在指定受影响章节写出完整解释。小型消费定位只说明内容应进入何处，不作为语义正确性的证明。已有整体审查同时判断说明是否真实有用，无额外审计调用。
+补缺角色按其原职责返回实际 owned 输出。Integrator/Controller 将解释和具体限制合入共享上下文，原文语言 Writer 在指定章节写入讲解，新绑定由 Translation 更新另一语言。小型消费定位记录内容的去向，讲解是否充分由既有成稿审查判断。
 
 如果成稿审查发现材料本身缺少必要科学解释，先交 Evidence/Methods/Results 修复，再请求原文语言 Writer 更新；如果已有材料充分、只是写作遗漏，则直接沿原文语言 Writer 局部修订。原文稿变化后按绑定合同更新受影响的译稿。两种情况均保留原先一轮整体审查、最多一次局部复核，未受影响的角色和内容不重跑。
 
@@ -42,7 +42,11 @@
 
 新建运行通过[统一会话入口](reading-session.md)传入已批准的 `enrichmentPolicy`。策略原样冻结，接入行为另记为 `reading_first_binding.enrichment_session_profile:'reading-session-enrichment-1.0'`。初始任务预登记三个角色，后期任务仅在 `includeRepairs:true` 时登记；无缺口的角色不派发。初始预算预留 Writer、Translation、可选 Editor 和一次整体审查，不预留 r2。
 
-原页补缺涉及已登记图片的身份、图注或页码错误时，获准的定向任务可在 compact 补缺输出顶层提供 `visual_corrections`，由审查范围关联到唯一的原页 resolution。每项为 `{visual_id,source_id,page,label:{en,zh-CN},caption:{en,zh-CN},kind?,chart_types?}`，仅能更正首次审查已定位的 science 实质问题范围内的既有图。来源必须仍为该图原登记来源；稳定 ID、图片路径和图片字节保持原样，`kind` 如需修正限 `figure` 或 `table`。`chart_types` 使用既有 `{knowledge_id,label:{en,zh-CN},panel?}` 结构，知识身份须已登记；原页读法更正不产生新的知识身份。受控接收后，原 owned 补缺回执提供更正依据，Writer、Translation、Editor、渲染、恢复和后续发布来源捕获均消费更正后的资源目录；原 handoff、Integration 和历史候选不覆写。没有此字段的历史结果维持原行为。此接口不产生新角色、额度或复核轮次，也不授予正式发布权。
+原页补缺涉及既有图的图注、页码或标注错误时，获准的晚期科学任务可在 compact 补缺输出顶层提供 `visual_corrections`。每项须对应首次审查定位的既有图和唯一一条已找回的原页事实，沿用原来源、图 ID、图片路径和字节。`kind` 如需修正限 `figure` 或 `table`。在 `source-only-1.0` 绑定中，补缺角色只填写原文语言的展示字段。例如原文为英文时，结构为 `{visual_id,source_id,page,label:{en},caption:{en},kind?,chart_types?:[{knowledge_id,label:{en},panel?,panel_label?:{en}}]}`，中文原文则使用 `zh-CN` 键。`panel` 保留面板标识，`panel_label` 按需记录面板区域的显示名称。旧绑定依其冻结合同提交双语字段。一般晚期补缺的 `chart_types` 引用原目录中已有的知识身份。
+
+若原任务绑定缺少对应补缺角色，可按[会话说明](reading-session.md#续接额度与候选修订)申请精确的 `original_page_chart_repair`。获准角色在 `visual_corrections` 中复用既有图的身份、页码、图注、标签和图型条目，仅追加授权面板的一个图型条目。适用的通用节点已有时引用其 `knowledge_id`，需要新建时提交 `chart_knowledge: {id,kind:'method',source_kind:'method-background',title:{en},paragraphs:{en:[...]}}`，这里仍以英文原文为例。旧冻结绑定使用其双语字段形态。
+
+受控接收以原 owned 补缺回执为依据。原文 Writer 写入 `knowledge_content`，Translation 对应补齐译稿的 `knowledge_content` 和 `presentation_text`，Editor 与渲染消费整理后的双语内容。恢复及后续发布来源捕获继续使用经更正的目录，并保留原 handoff、Integration 和历史候选。
 
 带此标记的运行在首次审查出现 science 问题时，先将原文与译文都纳入修订，再计算补缺和完整修订链的预算；先修原文，再译出另一语言。仅译稿中的 writer 问题保持单语修订。未登记后期任务或剩余额度不足时保留 `completed_with_limits`，不在派发到一半后扩充预算。没有补缺结果且来源列表为空时，不向角色请求注入空补缺上下文。
 

@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 
 const origins = { author: '论文作者', analyst: '分析者推导', 'cross-paper': '跨篇推断' };
 const strengths = { tentative: '推测', observation: '观察', support: '支持', strong: '较强' };
@@ -12,8 +13,8 @@ const sourceLabel = row => {
 };
 const citation = (row, outputPath) => {
   const notePath = outputPath ? posix.relative(posix.dirname(outputPath.replaceAll('\\', '/')), value(row.path).replaceAll('\\', '/')) : value(row.path);
-  const target = notePath + (row.anchor ? '#' + encodeURIComponent(row.anchor) : '');
-  return `[${sourceLabel(row)}](${target.replaceAll(' ', '%20')})（来源归属：${origins[row.claim_origin] || row.claim_origin || '未标注'}）`;
+  const target = encodeObsidianLinkComponent(notePath) + (row.anchor ? '#' + encodeObsidianLinkComponent(row.anchor) : '');
+  return `[${sourceLabel(row)}](${target})（来源归属：${origins[row.claim_origin] || row.claim_origin || '未标注'}）`;
 };
 
 /** Deterministic presentation only; the structured response remains the validation input. */

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
 import { runMineru as publicRunMineru } from '../lib/mineru-runner.mjs';
@@ -8,7 +9,8 @@ import { advanceRun as controlledAdvanceRun, resumeRun as controlledResumeRun } 
 import { getRunControlForDispatch } from './owned-artifact-store.mjs';
 import { recordEvidenceCase, validateEvaluationApprovalPacket } from './phase21-evaluation-driver.mjs';
 import { assertReadingSourceOutputPath, assertReadingSourceUnchanged } from './reading-source-policy.mjs';
-import { DEFAULT_APA_REASONING_EFFORT, APA_VERIFIER_ROLES, resolveApaRoleModel, validateApaRoleModelPolicy, hostDispatchArgumentsMatch, validHostDispatch, extractHostTaskHandle } from '../apa-model-policy.mjs';
+import { parseOpenCodeGoResponse } from './opencode-go-executor.mjs';
+import { DEFAULT_APA_REASONING_EFFORT, APA_VERIFIER_ROLES, resolveApaRoleModel, validateApaRoleModelPolicy, hostDispatchArgumentsMatch, validHostDispatch, extractHostTaskHandle, OPENCODE_GO_ACTION, OPENCODE_GO_BACKEND, OPENCODE_GO_ENDPOINT, OPENCODE_GO_EXECUTION_VERSION, validExternalApiBudget, openCodeGoRoleCapability } from '../apa-model-policy.mjs';
 
 const READING_FIRST_ROLE_ORDER = ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'integration'];
 const READING_FIRST_HOST_ROLES = [...READING_FIRST_ROLE_ORDER, 'comparison', 'ledger', 'english-writer', 'chinese-writer', 'translation', 'reading-editor', 'independent-verifier'];
@@ -83,6 +85,10 @@ async function inventoryRawFiles(root) {
 function validatedPacket(packet, { mineruOnly = false, modelFreeParser = false } = {}) {
   const validation = validateEvaluationApprovalPacket(packet, { modelFreeParser: mineruOnly && modelFreeParser });
   if (!validation.ok) fail(`APPROVAL_PACKET_INVALID:${validation.errors.join(',')}`);
+  if (!mineruOnly && packet.backend.identity === OPENCODE_GO_BACKEND) {
+    validateExternalApiScope(validation.packet);
+    return validation.packet;
+  }
   if (!mineruOnly && packet.backend.identity === 'current-collaboration') {
     validateHostScope(validation.packet);
     const { backend: { configuration }, host_action_scope: scope } = validation.packet;
@@ -123,11 +129,69 @@ function validateDispatchedHostScope(packet) {
   if (!same(scope.result_bindings?.agent_id, dispatch.result_handle ?? null)) fail('HOST_RESULT_BINDING_REQUIRED');
 }
 
-function validateHostScopeLimits(packet) {
+function externalApiArguments(model, message, execution, read_paths) {
+  const { credential_env, capabilities } = model.external_api;
+  return {
+    message, model: model.model, credential_env, execution, read_paths,
+    ...(model.reasoning_effort === undefined ? {} : { reasoning_effort: model.reasoning_effort }),
+    ...(capabilities === undefined ? {} : { capabilities })
+  };
+}
+
+export function createExternalApiDispatch({ model, role, message, outputPath, configuration, budget, readPaths = [] }) {
+  const execution = { ...budget };
+  if (!validExternalApiBudget(execution) || !execution.roles.includes(role)) fail('HOST_EXTERNAL_API_AUTHORIZATION_REQUIRED');
+  if (!openCodeGoRoleCapability(model)) fail('HOST_EXTERNAL_API_SCOPE_INVALID');
+  const read_paths = [...new Map(readPaths.map(entry => [typeof entry === 'string' ? entry : entry.path, entry])).values()];
+  return {
+    backend: { identity: OPENCODE_GO_BACKEND, version: OPENCODE_GO_EXECUTION_VERSION, runtime_configuration_version: 'reading-first-1.0', configuration },
+    endpoint: { value: OPENCODE_GO_ENDPOINT, egress: 'approved', retention: 'approved' },
+    host_action_scope: { action: OPENCODE_GO_ACTION, role, output_path: outputPath,
+      arguments: externalApiArguments(model, message, execution, read_paths),
+      result_bindings: { agent_id: ['task_id'] }, permitted_result_fields: ['raw_result_text', 'agent_id'] },
+  };
+}
+
+export function isExternalResultsEnrichment(role, configuration) {
+  return role === 'results' && /^enrich-(initial|late)-results(?:-r\d+)?$/.test(configuration.task ?? '');
+}
+
+function validateExternalApiScope(packet) {
+  const { backend, endpoint, host_action_scope: scope } = packet;
+  if (!packet.role_model_policy) fail('HOST_ROLE_MODEL_POLICY_INVALID');
+  const model = resolveApaRoleModel(scope.role, packet.role_model_policy.main_session, packet.role_model_policy);
+  const capabilities = openCodeGoRoleCapability(model);
+  const args = scope.arguments;
+  const { instruction_file: instruction, external_translation: translation, external_results: results, external_visual: visual } = backend.configuration;
+  const resultsEnrichment = isExternalResultsEnrichment(scope.role, backend.configuration);
+  const requiresResources = scope.role === 'results' && !resultsEnrichment;
+  if (backend.version !== OPENCODE_GO_EXECUTION_VERSION || backend.runtime_configuration_version !== 'reading-first-1.0'
+    || endpoint.value !== OPENCODE_GO_ENDPOINT || endpoint.egress !== 'approved' || endpoint.retention !== 'approved'
+    || packet.workflow_profile !== 'reading-first-1.0' || scope.action !== OPENCODE_GO_ACTION || scope.dispatch !== undefined
+    || !capabilities || packet.requested_model !== model.model || !args
+    || (scope.role === 'translation') !== !!translation || requiresResources !== !!results
+    || requiresResources && capabilities.image_input !== true
+    || visual && (!resultsEnrichment && scope.role !== 'evidence' && scope.role !== 'methods' || capabilities.image_input !== true)
+    || !same(args, externalApiArguments(model, args.message, args.execution, args.read_paths))
+    || !validExternalApiBudget(args.execution) || !args.execution.roles.includes(scope.role)
+    || !Array.isArray(args.read_paths) || args.read_paths.some(entry => {
+      if (typeof entry === 'string') return !isAbsolute(entry);
+      return !entry || Object.keys(entry).sort().join() !== 'byte_length,path,sha256'
+        || !isAbsolute(entry.path ?? '') || !SHA256.test(entry.sha256) || !Number.isSafeInteger(entry.byte_length) || entry.byte_length < 0;
+    })
+    || backend.configuration.dispatch_message_profile !== INSTRUCTION_PATH_DISPATCH_PROFILE || !isAbsolute(instruction?.path ?? '')
+    || !contained(resolve(packet.allowed_output_root), resolve(instruction.path))
+    || !SHA256.test(instruction.sha256) || !Number.isSafeInteger(instruction.byte_length) || instruction.byte_length < 1
+    || args.message !== instruction.path || hash(Buffer.from(args.message)) !== packet.instruction_fingerprint
+    || !same(scope.result_bindings, { agent_id: ['task_id'] })) fail('HOST_EXTERNAL_API_SCOPE_INVALID');
+  validateHostScopeLimits(packet, OPENCODE_GO_ENDPOINT);
+}
+
+function validateHostScopeLimits(packet, expectedEndpoint = 'current-session') {
   const scope = packet.host_action_scope;
   if (typeof scope.output_path !== 'string' || !scope.output_path || !contained(resolve(packet.allowed_output_root), resolve(scope.output_path))
     || resolve(scope.output_path) === resolve(packet.allowed_output_root)) fail('HOST_OUTPUT_SCOPE_MISMATCH');
-  if (packet.endpoint.value !== 'current-session' || packet.endpoint.egress !== 'approved' || packet.endpoint.retention !== 'approved') fail('HOST_EGRESS_SCOPE_REQUIRED');
+  if (packet.endpoint.value !== expectedEndpoint || packet.endpoint.egress !== 'approved' || packet.endpoint.retention !== 'approved') fail('HOST_EGRESS_SCOPE_REQUIRED');
   if (!['local_dispatch', 'host_observation'].includes(packet.intended_evidence_tier)) fail('HOST_EVIDENCE_TIER_INVALID');
   if (packet.approved_budget_cap.unit !== 'tool_calls' || !Number.isInteger(packet.approved_budget_cap.value)
     || packet.approved_budget_cap.value < 1 + packet.retry_allowance) fail('HOST_CALL_BUDGET_INVALID');
@@ -268,7 +332,7 @@ export function emitApprovedRunStep({ packet, run, dispatchContext, approvedBudg
     action_id: `phase21-${randomUUID()}`, kind: 'phase21-approved-host-step', requires_plan07_approval: true,
     run_id: approved.run_id, user_approval_id: approved.user_approval_id, input_fingerprint: inputFingerprint,
     port: approved.backend.identity, action: approved.host_action_scope.action,
-    ...(approved.backend.identity === 'current-collaboration' ? { arguments: structuredClone(approved.host_action_scope.arguments) } : {}),
+    ...(approved.backend.identity !== 'current-mineru' ? { arguments: structuredClone(approved.host_action_scope.arguments) } : {}),
     source: { path: approved.source.path, sha256: approved.source.sha256, byte_length: approved.source.byte_length },
     allowed_output_root: approved.allowed_output_root, permitted_result_fields: [...approved.host_action_scope.permitted_result_fields],
     approved_budget: structuredClone(approvedBudget), retry_policy: structuredClone(retryPolicy),
@@ -310,11 +374,76 @@ function matchesNativeToolCall(approved, emittedStep, observation) {
     : matchesInterruptedEditorDispatch(approved, emittedStep, observation);
 }
 
+function externalExecutorObservation(approved, step, observation, raw) {
+  if (!/^phase21-[a-f0-9-]{36}$/.test(step.action_id)) return null;
+  const journal = join(approved.allowed_output_root, '.opencode-go', step.action_id);
+  const path = join(journal, 'receipt.json');
+  if (observation.evidence?.kind !== 'raw' || observation.evidence?.source_reference !== path
+    || observation.agent_id !== step.action_id) return null;
+  const readJournal = record => {
+    if (typeof record?.path !== 'string' || !contained(journal, record.path) || resolve(record.path) !== record.path
+      || !lstatSync(record.path).isFile() || relative(record.path, realpathSync(record.path)) !== '') fail('HOST_EXTERNAL_API_RECEIPT_INVALID');
+    const bytes = readFileSync(record.path);
+    if (hash(bytes) !== record.sha256) fail('HOST_EXTERNAL_API_RECEIPT_INVALID');
+    return JSON.parse(bytes.toString('utf8'));
+  };
+  const row = readJournal({ path, sha256: 'sha256:' + observation.evidence.sha256 });
+  const output = approved.host_action_scope.output_path;
+  const bytes = readFileSync(output);
+  if (observation.evidence.capture !== 'direct' || hash(Buffer.from(raw)) !== 'sha256:' + observation.evidence.sha256
+    || row.kind !== 'local_role_executor_return' || row.status !== 'observed' || row.task_id !== step.action_id
+    || row.backend !== OPENCODE_GO_BACKEND || row.endpoint !== OPENCODE_GO_ENDPOINT || row.role !== approved.host_action_scope.role
+    || row.output_path !== output || row.output_byte_length !== bytes.length || row.output_sha256 !== hash(bytes)
+    || row.requested_model !== approved.requested_model || row.requested_effort !== step.arguments.reasoning_effort
+    || !Array.isArray(row.evidence_files) || !Array.isArray(row.http_requests) || row.http_requests.length < 1
+    || row.http_requests.length > step.arguments.execution.max_requests) return null;
+  const evidence = new Map(row.evidence_files.map(record => [record.path, readJournal(record)]));
+  const binding = evidence.get(join(journal, 'binding.json'))?.task;
+  const configuration = approved.backend.configuration;
+  if (!binding || binding.taskId !== step.action_id || binding.endpoint !== row.endpoint || binding.role !== row.role
+    || binding.model !== row.requested_model || binding.effort !== row.requested_effort || binding.output !== row.output_path
+    || binding.input?.sha256 !== configuration.instruction_file.sha256
+    || binding.input?.path !== configuration.instruction_file.path
+    || binding.input?.byte_length !== configuration.instruction_file.byte_length
+    || binding.credentialEnv !== step.arguments.credential_env
+    || !same(binding.capabilities, step.arguments.capabilities)
+    || !same(binding.translationBinding, configuration.external_translation)
+    || !same(binding.resultsAssignment, configuration.external_results)
+    || !same(binding.resultsEnrichment, isExternalResultsEnrichment(binding.role, configuration) ? true : undefined)
+    || !same(binding.visualAssignment, configuration.external_visual)
+    || binding.maxRequests !== step.arguments.execution.max_requests || binding.maxTokens !== step.arguments.execution.max_tokens
+    || !same(binding.files, step.arguments.read_paths.map(item => typeof item === 'string' ? { path: item } : item))
+    || evidence.get(join(journal, 'submit.json'))?.submission?.sha256 !== row.output_sha256) return null;
+  if (row.http_requests.some((request, offset) => {
+    const index = offset + 1;
+    const saved = evidence.get(join(journal, index + '-response.json'));
+    const submission = evidence.get(join(journal, index + '-request.json'));
+    const marker = evidence.get(join(journal, index + '-send.json'));
+    if (!saved || !submission || !marker || typeof submission.body !== 'string' || submission.endpoint !== row.endpoint
+      || marker.state !== 'send_started' || marker.request_sha256 !== submission.sha256
+      || saved.request_sha256 !== submission.sha256 || hash(Buffer.from(submission.body)) !== submission.sha256
+      || request.index !== index || request.http_status !== saved.http_status || request.raw_body_sha256 !== (saved.raw_body_sha256 ?? null)) return true;
+    const requestBody = JSON.parse(submission.body);
+    if (requestBody?.model !== row.requested_model || requestBody.reasoning_effort !== row.requested_effort
+      || requestBody.max_tokens !== binding.maxTokens
+      || requestBody.stream !== binding.stream || binding.stream && requestBody.stream_options?.include_usage !== true
+      || saved.response_format === 'sse' && requestBody.stream !== true) return true;
+    if (saved.capture !== 'raw') return saved.http_status !== 429;
+    const body = Buffer.from(saved.raw_body_base64, 'base64');
+    if (hash(body) !== saved.raw_body_sha256) return true;
+    if (saved.http_status < 200 || saved.http_status >= 300) return saved.http_status !== 429;
+    const parsed = parseOpenCodeGoResponse(saved);
+    return !parsed || request.provider_completion_id !== (parsed.id ?? null) || request.observed_model !== (parsed.model ?? 'unknown');
+  })) return null;
+  return row;
+}
+
 export function ingestObservedRunStep({ packet, emittedStep, observation, store, ledger, run, dispatchContext, approvedBudget, retryPolicy, previousObservation, legacySourceComparison = false, now = new Date().toISOString() } = {}) {
   void store; void dispatchContext; void approvedBudget; void retryPolicy;
   const approved = validatedPacket(packet);
   validateContinuation(approved, previousObservation);
-  const nativeHost = approved.backend.identity === 'current-collaboration';
+  const externalApi = approved.backend.identity === OPENCODE_GO_BACKEND;
+  const taskHost = externalApi || approved.backend.identity === 'current-collaboration';
   const expectedFingerprint = packetFingerprint(approved);
   const expectedScope = packetScope(approved);
   const expectedScopeFingerprint = hash(Buffer.from(stable(expectedScope)));
@@ -329,8 +458,8 @@ export function ingestObservedRunStep({ packet, emittedStep, observation, store,
     && same(emittedStep.permitted_result_fields, approved.host_action_scope.permitted_result_fields)
     && (!approvedBudget || same(approvedBudget, approved.approved_budget_cap))
     && (!retryPolicy || retryPolicy.max_retries === approved.retry_allowance)
-    && (!nativeHost || same(emittedStep.arguments, approved.host_action_scope.arguments));
-  if (nativeHost) {
+    && (!taskHost || same(emittedStep.arguments, approved.host_action_scope.arguments));
+  if (taskHost) {
     const correlated = matching && observation?.action_id === emittedStep.action_id && observation?.run_id === approved.run_id
       && observation?.input_fingerprint === expectedFingerprint && observation?.port === approved.backend.identity
       && matchesNativeToolCall(approved, emittedStep, observation);
@@ -339,6 +468,11 @@ export function ingestObservedRunStep({ packet, emittedStep, observation, store,
     const idPath = resultHandle ? null : approved.host_action_scope.result_bindings.agent_id;
     const returnedId = raw && idPath ? observedAgentId(raw, idPath) : null;
     const continuation = approved.host_action_scope.action === 'collaboration.followup_task';
+    let externalReceipt;
+    if (externalApi && correlated && raw) {
+      try { externalReceipt = externalExecutorObservation(approved, emittedStep, observation, raw); }
+      catch { /* A missing or changed receipt cannot establish execution. */ }
+    }
     // A returned empty string is observable; an absent return is not. Spawn still needs an identity.
     const hasReturn = raw !== null && (continuation || raw.trim().length > 0);
     // A declared result handle yields the real host task handle or null; it is never replaced by the Controller's action id.
@@ -346,7 +480,8 @@ export function ingestObservedRunStep({ packet, emittedStep, observation, store,
     // Hosts whose return carries no parseable id are correlated by the Controller's own action id.
     const agentId = continuation ? previousObservation.agent_id : resultHandle ? hostHandle : idPath ? returnedId : hasReturn ? emittedStep?.action_id ?? null : null;
     const reason = !matching ? 'EMITTED_STEP_PACKET_SCOPE_MISMATCH' : !correlated ? 'OBSERVATION_CORRELATION_MISMATCH'
-      : !hasReturn ? 'HOST_RAW_RESULT_REQUIRED' : !agentId && !resultHandle ? 'HOST_AGENT_ID_UNAVAILABLE'
+      : externalApi && !externalReceipt ? 'HOST_EXTERNAL_API_RECEIPT_INVALID'
+        : !hasReturn ? 'HOST_RAW_RESULT_REQUIRED' : !agentId && !resultHandle ? 'HOST_AGENT_ID_UNAVAILABLE'
         : continuation && returnedId && returnedId !== agentId ? 'HOST_AGENT_ID_MISMATCH' : null;
     const result = {
       status: reason ? 'blocked' : 'observed', blocked_reason: reason, observed_at: now,
@@ -360,7 +495,7 @@ export function ingestObservedRunStep({ packet, emittedStep, observation, store,
       raw_result_text: raw, raw_result_sha256: raw !== null ? hash(Buffer.from(raw)) : null,
       evidence_tier: approved.intended_evidence_tier, execution_status: 'not_verified',
       correlation_basis: 'operator_recorded_not_platform_attested',
-      observed_model: 'unknown', delivery: 'unverified', context_isolation: 'unknown', resource_availability: 'unknown', p20_e12: p20(),
+      observed_model: externalReceipt?.observed_model ?? 'unknown', delivery: 'unverified', context_isolation: 'unknown', resource_availability: 'unknown', p20_e12: p20(),
     };
     result.observation_fingerprint = observationFingerprint(result);
     if (ledger) recordEvidenceCase({ ledger, caseId: 'P21-E12', expected: { host_observation: 'actual correlated tool return; delivery separately verified' }, actual: result, evidence: {

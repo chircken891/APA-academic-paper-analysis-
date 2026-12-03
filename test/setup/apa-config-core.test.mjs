@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as api from '../../scripts/lib/apa-config.mjs';
+import { discoverOpenCodeGoModels, loadExternalApiCapabilities } from '../../scripts/lib/apa-api-capabilities.mjs';
 import * as modelPolicy from '../../scripts/apa-model-policy.mjs';
 import { buildConfiguredReadingInstructions } from '../../scripts/v3/configured-reading.mjs';
 import { spawnSync } from 'node:child_process';
@@ -25,6 +26,88 @@ function completeReadingConfig() {
     writing_skills: Object.fromEntries(api.APA_WRITING_SKILLS.map(key => [key, { enabled: false }])),
   };
 }
+
+test('external role selection round-trips a credential reference and skips the native model catalog', t => {
+  const repoRoot = temporary(t);
+  const config = completeReadingConfig();
+  config.host = { name: 'inherit-host', dispatch: { tool: 'Agent', model_argument: null, effort_argument: null, instruction_argument: 'prompt', task_name_argument: null, fresh_context: null } };
+  const role = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'max', credential_env: 'APA_TEST_GO_KEY' };
+  config.models.roles.translation = role;
+  const load = () => api.loadApaConfig({ repoRoot });
+  api.applyApaConfigOperation({ repoRoot, operation: operation(load(), { action: 'import', answers: config }) });
+
+  const saved = load();
+  assert.deepEqual(api.exportApaConfig(saved.config).answers.models.roles.translation, role);
+  assert.equal(api.inspectApaConfig({ repoRoot }).validation.complete, true);
+  const mainSession = { model: 'host-model', reasoning_effort: 'high' };
+  const { roles } = api.resolveApaConfig({ config: saved.config, repoRoot, mainSession, supportedModelPairs: [mainSession] });
+  assert.deepEqual(roles.translation, { model: role.model, reasoning_effort: 'max', external_api: { provider: role.provider, credential_env: role.credential_env } });
+  assert.deepEqual(roles['english-writer'], mainSession);
+  assert.equal(api.resolveApaConfig({ config: saved.config, repoRoot, mainSession, capability: 'query' }).query.model, mainSession.model);
+  assert.equal(api.validateApaConfig({ ...config, models: { ...config.models, query: role } }, { repoRoot }).valid, false);
+  assert.throws(() => api.applyApaConfigOperation({ repoRoot, operation: operation(saved, { action: 'patch', set: { 'models.roles.translation': { ...role, credential_env: 'oc_sk_synthetic' } } }) }), /INVALID/);
+  assert.equal(load().fingerprint, saved.fingerprint);
+
+  api.applyApaConfigOperation({ repoRoot, operation: operation(saved, { action: 'remove', remove: ['models.roles.translation'] }) });
+  assert.equal(load().config.models.roles.translation, undefined);
+});
+
+test('each listed Go role model freezes its declaration and omits absent reasoning effort', t => {
+  const repoRoot = temporary(t);
+  const mainSession = { model: 'host-model', reasoning_effort: 'high' };
+  const catalogue = loadExternalApiCapabilities(new URL('../../config/opencode-go-models.json', import.meta.url));
+  assert.ok(catalogue.models.some(model => model.efforts.length === 0));
+  assert.ok(catalogue.models.some(model => model.efforts.length > 1));
+  for (const model of catalogue.models) {
+    const config = completeReadingConfig();
+    const capabilities = {
+      efforts: model.efforts.map(item => item.value), reasoning_supported: model.reasoningSupported,
+      ...(model.imageInput === undefined ? {} : { image_input: model.imageInput })
+    };
+    const effort = capabilities.efforts[0];
+    const choice = {
+      mode: 'external-api', provider: catalogue.provider, model: model.id, credential_env: 'APA_TEST_GO_KEY',
+      ...(effort === undefined ? {} : { reasoning_effort: effort }), capabilities
+    };
+    config.models.overrides = { results: choice };
+    assert.equal(api.validateApaConfig(config, { repoRoot }).valid, true, model.id);
+    const { roles } = api.resolveApaConfig({ config, repoRoot, mainSession, supportedModelPairs: [mainSession] });
+    const frozen = modelPolicy.createConfiguredApaRoleModelPolicy(mainSession, roles);
+    const results = modelPolicy.resolveApaRoleModel('results', mainSession, frozen);
+    assert.deepEqual(modelPolicy.openCodeGoRoleCapability(results), capabilities);
+    assert.equal(Object.hasOwn(results, 'reasoning_effort'), effort !== undefined);
+    assert.ok(Object.isFrozen(frozen.roles.results.external_api.capabilities.efforts));
+    choice.reasoning_effort = 'undeclared';
+    assert.equal(api.validateApaConfig(config, { repoRoot }).valid, false, model.id);
+  }
+});
+
+test('API discovery reports catalogue IDs separately from the supported models and observed efforts', async t => {
+  const apiKey = 'synthetic-test-key';
+  const catalogue = await discoverOpenCodeGoModels({ apiKey, fetcher: async (url, request) => {
+    assert.equal(url, 'https://opencode.ai/inference/go/v1/models');
+    assert.equal(request.headers.authorization, 'Bearer ' + apiKey);
+    assert.equal(request.redirect, 'error');
+    return Response.json({ data: [{ id: 'other-model' }, { id: 'deepseek-v4.1-flash' }, { id: apiKey }, { id: 'other-model' }] });
+  } });
+  assert.deepEqual(catalogue, {
+    provider: 'opencode-go',
+    model_ids: ['other-model', 'deepseek-v4.1-flash'],
+    verified_efforts: {}
+  });
+  catalogue.verified_efforts['deepseek-v4.1-flash'] = ['high'];
+  const file = path.join(temporary(t), 'capabilities.json');
+  fs.writeFileSync(file, JSON.stringify(catalogue));
+  assert.deepEqual(loadExternalApiCapabilities(file), {
+    provider: 'opencode-go',
+    models: [{ id: 'deepseek-v4.1-flash', efforts: [{ value: 'high', status: 'observed' }, { value: 'max', status: 'declared' }] }],
+    accountCatalogConfirmed: true,
+    catalogOnlyModelCount: 1
+  });
+  catalogue.model_ids = ['other-model'];
+  fs.writeFileSync(file, JSON.stringify(catalogue));
+  assert.throws(() => loadExternalApiCapabilities(file), /APA_API_CAPABILITIES_INVALID/);
+});
 
 test('the configuration API re-exports the frozen science role order from model policy', () => {
   assert.strictEqual(api.APA_SCIENCE_ROLES, modelPolicy.APA_SCIENCE_ROLES);

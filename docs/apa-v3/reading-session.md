@@ -1,6 +1,8 @@
 **APA 阅读会话入口**
 
-`scripts/v3/reading-session.mjs` 提供新配置化阅读的会话入口。它生成任务登记，保存科学阶段状态与阅读阶段 owned 检查点，并返回下一步。调用方负责提供当前宿主的实际能力证据、调用返回的宿主工具、记录真实回传和准备渲染资源。正式发布仍需要单独的精确批准及既有受控事务。
+新建运行冻结 `configured_setup.language_handoff:'source-only-1.0'`。Translation 之前，六科学角色、补缺角色和原文 Writer 只用文章实际原文语言新写分析、知识解释、标题、图注、读图说明及导图标签；禁止提前生成另一语言的对应内容。已有节点名称、别名、路径和原始引文作为身份或来源引用原样保留。只有 Translation 生成另一语言的正文、知识内容及展示文字；后续 Editor 和 Verifier 仅整理、核查已有双语，翻译补写仍交 Translation。已冻结旧绑定沿原合同恢复。
+
+`scripts/v3/reading-session.mjs` 提供新配置化阅读的会话入口。它生成任务登记，保存科学阶段状态与阅读阶段 owned 检查点，并返回下一步。调用方提供当前宿主的实际能力证据，按各角色的冻结路由推进并准备渲染资源。正式发布仍需要单独的精确批准及既有受控事务。
 
 **创建和预检**
 
@@ -24,7 +26,7 @@ const session = await createReadingSession({
 
 本次授权包含科学补缺时，向创建入口传入现有 `enrichmentPolicy`；其来源及权限原样冻结。会话另在 `reading_first_binding.enrichment_session_profile` 保存 `reading-session-enrichment-1.0`，用于选择本次接入行为。省略策略时沿原流程运行，已有绑定不升级。具体来源边界见[补缺指南](active-gap-enrichment.md)。
 
-`hostProfile` 为当前宿主检测结果。`evidence` 必须由当前宿主提供，包括 `current_host`、`dispatch`、`fresh_context`、`file_read` 和 `input` 的实际证据及引用。预检单独检查能力证据，配置的 `ready` 不代表调用可用。会话实际写入并回读控制产物后提供 `control_write` 证据；创建或恢复后可通过以下事件补充当前证据：
+`hostProfile` 为当前宿主检测结果。`evidence` 由当前宿主提供，包括 `current_host`、`file_read` 和 `input` 的实际证据及引用。原生路由使用 `dispatch` 和 `fresh_context` 证据，OpenCode Go 角色使用 `external_api[role]` 证据。预检独立核查执行能力。会话实际写入并回读控制产物后提供 `control_write` 证据，创建或恢复后可通过以下事件补充当前证据。
 
 ```js
 await recordReadingEvent(session, {
@@ -42,17 +44,26 @@ await recordReadingEvent(session, {
 
 `maxCalls` 限制任务数量，补缺任务不计入阅读任务数量；`maxTotalCalls` 计入全部首次派发与原句柄续接的实际执行，并预留后续步骤所需额度。`host_update`、查询和等待不计入执行次数。`prior_calls=6` 保留科学任务基线，科学续接次数另账传递。
 
+Controller 仅负责统筹、派发、等待、状态与产物登记和确定性校验。禁止自行解析、抽取或阅读 PDF 正文、页面和图表，也不得用脚本、OCR、渲染或替代解析器预读。等待 MinerU 时仅检查原解析任务状态、日志和输出完成情况，沿原进程等待。来源路径、存在性、字节长度及 SHA-256 检查可以执行；科学核对交由既有责任角色在授权范围及预算内完成。
+
+新语言交接的翻译进度同时记录 `completed_presentation_text` 与 `remaining_presentation_text`。已完成展示译文与对应源文字指纹锁定，续接只处理剩余目录项；正文完成但展示目录未完成时继续原 Translation 任务。`progress_checkpoint.context_path` 随请求提供，调用现有 checkpoint CLI 时作为最后一个参数传入。
+
 主 Controller 按动作消费字段白名单短摘要，最多 8192 UTF-8 字节和 8 个引用；更多信息沿完整状态文件按需查阅。常态不整读正文、角色包或规则源码，具体错误按定位读取。新翻译通过文件引用按需读取，进度清单锁定完成片段，续接只处理剩余 ID；清单不能代替完整性验收，既有镜像校验仍须执行。
 
-所有桌面应用的电脑控制均须用户明确授权，包括启动、点击、截图及 Obsidian CLI `screenshot`、`eval` 等原生观察；文件工具可检查原 PDF 图。原生展示 `not_run` 不阻断交付或发布准备。实际启动、截图和点击与验收状态分开记录，信息不足标记 `unknown`。工作规则不构成宿主硬性拒绝，宿主权限配置另需授权。
+所有桌面应用的电脑控制均须用户明确授权，包括启动、点击、截图及 Obsidian CLI `screenshot`、`eval` 等原生观察；获派科学角色可用文件工具检查原 PDF 图；Controller 保持仅统筹。原生展示 `not_run` 不阻断交付或发布准备。实际启动、截图和点击与验收状态分开记录，信息不足标记 `unknown`。工作规则不构成宿主硬性拒绝，宿主权限配置另需授权。
 
-`await nextReadingAction(session)` 返回 `dispatch`、`wait`、`await-user`、`reconcile`、`provide-input` 或 `complete`。`dispatch` 包含冻结的 `host_action`、`arguments`、`action_id`、`run_id`、`input_fingerprint` 和 `port`。调用方在收到 `dispatch` 后按返回的原始工具名与参数调用宿主；会话已在返回前保存派发意图。再次询问下一步不会重发未知结果的动作。
+`await nextReadingAction(session)` 返回 `dispatch`、`wait`、`await-user`、`reconcile`、`provide-input` 或 `complete`。会话先保存派发意图，再返回带冻结工具名、参数与动作身份的 `dispatch`。首次派发动作包含 `host_action`、`arguments`、`action_id`、`run_id`、`input_fingerprint` 和 `port`。再次询问下一步不会重发未知结果的动作。
 
-将宿主真实回传封装为下例 `observation`，其中 `tool_call` 和 `raw_result_text` 来自实际调用。先记录 `host_observation`，完成时将同一原始派发观察用于 `result`；宿主按已登记任务写入 native 文件。阅读阶段完成事件会接收该文件、保存 owned 结果并更新检查点。科学阶段结果事件消费其已记录观察。
+原生动作按返回的 `host_action` 和 `arguments` 调用宿主。`host_action:'apa.opencode-go.execute'` 和 `port:'opencode-go'` 标识 OpenCode Go 动作，调用方将其 `action_id` 交给会话 CLI 的 `execute-external`，在同一 API 会话中可用 `executeReadingExternalAction(session, { actionId: action.action_id })`。执行器负责登记原始回执并接收结果。[命令行会话与回执](#命令行会话与回执)
+
+下例适用于首次原生派发。`tool_call` 和 `raw_result_text` 来自实际调用。先记录 `host_observation`。宿主完成任务并写入已登记的 native 文件后，将同一原始派发观察用于 `result`。阅读阶段完成事件会接收该文件、保存 owned 结果并更新检查点。科学阶段结果事件消费其已记录观察。
+
+如果宿主只允许在原父会话中续接子任务，检测档案应设置 `capabilities.task_continuation.continuation.requires_same_parent_session: true`。首次派发时，在原始 `observation.parent_session_id` 记录实际发起调用的父会话 ID。创建或恢复 Controller 时，用 `evidence.current_host.session_id` 提供当前父会话 ID。Controller 在登记和发出续接动作时核对两者，缺少证据或 ID 不一致时返回具体原因。
 
 ```js
 const action = await nextReadingAction(session);
-// 调用 action.host_action，并完整保留实际工具回传。
+// 确认 action.action 为 'dispatch' 且是首次原生派发后，
+// 调用 action.host_action，传入 action.arguments，完整保留实际工具回传。
 const observation = {
   action_id: action.action_id,
   run_id: action.run_id,
@@ -72,7 +83,7 @@ await recordReadingEvent(session, {
 
 真实宿主进度可以通过 `host_update` 记录。提供宿主事件 ID 时放在事件的 `host_event_id`；缺少事件 ID 时使用观察内容指纹去重。进度观察需要原 action、可核对的宿主任务句柄、实际查询工具及原始回传。相同事件重复提交保持幂等，同一 ID 的不同内容会被拒绝。
 
-2.1 的原任务续接先登记唯一 `execution_id`。`hostProfile.capabilities.task_continuation` 必须提供当前宿主、原上下文可用性、续接工具及参数的实际依据；能力未知或原句柄缺失时返回具体缺失项。以下事件保存意图和额度，随后由 `nextReadingAction` 返回一次续接动作：
+原生任务需要在原宿主上下文继续工作时，先登记唯一 `execution_id`。`hostProfile.capabilities.task_continuation` 必须提供当前宿主、原上下文可用性、续接工具及参数的实际依据，能力未知或原句柄缺失时返回具体缺失项。以下事件保存意图和额度，随后由 `nextReadingAction` 返回一次续接动作。
 
 ```js
 await recordReadingEvent(session, {
@@ -143,7 +154,9 @@ await recordReadingEvent(restored, { kind: 'runtime-evidence', hostProfile, evid
 const next = await nextReadingAction(restored);
 ```
 
-`runRoot` 为原运行的绝对目录。恢复使用科学状态、原登记和 owned 阅读检查点，并依据冻结的配置重新核对当前宿主及实际依赖；后续个人配置的修改不会改写本次绑定。创建时核对并保存主会话身份；宿主可显式选择冻结模型时，后续主会话变化不改变该绑定。宿主实际继承主会话模型时，还需核对当前身份与冻结身份一致。已存请求与结果会重新校验；有未知派发结果时返回 `reconcile`，让调用方核对原宿主任务。已完成审查的候选恢复需要重新提供相同的 `render-assets`，会话重新生成并核验已有候选和已审指纹后准备发布引用。
+`runRoot` 为原运行的绝对目录。恢复使用科学状态、原登记和 owned 阅读检查点，并依据冻结的配置重新核对当前宿主及实际依赖。后续个人配置的修改不会改写本次绑定。创建时核对并保存主会话身份。宿主可显式选择冻结模型时，后续主会话变化不改变该绑定。宿主实际继承主会话模型时，还需核对当前身份与冻结身份一致。
+
+已存请求与结果会重新校验。原生任务收到 `wait` 时沿原句柄等待，收到 `reconcile` 时核对原派发和真实回传。已登记的 Go 任务中断后，沿同一运行根和原 `action_id` 调用 `execute-external`，由执行器读取检查点及回执。已发送而结果未知的请求保持待核对。已完成审查的候选恢复需要重新提供相同的 `render-assets`，会话重新生成并核验已有候选和已审指纹后准备发布引用。
 
 2.4 运行已接收两语稿和适用的 Editor、尚未生成首次候选或请求审查时，若原论文标识误取了主文 SHA-256 的前 30 位，经用户明确授权可记录 `identity-correction`。事件的 `authorization` 含 `run_id`、`authorization_id`、`user_reply`、当前阅读检查点内的 `checkpoint_fingerprint`、`source_sha256`、`from_paper_id` 和 `to_paper_id`。会话核对主文指纹，并要求新标识为 `pap_` 加同一 SHA-256 的前 32 位。授权追加到下一份受控检查点，保留原科学输入、已接收回执和调用账本。同一授权可重复提交。候选、整体审查及完成后的发布来源使用修正标识；重新打开会话时核对修正前后的两个检查点。应用修复代码仍走 `rebind` 流程。
 
@@ -186,9 +199,11 @@ await recordReadingEvent(session, {
 
 先执行 `npm run apa:session -- inspect-continuation --run-root <运行目录>`，也可向会话发送 `{kind:'inspect-continuation'}`。只读报告给出检查点指纹、问题 ID、待协调结果、剩余任务键、确定缺口、按已完成翻译任务的实际续接次数估计的余量和建议额度。已观测但未接收的 Editor 先走原 `result`；登记拒收后，可按符合条件的 `recover-rejected-editor` 恢复，或重新推算所需任务。账本中有未观测执行时先协调实际宿主结果。
 
-用户批准后发送 `{kind:'authorize-continuation',authorization:{authorization_id,reason,checkpoint_fingerprint,max_additional_calls,max_additional_review_rounds,issue_ids}}`。新增执行上限可高于确定缺口。新增复核轮数仅可为 0 或 1，`includes_local_review` 单独报告本链是否要用复核。新增任务键和拥有者绑定随授权进入检查点。运行 ID 或论文 ID 已登记发布时拒绝续接，包括已被接替的运行；同一授权可重交，同号异内容报冲突。旧 `repairContinuation` 与 `reviewExtension` 用于读取历史检查点。会话终态和需追加额度的修订返回同一份推算报告。若原科学补缺任务未登记，报告给出科学范围未获授权的具体原因。余量按剩余翻译任务数乘本运行同一方向已完成任务的最大实测续接次数，已完成且无续接计为 0，没有可用历史时每任务计 1。原页图型更正仍可附 `chart_type_corrections`，其图、节点和来源须符合原范围校验。
+用户批准后发送 `{kind:'authorize-continuation',authorization:{authorization_id,reason,checkpoint_fingerprint,max_additional_calls,max_additional_review_rounds,issue_ids}}`。新增执行上限可高于确定缺口。新增复核轮数仅可为 0 或 1，`includes_local_review` 单独报告本链是否要用复核。新增任务键和拥有者绑定随授权进入检查点。运行 ID 或论文 ID 已登记发布时拒绝续接，包括已被接替的运行；同一授权可重交，同号异内容报冲突。旧 `repairContinuation` 与 `reviewExtension` 用于读取历史检查点。会话终态和需追加额度的修订返回同一份推算报告。若原科学补缺任务未登记，报告给出科学范围未获授权的具体原因。余量按剩余翻译任务数乘本运行同一方向已完成任务的最大实测续接次数，已完成且无续接计为 0，没有可用历史时每任务计 1。原页图型更正可附 `chart_type_corrections`，其图、节点和来源须符合原范围校验。在 `source-only-1.0` 运行中，该字段可更正已有图型的 `panel`。按原次序提交同一组 `knowledge_id`，复用已接收的原文 `label` 以及已有的 `panel_label`，因为已有译稿按图型下标引用标签，且这类续接可能直接进入 Editor 和复核。需要新增图型或改写标签、图注时，走已授权的科学补缺和 Translation。旧绑定沿用冻结的双语校验。
 
-首次整体审查只留下一个由 Results 负责且已定位原 PDF 的实质图型缺口，且原运行未登记后期 Results 任务时，可在 `inspect-continuation` 传入 `original_page_chart_repair:{issue_id,visual_id,source_id,panel}`。整图图型用 `panel:null`，分面图型用实际分面标识。实际批准将同一对象写入 `authorize-continuation.authorization`，绑定原检查点和问题 ID，两项追加额度设为 0。会话追加一项持久化 Results 任务。Results 只读取指定原页，保留原图注、图型、图像和路径，补一个图型。缺少适配条目时可随 owned 回执提交一个可复用的双语图型知识条目。原文 Writer、Translation 和适用的 Reading Editor 更新受影响内容，最后使用已有的一次局部复核。一般科学缺口继续要求原有科学范围授权。
+首次整体审查只留下一个由 Results 负责且已定位原 PDF 的实质图型缺口，且原运行未登记后期 Results 任务时，可在 `inspect-continuation` 传入 `original_page_chart_repair:{issue_id,visual_id,source_id,panel}`。整图使用 `panel:null`，分面使用实际标识。用户批准时将同一对象写入 `authorize-continuation.authorization`，绑定原检查点和问题 ID，两项追加额度设为 0。会话随后追加一项持久化 Results 任务。
+
+Results 从指定原页确认图型，保留图像、原图注和既有图型，在 `visual_corrections` 的 `chart_types` 末尾补入该图型。已有适配的方法节点时引用其 ID，需要新增节点时随受控回执提交 `chart_knowledge`。在 `source-only-1.0` 绑定下，标题、段落、图注和图型标签等新写内容只用原文语言。例如，英文论文的知识条目使用 `title:{en:"…"}` 和 `paragraphs:{en:["…"]}`，中文论文的语言键为 `zh-CN`。图型的 `label` 使用同一语言键。命名分面可附 `panel_label`，例如英文原文的 `panel_label:{en:"Time series"}`。既有节点身份和来源引文按原样引用。原文 Writer 写入 `knowledge_content`，Translation 提供译文的 `knowledge_content` 和 `presentation_text`，再由适用的 Editor 整理两稿并沿用一次局部复核。旧运行依其冻结的语言合同接收。一般科学缺口沿用原有科学范围授权。
 
 同轮存在已定位的知识改链问题时，`original_page_chart_repair.knowledge_resolutions` 按项记录 `issue_id`、`knowledge_id`、`from_path`、`target_path` 和 `to_canonical_key`。控制器核对已审的错误目标及当前登记的新目标，以原稿重渲染验证改链。经用户批准的一处译文更正可以写入 `translation_correction:{language,section_id,before,after}`。控制器在旧译稿限定小节中核对唯一匹配，将更正传给待派发的 Translation，并在接收译稿时核对替换结果。两类同期修订随已有的一次局部复核验收。
 
@@ -198,25 +213,67 @@ await recordReadingEvent(session, {
 
 用户要求改候选时，登记 `{kind:'user-revision',request:{revision_id,request,repair_owner,scientific,target_entries,repair_scope}}`，renderer 修订另带 `affected_paths`。内部 `request` 字段保留原话；Controller 定位条目、选择 Writer、Editor 或 renderer，并记录是否涉及科学内容。角色继续使用原有受控产物。涉及科学内容的修改需要一次局部复核；现有任务绑定、调用余额和复核轮次均够用时直接修订，缺少任一项才申请续接批准。标题、措辞及呈现修改还须保留对应文本中的数字、常用单位、引用目标和图表编号，通过范围、链接和双语镜像检查后使用原审查。若这类修改需新增额度，在同一批准请求中给出零调用选项：获准发布已审稿后，在正式 Wiki 中人工编辑。用户选择此方案且尚未新增调用时，用 `{kind:'retain-reviewed-candidate',revision_id}` 保存该选择并回到已审候选。
 
-用户指定并经主会话对照原文确认的单点事实更正，可以使用发布入口的 `user_corrections` 零调用路径。每项记录候选路径、唯一匹配的 before／after、原文位置和用户原话，两语分别列出；在批准清单展示后随同一事务写入，原审查记录保持不变。该路径限于数值、符号、系数、单位或方向词；段落论证与导图、导航结构修改仍按上述责任角色修订和局部复核处理。受限完成状态本身不授予发布资格，仍使用正式追加额度和复核续接入口。
+用户指定、已有科学角色回执确认原文内容且由主会话核对回执及来源定位的单点事实更正，可以使用发布入口的 `user_corrections` 零调用路径。每项记录候选路径、唯一匹配的 before／after、原文位置和用户原话，两语分别列出；在批准清单展示后随同一事务写入，原审查记录保持不变。该路径限于数值、符号、系数、单位或方向词；段落论证与导图、导航结构修改仍按上述责任角色修订和局部复核处理。受限完成状态本身不授予发布资格，仍使用正式追加额度和复核续接入口。
 
-新建角色、修订和补缺任务冻结 `dispatch_message_profile:'instruction-path-1.0'`，派发消息仅为指令文件路径。观察时对消息去除首尾空白后与冻结路径完全比较，其他结构化参数逐项保持一致；控制器在观察和接收结果时各核验一次指令文件指纹。指令包随本次绑定版本冻结。没有该行为字段的旧绑定按原消息协议校验；原句柄续接没有新独立指令文件，仍使用既有冻结续接消息及进度合同。
+新建角色、修订和补缺任务冻结 `dispatch_message_profile:'instruction-path-1.0'`。原生派发消息仅为指令文件路径。观察时对消息去除首尾空白后与冻结路径完全比较，其他结构化参数逐项保持一致。控制器在观察和接收结果时各核验一次指令文件指纹。Go 执行器从冻结请求读取指令文件。没有该行为字段的旧绑定按原消息协议校验。原生任务沿原句柄续接时，仍使用既有冻结续接消息及进度合同。
 
 ## 命令行会话与回执
 
-`npm run apa:session -- create --input <JSON文件> --export-dir <目录>` 创建会话；`next`、`resume` 和 `event` 使用 `--run-root <运行目录>` 恢复，`event` 用 `--input <JSON文件>` 读取事件。新建时省略 `instructionProfile` 即使用 `configured-reading-2.4`，也可在输入顶层显式提供 `"instructionProfile":"configured-reading-2.4"`。`--input -` 可从标准输入读取。`create`、`next` 和 `resume` 必须提供 `--export-dir`，在打开会话前检查；返回派发动作时，完整动作按身份写入该目录，已有同名内容冲突会报错。
+`npm run apa:session -- create --input <JSON文件> --export-dir <目录>` 创建会话。`next` 与 `resume` 使用 `--run-root <运行目录>` 和 `--export-dir <目录>`，新进程可通过 `--runtime-input <runtime-evidence.json>` 提供当前运行证据。三个命令返回派发动作时，完整动作写入导出目录，已有同名内容冲突会报错。创建时省略 `instructionProfile` 即使用 `configured-reading-2.4`，也可在输入顶层显式提供。`--input -` 可从标准输入读取。
 
-记录真实宿主返回时，`event --raw-result <文件> --export-dir <目录>` 保存原始字节并形成宿主回执；`--raw-result -` 从标准输入读取原始返回，此时事件须从文件提供。对于转录证据可使用 `--source <文件>`，记录其路径与指纹，不能同时使用 `--raw-result`。缺失或未观测的容量信息保持未知。`npm run apa:controller:audit -- <日志路径> <线程ID>` 按线程检查 Controller 工具调用，并返回覆盖程度与可识别事件；审计输出不能代替宿主回执。
+**原生角色**
+
+将返回的工具名和参数原样交给当前宿主，使用 `event --input <JSON文件>` 提交观察和结果事件。以下命令从文件保存实际回传字节并生成宿主回执。
+
+```sh
+node scripts/v3/reading-session-cli.mjs event --run-root "<运行目录>" --input "<事件 JSON>" --runtime-input "<runtime-evidence.json>" --raw-result "<原始回传文件>" --export-dir "<动作导出目录>"
+```
+
+`--raw-result -` 从标准输入读取原始返回，此时事件须从文件提供。转录证据可用 `--source <文件>` 记录路径与指纹，两种证据参数互斥。恢复时以原先的 `action_id` 和实际任务回执登记相应事件。缺失或未观测的容量信息保持未知。`npm run apa:controller:audit -- <日志路径> <线程ID>` 按线程给出 Controller 调用的覆盖程度及可识别事件，宿主回执仍由实际调用提供。
+
+**OpenCode Go 角色**
+
+创建含外部角色的运行时，`externalApiAuthorization` 随绑定冻结。填写本次授权的 `authorization_id`、`roles`、整篇允许的外部任务数 `max_tasks`、每项任务允许的 HTTP 请求数 `max_requests` 和每个请求的输出 token 上限 `max_tokens`。限流重试也计入该任务的 HTTP 额度。各项数值取自本次授权。配置保存、合成材料验收与真实论文的出站范围分别确认。
+
+为外部科学角色指定解析文本时，在创建输入的 `sciencePayloads[role].external_api_parser_files` 中列出获准出站的文件，使用相对该篇 `parseRoot` 的路径。Evidence 需要本篇文本，派发时绑定文件字节数与 SHA-256。预检通过并记录原派发意图后，将下一动作的 ID 传给同一会话 CLI。新进程通过 `--runtime-input` 提供当前宿主和已选角色的能力证据。
+
+Evidence 和 Methods 需要核对原页时，在各自的 `sciencePayloads[role].external_api_visual_source_ids` 中填写获准用于图像核对的 PDF 或 DOCX 来源 ID。预检核对模型的图像输入声明及角色的 `visual_read` 观察证据。派发绑定所选原件及其指纹，模型通过 `inspect_assigned_visual` 请求指定页或嵌入图。执行器在本地读取原件，仅向接口发送所选图像。省略此项或传入空数组时，角色按文本材料执行。正式图像资源及清单由 Results 提交。
+
+科学补缺使用已有缺口中的 `source_kind:'original_page'` 和 `source_ids`，为外部 Evidence、Methods、Results 绑定本次获准的原件图像。空或省略的来源 ID 沿用该任务已有的冻结 `original_sources` 范围，只提供其中 PDF／DOCX 的只读图像工具。执行前核对该角色的读图能力与本地工具证据；原件路径和指纹沿冻结记录校验，未分配来源会被拒绝。定向图型修正进一步限制到已批准的来源和物理页。补缺 Results 只读核对原页并提交补缺产物，裁图与资源清单仍由普通 Results 任务负责。没有原页缺口时保持文本补缺路径。
+
+策略中已登记的 `original_page` 衍生来源通过 `parent_source_id` 绑定冻结原件字节，工具仍使用衍生来源 ID。其 `locator` 使用 `apa-source:<parent_source_id>#page=<物理页>` 或 `page=<物理页>`，读图限制在该页；无法确定物理页时返回 `READING_FIRST_ENRICHMENT_VISUAL_LOCATOR_REQUIRED`，待补齐来源定位后继续。
+
+```sh
+node scripts/v3/reading-session-cli.mjs execute-external --run-root "<运行绝对路径>" --action-id "<已登记的动作 ID>" --runtime-input "<runtime-evidence.json>"
+```
+
+执行进程按运行绑定的引用读取凭据。OpenCode Go 的受管凭据使用已确认的知识库根目录和当前 Windows 用户解析。在运行根的 `.opencode-go/<动作 ID>/` 中可以关联各轮请求、响应、工具结果和产物指纹。`receipt.json` 保存本地执行器的原始回执，各轮 HTTP 响应另行标识。执行器负责把回执和角色产物登记到对应科学或阅读阶段。中断后重复上面的命令，保留原运行根和已登记的动作 ID。执行器先读取已有检查点，已发送且结果未知的请求保持待核对。有明确 `Retry-After` 的限流按服务给出的时间和剩余额度恢复。[外部 API 角色接入指引](../../.agents/skills/apa-setup/references/external-api-role-models.md)
+
+CLI 每次启动新进程。收到 `compaction-reminder` 后，宿主先展示消息和压缩提示词，结束本轮。收到用户对该提醒的后续回复，才将提醒里的 `boundary_id` 传给 `next` 或 `resume`。以下示例续接 Evidence 完成后的阶段提醒。
+
+```sh
+node scripts/v3/reading-session-cli.mjs next --run-root "<运行目录>" --export-dir "<动作导出目录>" --runtime-input "<runtime-evidence.json>" --ack-compaction-boundary evidence-accepted
+```
+
+确认仅对当次指定边界有效。其余有效值为 `methods-results-accepted`、`before-writer`、`before-review`。未传参数时仍展示当前提醒。确认与当前阶段不符时，CLI 返回 `READING_CLI_COMPACTION_ACK_MISMATCH`，保留原动作和调用账本。参数记录宿主已收到回复这一事实，用户身份由宿主负责。旧快照缺少此能力时，使用新参数须先通过既有的精确 `rebind` 批准；持久 API 在收到回复后沿同一会话调用 `nextReadingAction` 即可。
 
 
 ## Results 资源交接
 
-2.2、2.3 和 2.4 为 Results 预登记 `resources/results` 输出目录及 `science/results-resources.json` 受控资源清单。Results 使用已选择的 Python 调用 `scripts/lib/reading-resource-tool.py`，通过标准输入指定来源、输出目录和项目；PDF 使用物理页及可选点坐标裁剪，DOCX 指定原始 media、图号和段落位置。按来源分别生成后，Results 合并返回的 `reading-resources-1.0` 项并写入指定 native 清单。每项保留源文件与生成文件的路径、指纹、长度和定位；图像判读与裁剪结果检查由 Results 负责。Results 的科学输出包含 `resource_manifest`，其中 `path` 使用派发提供的 `owned_manifest_path`，并附 `resources_root`、清单原始字节的 `sha256` 和 `byte_length`。Integrator 将该对象原样写入 `visual_handoff.resource_manifest`，`presentation.visuals` 的 `id`、`path`、`source_id`、`locator` 须与清单一致。Controller 接收清单并验证身份、来源和产物，再交接后续步骤。采用已有科学产物时，在首次派发 Writer 前按原 Integrator 的运行目录和运行 ID 核验资源路径、清单回执、源定位和图片字节。检查点恢复及发布准备会重新核验。
+2.2、2.3 和 2.4 为 Results 预登记 `resources/results` 输出目录及 `science/results-resources.json` 受控清单。原生 Results 使用本次绑定的解释器和冻结脚本，向标准输入传入 UTF-8 JSON，从标准输出读取清单。
+
+```sh
+"<已选 Python>" -B "<冻结代码根>/scripts/lib/reading-resource-tool.py"
+```
+
+请求指定来源、输出目录和项目。PDF 使用物理页及可选点坐标裁剪，DOCX 指定原始 media、图号和段落位置。程序化加载可沿用 Go 资源工具中的 `runpy.run_path`；使用模块导入时，在启动该解释器时传入 `-B`，以免在冻结目录生成 `__pycache__` 或 `.pyc`。该参数只作用于本次进程。
+
+Results 按来源合并返回的 `reading-resources-1.0` 项，写入指定 native 清单，并核查图像和裁剪结果。每项保留源文件与生成文件的路径、指纹、长度和定位。Results 的 `resource_manifest.path` 使用派发提供的 `owned_manifest_path`，并附 `resources_root`、清单原始字节的 `sha256` 和 `byte_length`。Integrator 将该对象原样写入 `visual_handoff.resource_manifest`，`presentation.visuals` 的 `id`、`path`、`source_id`、`locator` 须与清单一致。Controller 接收清单，验证身份、来源和产物。采用已有科学产物时，在首次派发 Writer 前按原 Integrator 的运行目录和运行 ID 核验资源路径、清单回执、源定位和图片字节。检查点恢复及发布准备会重新核验。
 
 
 **多篇批次准备与状态**
 
-批次准备接受用户提供的多个 PDF 路径或 JSON 清单，沿已保存配置检查来源位置与额度，检查已登记来源漂移和论文重复。每篇保留独立运行根及预算，全批共用首次捕获的代码快照。准备返回每篇的 `startup_prompt`；主会话按该提示为每篇安排独立宿主会话，核对实际原文语言、解析证据及宿主能力后启动既有阅读会话。准备本身不解析论文或调用模型。
+用户在一个会话对多篇文献提出 APA 阅读时，默认每篇新开独立宿主会话，由当前会话统筹，无需用户逐次重申。创建动作遵循宿主授权要求；缺少宿主强制要求的显式新建授权时，先完成批次准备并说明所缺授权。批次准备接受用户提供的多个 PDF 路径或 JSON 清单，沿已保存配置检查来源位置与额度，检查已登记来源漂移和论文重复。每篇保留独立运行根及预算，全批共用首次捕获的代码快照。准备返回每篇的 `startup_prompt`；主会话按该提示为每篇安排独立宿主会话，核对实际原文语言、解析证据及宿主能力后启动既有阅读会话。准备本身不解析论文或调用模型。
 
 ```text
 node scripts/v3/reading-batch-cli.mjs prepare --root <绝对库根> --manifest <清单JSON路径>

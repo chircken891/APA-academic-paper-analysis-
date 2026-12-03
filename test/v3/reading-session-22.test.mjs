@@ -10,11 +10,9 @@ import { reviewedReadingFirstFixture } from './helpers/reading-first-publication
 import { applyReadingFirstFixture, readingFirstPublicationFixture } from './helpers/reading-first-publication-fixtures.mjs';
 import { publishTopicFixture, registerTopicFixture } from './helpers/topic-fixtures.mjs';
 import { applyBilingualPublication } from '../../scripts/v3/phase22-publication.mjs';
-import { captureReadingFirstPublicationSource, fingerprintReadingFirst, inspectReadingFirstPublicationSource, restoreReadingFirstPublicationSource } from '../../scripts/v3/reading-first-runtime.mjs';
+import { fingerprintReadingFirst, inspectReadingFirstPublicationSource, restoreReadingFirstPublicationSource } from '../../scripts/v3/reading-first-runtime.mjs';
 import { buildReadingFirstPublicationReview } from '../../scripts/v3/reading-first-publication.mjs';
 import { publishReadingFirstCandidate } from '../../scripts/v3/reading-first-publish.mjs';
-import { approveReadingFirstPublicationQueue, drainReadingFirstPublicationQueue, prepareReadingFirstPublicationQueue,
-  readReadingFirstPublicationQueue } from '../../scripts/v3/reading-first-publication-queue.mjs';
 import { PHASE22_COMMIT_PATH, readRegisteredCommit } from '../../scripts/v3/phase22-active-version.mjs';
 import { inspectV3Graph } from '../../scripts/v3/obsidian-graph.mjs';
 import { OFFICIAL_GRAPH_SCOPE_PATH, OFFICIAL_GRAPH_SCOPE_PROVIDER, syncCommittedGraph } from '../../scripts/v3/obsidian-graph-sync.mjs';
@@ -575,6 +573,19 @@ for (const mode of ['publication', 'renderer repair', 'approved queue rebind']) 
     const restoredSource = await restoreReadingFirstPublicationSource(data.recipe);
     assert.equal((await inspectReadingFirstPublicationSource(restoredSource)).origin, 'registered');
     if (mode === 'approved queue rebind') {
+      const publisher = join(f.root, 'publication-workspace');
+      for (const path of ['scripts', 'Schema', 'prompts', 'docs/apa-v3', 'test/v3/helpers', 'package.json']) {
+        await cp(join(process.cwd(), path), join(publisher, path), { recursive: true });
+      }
+      const { prepareReadingFirstPublicationQueue, approveReadingFirstPublicationQueue,
+        drainReadingFirstPublicationQueue, readReadingFirstPublicationQueue } =
+        await import(pathToFileURL(join(publisher, 'scripts/v3/reading-first-publication-queue.mjs')).href);
+      const { publishReadingFirstCandidate } =
+        await import(pathToFileURL(join(publisher, 'scripts/v3/reading-first-publish.mjs')).href);
+      const { reviewedReadingFirstFixture } =
+        await import(pathToFileURL(join(publisher, 'test/v3/helpers/reading-first-publication-source-fixtures.mjs')).href);
+      const { captureReadingFirstPublicationSource } =
+        await import(pathToFileURL(join(publisher, 'scripts/v3/reading-first-runtime.mjs')).href);
       const preceding = await reviewedReadingFirstFixture(t, { currentRegistryRoot: f.root, runId: 'queue-first',
         paperId: 'pap_' + 'c'.repeat(32), title: { en: 'First queued paper', 'zh-CN': '队首论文' } });
       const firstSource = await captureReadingFirstPublicationSource({
@@ -642,6 +653,21 @@ for (const mode of ['publication', 'renderer repair', 'approved queue rebind']) 
         assert.deepEqual(await readFile(marker), beforeCommit);
         return result;
       };
+      await t.test('the exact runtime rebind cannot authorize a separate publication-workspace tool change', async () => {
+        const toolPath = join(publisher, 'scripts', 'v3', 'research-map-canvas.mjs');
+        const beforeTool = await readFile(toolPath);
+        try {
+          await appendFile(toolPath, '\n// Unapproved publication workspace change.\n');
+          const rejected = await blocked('RF_ONE_STEP_PUBLICATION_TOOLS_CHANGED');
+          assert.match(JSON.stringify(rejected.error.details), /research-map-canvas\.mjs/);
+          assert.deepEqual(await readFile(approved.approval_request_paths[1]), approvedBytes);
+          const afterQueue = await readReadingFirstPublicationQueue(queue);
+          assert.deepEqual(afterQueue, beforeQueue);
+          assert.ok((await readdir(dirname(rejected.review_path))).every(name => name !== 'DERIVED-APPROVAL.json' && name !== 'REGISTRATION.json'));
+        } finally {
+          await writeFile(toolPath, beforeTool);
+        }
+      });
       const verifiedRecipe = async change => {
         const recipe = structuredClone(rebound.recipe);
         delete recipe.recipe_fingerprint;
@@ -807,6 +833,11 @@ for (const mode of ['publication', 'renderer repair', 'approved queue rebind']) 
       assert.equal((await inspectV3Graph({ vaultRoot: f.root, checkConfiguration: false })).ok, true);
       return;
     }
+    const checkoutTool = join(data.recipe.execution_runtime.source_code_root, 'scripts', 'v3', 'research-map-canvas.mjs');
+    const snapshotTool = data.tool_bindings.find(file => file.path.endsWith('research-map-canvas.mjs'));
+    assert.equal(hash(await readFile(checkoutTool)), snapshotTool.sha256);
+    await appendFile(checkoutTool, '\n// Edit the workspace after the run has been frozen.\n');
+    assert.equal(hash(await readFile(snapshotTool.path)), snapshotTool.sha256);
     const publication = await publishReadingFirstCandidate({ source: completed.publication_source, vaultRoot: f.root, generation: 'frozen-reading-generation',
       evidenceMode: 'synthetic', resources: [{ path: presentation.source_pdf, source_path: source.path, sha256: source.sha256, byte_length: source.byte_length }, row],
       authorization: { authorization_id: 'synthetic-frozen-publication', user_reply: '发布' }, onPrepared: () => assert.rejects(

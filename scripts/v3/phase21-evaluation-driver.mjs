@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { FORMAL_APA_MODELS, APA_VERIFIER_ROLES, resolveApaRoleModel, validateApaRoleModelPolicy, hostDispatchArgumentsMatch } from '../apa-model-policy.mjs';
+import { FORMAL_APA_MODELS, APA_VERIFIER_ROLES, resolveApaRoleModel, validateApaRoleModelPolicy, hostDispatchArgumentsMatch, OPENCODE_GO_ACTION, OPENCODE_GO_BACKEND } from '../apa-model-policy.mjs';
 
 const CASE_ID = /^P21-E(0[1-9]|1[0-2])$/;
 const STATUSES = new Set(['pass', 'fail', 'not_run', 'blocked']);
@@ -159,12 +159,15 @@ export function validateEvaluationApprovalPacket(packet, { modelFreeParser = fal
   if (packet?.role_model_policy !== undefined) {
     const policy = packet.role_model_policy, scope = packet.host_action_scope;
     const dispatched = scope?.dispatch !== undefined;
-    if (!validateApaRoleModelPolicy(policy) || packet.backend?.identity !== 'current-collaboration'
-      || !(dispatched ? scope.action === scope.dispatch?.tool : ['collaboration.spawn_agent', 'collaboration.followup_task'].includes(scope?.action))
+    const external = packet.backend?.identity === OPENCODE_GO_BACKEND;
+    if (!validateApaRoleModelPolicy(policy) || !external && packet.backend?.identity !== 'current-collaboration'
+      || !(external ? !dispatched && scope?.action === OPENCODE_GO_ACTION : dispatched ? scope.action === scope.dispatch?.tool : ['collaboration.spawn_agent', 'collaboration.followup_task'].includes(scope?.action))
       || !(APA_VERIFIER_ROLES.includes(scope?.role) || packet.workflow_profile === 'reading-first-1.0' && ['evidence','methods','results','interpretation','scientific-reading','integration','comparison','ledger','english-writer','chinese-writer','translation','reading-editor','independent-verifier'].includes(scope?.role))) errors.push('ROLE_MODEL_POLICY_INVALID');
     else {
       const profile = resolveApaRoleModel(scope.role, policy.main_session, policy);
-      if (packet.requested_model !== profile.model || (dispatched ? !hostDispatchArgumentsMatch(scope.dispatch, scope.arguments, profile) : scope.action === 'collaboration.spawn_agent'
+      if (packet.requested_model !== profile.model || external !== Boolean(profile.external_api)
+        || (external ? scope.arguments?.model !== profile.model || scope.arguments?.reasoning_effort !== profile.reasoning_effort
+        : dispatched ? !hostDispatchArgumentsMatch(scope.dispatch, scope.arguments, profile) : scope.action === 'collaboration.spawn_agent'
         && (scope.arguments?.model !== profile.model || scope.arguments?.reasoning_effort !== profile.reasoning_effort))) errors.push('ROLE_MODEL_POLICY_MISMATCH');
     }
   } else if (!FORMAL_APA_MODELS.includes(packet?.requested_model) && !(modelFreeParser && packet?.requested_model === null

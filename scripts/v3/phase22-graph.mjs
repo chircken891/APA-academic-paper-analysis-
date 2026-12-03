@@ -1,5 +1,5 @@
 import { assertCommittedSnapshot, assertRegisteredCommit, normalizeIndexPath, readCommittedReadingFirstPresentations,
-  verifyReadingFirstPresentation, INDEX_READING_FIRST_PROFILE, readRegisteredObject } from './phase22-active-version.mjs';
+  verifyReadingFirstPresentation, INDEX_READING_FIRST_PROFILE, readRegisteredObjects } from './phase22-active-version.mjs';
 
 const fail = (code, details = {}) => { throw Object.assign(new Error(code), { code, details }); };
 const escapeRegex = text => text.replace(/[.*+?^$\{\}()|[\]\\/]/g, '\\$&');
@@ -18,13 +18,15 @@ export function buildGraphProposal({ activeSnapshot, entityInventory } = {}) {
 /** Registered metadata drives graph membership even when editable note bytes change. */
 export function buildRegisteredGraphProposal({ activeSnapshot, entityInventory } = {}) {
   assertRegisteredCommit(activeSnapshot);
-  const readingFirst = activeSnapshot.generation.papers.filter(paper => paper.profile === INDEX_READING_FIRST_PROFILE).map(paper => {
+  const papers = activeSnapshot.generation.papers.filter(paper => paper.profile === INDEX_READING_FIRST_PROFILE);
+  const paths = papers.map(paper => {
     const object = activeSnapshot.generation.objects.find(row => row.path === paper.reader_presentation.path && row.kind === 'reader-presentation');
     if (!object) fail('P22_GRAPH_PRESENTATION_MISSING', { path: paper.reader_presentation.path });
-    const { bytes } = readRegisteredObject(activeSnapshot, object.path);
-    return { paper, presentation: verifyReadingFirstPresentation(paper, bytes, activeSnapshot.generation) };
+    return object.path;
   });
-  assertRegisteredCommit(activeSnapshot);
+  const objects = readRegisteredObjects(activeSnapshot, paths);
+  const readingFirst = papers.map((paper, index) => ({ paper,
+    presentation: verifyReadingFirstPresentation(paper, objects[index].bytes, activeSnapshot.generation) }));
   return graphProposal(activeSnapshot, entityInventory, readingFirst);
 }
 

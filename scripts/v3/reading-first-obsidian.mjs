@@ -4,6 +4,7 @@ import YAML from 'yaml';
 import { validateReadingFirstEditor } from './reading-first-editor.mjs';
 import { METHODS_READING_EDITOR_PROFILE } from './reading-first-editor-contract.mjs';
 import { isMethodsFirstReadingProfile } from '../lib/reading-profiles.mjs';
+import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 import { buildResearchMapCanvas, normalizeResearchMapStepLinks, serializeResearchMapCanvas, researchMapCanvasSection } from './research-map-canvas.mjs';
 import { fingerprintV3Json } from './semantic-package-validator.mjs';
 import { registerReaderTargets } from './phase221-targets.mjs';
@@ -42,8 +43,7 @@ function vaultPath(value) {
   if (typeof value !== 'string' || !value || /[\\\x00-\x1f:#?%]/.test(value) || value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..') || /[<>"|*\[\]]/.test(value)) fail('RF_OBSIDIAN_PATH_INVALID');
   return value;
 }
-// Parentheses must be escaped in Markdown destinations, including heading fragments.
-const encodeMarkdownComponent = value => encodeURIComponent(value).replace(/[()]/g, character => '%' + character.charCodeAt(0).toString(16).toUpperCase());
+const encodeMarkdownComponent = encodeObsidianLinkComponent;
 function href(from, to) {
   return path.posix.relative(path.posix.dirname(from), vaultPath(to)).split('/').map(part => encodeMarkdownComponent(part)).join('/');
 }
@@ -57,7 +57,7 @@ function document({ language, paperId, title, alternate, source, reading, resour
 }
 
 /** Normalizes and checks the research map; shared by Integrator acceptance and rendering. */
-export function normalizeReadingFirstMap(declaredMap = { steps: [], findings: [], relations: [] }, sectionIds, { methodsFirst = false } = {}) {
+export function normalizeReadingFirstMap(declaredMap = { steps: [], findings: [], relations: [] }, sectionIds, { methodsFirst = false, sourceLanguage } = {}) {
   if (!declaredMap || typeof declaredMap !== 'object' || Array.isArray(declaredMap)
     || ['steps', 'findings', 'relations'].some(key => declaredMap[key] != null && !Array.isArray(declaredMap[key]))
     || (methodsFirst && !Array.isArray(declaredMap.steps))
@@ -74,10 +74,13 @@ export function normalizeReadingFirstMap(declaredMap = { steps: [], findings: []
   for (const node of nodes) {
     if (typeof node.id !== 'string' || !/^[a-z][a-z0-9-]*$/i.test(node.id)) fail('RF_OBSIDIAN_ID_INVALID');
     if (methodsFirst && typeof node.label === 'string') fail('RF_OBSIDIAN_TEXT_REQUIRED');
-    localized(node.label); if (sectionIds && !sectionIds.has(node.section_id)) fail('RF_OBSIDIAN_MAP_INVALID');
+    if (sourceLanguage) {
+      if (typeof local(node.label, sourceLanguage) !== 'string' || !local(node.label, sourceLanguage).trim()) fail('RF_OBSIDIAN_TEXT_REQUIRED');
+    } else localized(node.label);
+    if (sectionIds && !sectionIds.has(node.section_id)) fail('RF_OBSIDIAN_MAP_INVALID');
   }
   for (const relation of map.relations) if (!map.steps.some(node => node.id === relation.step_id) || !map.findings.some(node => node.id === relation.finding_id)) fail('RF_OBSIDIAN_MAP_INVALID');
-  const stepLinks = normalizeResearchMapStepLinks(map, { required: methodsFirst });
+  const stepLinks = normalizeResearchMapStepLinks(map, { required: methodsFirst, sourceLanguage });
   if (stepLinks) map.step_links = stepLinks;
   return map;
 }
@@ -333,7 +336,7 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
     const bibliography = p.bibliography;
     let source = `# ${local(bibliography.title, language)}\n\n${bibliography.citation ?? `${bibliography.first_author} (${bibliography.year})`}\n\n${md(en ? 'Original paper' : '原文', href(target, p.source_pdf))} · ${md(en ? '中文' : 'English', href(target, alternate))}\n\n`;
     if (bibliography.doi) source += `DOI: ${md(bibliography.doi, `https://doi.org/${encodeURI(bibliography.doi)}`)}\n\n`;
-    let contents = writerLayout ? modules.flatMap(module => [`- ${md(local(module.label, language), '#' + encodeURIComponent(local(module.label, language)))}`, ...view.sections.filter(section => section.module_id === module.id).map(section => `  - ${sectionLink(section.id, section.heading)}`), ...(module.id === 'design' && nodes.length ? [`  - ${md(en ? 'Research map' : '研究导图', '#' + encodeURIComponent(en ? 'Research map' : '研究导图'))}`] : [])]) : view.sections.map((section, index) => `- ${sectionLink(sections.find(value => value.indices[language] === index).id, section.heading)}`);
+    let contents = writerLayout ? modules.flatMap(module => [`- ${md(local(module.label, language), '#' + encodeMarkdownComponent(local(module.label, language)))}`, ...view.sections.filter(section => section.module_id === module.id).map(section => `  - ${sectionLink(section.id, section.heading)}`), ...(module.id === 'design' && nodes.length ? [`  - ${md(en ? 'Research map' : '研究导图', '#' + encodeMarkdownComponent(en ? 'Research map' : '研究导图'))}`] : [])]) : view.sections.map((section, index) => `- ${sectionLink(sections.find(value => value.indices[language] === index).id, section.heading)}`);
     if (numbered) {
       if (editor) {
         const overviewTitle = methodsFirst ? (en ? 'Study approach and main findings' : '研究路线与主要发现') : (en ? 'Key findings and interpretation' : '核心发现与解读');
@@ -348,7 +351,7 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
         ...(module.id === 'methods' && hasMethodIndex && !indexBeforeMethods ? [`  - ${md(inventoryHeading, headingHref(inventoryHeading))}`] : []),
       ])];
     }
-    if (writerLayout) for (const heading of [en ? 'Figures and tables' : '图表导航', en ? 'Personal Notes' : '个人笔记']) contents.push(`- ${md(heading, '#' + encodeURIComponent(heading))}`);
+    if (writerLayout) for (const heading of [en ? 'Figures and tables' : '图表导航', en ? 'Personal Notes' : '个人笔记']) contents.push(`- ${md(heading, '#' + encodeMarkdownComponent(heading))}`);
     source += compact ? callout('note', en ? 'Contents' : '目录', contents.join('\n'), true).trimEnd() + '\n' : `## ${en ? 'Contents' : '目录'}\n\n` + contents.join('\n') + '\n';
     let reading = '', researchMap = '';
     if (canvasMap) {
@@ -432,7 +435,7 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
         const placements = placementSets.get(language);
         for (const visual of visuals.filter(value => writerLayout ? placements.visuals.some(row => row.id === value.id && placed(row)) : placed(value))) {
           const types = visual.chart_types ?? [];
-          const chartTypes = types.map(type => `${type.panel ? label(panelLabel(type, language)) + ': ' : ''}${md(local(type.label, language), knowledgeHref(type.knowledge_id))}`).join(' · ');
+          const chartTypes = types.map(type => `${panelLabel(type, language) ? label(panelLabel(type, language)) + ': ' : ''}${md(local(type.label, language), knowledgeHref(type.knowledge_id))}`).join(' · ');
           if (compact) {
             const entry = edits.visuals.find(item => item.id === visual.id), source = md(visualSourcePage(visual, language), visualSourceHref(target, visual));
             const notesText = (entry?.notes ?? []).map(note => renderParagraph(section.paragraphs[note.paragraph_index], note.paragraph_index) + '\n\n').join('');

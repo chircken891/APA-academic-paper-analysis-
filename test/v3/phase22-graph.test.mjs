@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -7,8 +9,8 @@ import { createHash } from 'node:crypto';
 import YAML from 'yaml';
 import { fingerprintV3Json as hash } from '../../scripts/v3/semantic-package-validator.mjs';
 import { PHASE22_REGIONS } from '../../scripts/v3/phase22-render-context.mjs';
-import { PHASE22_COMMIT_PATH, phase22GenerationPaths, getIndexManagedBinding, readCommittedGeneration } from '../../scripts/v3/phase22-active-version.mjs';
-import { buildGraphProposal } from '../../scripts/v3/phase22-graph.mjs';
+import { PHASE22_COMMIT_PATH, phase22GenerationPaths, getIndexManagedBinding, readCommittedGeneration, readRegisteredCommit } from '../../scripts/v3/phase22-active-version.mjs';
+import { buildGraphProposal, buildRegisteredGraphProposal } from '../../scripts/v3/phase22-graph.mjs';
 import { createTopicFixture, publishTopicFixture } from './helpers/topic-fixtures.mjs';
 import { readingFirstPublicationFixture, applyReadingFirstFixture } from './helpers/reading-first-publication-fixtures.mjs';
 import { applyBilingualPublication } from '../../scripts/v3/phase22-publication.mjs';
@@ -162,4 +164,64 @@ test('V3 committed reader refuses a rehashed legacy shared node',async t=>{
   const rejected=await readCommittedGeneration({vaultRoot:f.root,maxAttempts:1});
   assert.equal(rejected.ok,false);assert.equal(rejected.errors[0].code,'P22_SUPPORT_VERSION_INVALID');
   assert.deepEqual(await readFile(join(f.root,path)),legacy);
+});
+
+async function registeredGraphFixture(t, count = 1) {
+  const first = await readingFirstPublicationFixture(t);
+  assert.equal((await applyBilingualPublication(applyReadingFirstFixture(first))).status, 'committed');
+  for (let index = 1; index < count; index++) {
+    const suffix = String.fromCharCode(97 + index);
+    const next = await readingFirstPublicationFixture(t, { vaultRoot: first.vaultRoot,
+      generation: 'graph-batch-' + index, runId: 'run_' + suffix.repeat(32), paperId: 'pap_' + suffix.repeat(32) });
+    assert.equal((await applyBilingualPublication(applyReadingFirstFixture(next))).status, 'committed');
+  }
+  const activeSnapshot = await readRegisteredCommit({ vaultRoot: first.vaultRoot });
+  assert.equal(activeSnapshot.ok, true);
+  const entityInventory = activeSnapshot.generation.objects.filter(row => row.path.endsWith('.md')).map(({ path }) => ({ path }));
+  return { ...first, activeSnapshot, entityInventory };
+}
+
+function observeGraphReads(t, onRead, action) {
+  const original = fs.readFileSync;
+  const spy = t.mock.method(fs, 'readFileSync', (...args) => {
+    const bytes = original(...args);
+    onRead(String(args[0]), bytes);
+    return bytes;
+  });
+  syncBuiltinESMExports();
+  try { return action(); }
+  finally { spy.mock.restore(); syncBuiltinESMExports(); }
+}
+
+test('registered graph batches sidecars with constant full-pair validation', async t => {
+  const f = await registeredGraphFixture(t, 2);
+  const indexPath = join(f.vaultRoot, phase22GenerationPaths(f.activeSnapshot.generation_id).index);
+  let indexReads = 0;
+  const proposal = observeGraphReads(t, path => { if (path === indexPath) indexReads++; },
+    () => buildRegisteredGraphProposal(f));
+  assert.equal(proposal.logicalPaperCount, 2);
+  assert.equal(indexReads, 3, 'one capability check and two batch boundary checks, independent of paper count');
+});
+
+for (const target of ['marker', 'active', 'index']) {
+  test(`registered graph rejects ${target} drift during the sidecar batch`, async t => {
+    const f = await registeredGraphFixture(t);
+    const pair = phase22GenerationPaths(f.activeSnapshot.generation_id);
+    const changed = join(f.vaultRoot, target === 'marker' ? PHASE22_COMMIT_PATH : pair[target]);
+    const sidecar = join(f.vaultRoot, f.activeSnapshot.generation.papers[0].reader_presentation.path);
+    let mutated = false;
+    assert.throws(() => observeGraphReads(t, path => {
+      if (path === sidecar && !mutated) { mutated = true; fs.appendFileSync(changed, '\n'); }
+    }, () => buildRegisteredGraphProposal(f)),
+    { code: target === 'marker' ? 'P22_GENERATION_CHANGED' : 'P22_COMMIT_PAIR_HASH_MISMATCH' });
+    assert.equal(mutated, true);
+  });
+}
+
+test('registered graph rejects corrupt sidecars and unregistered snapshots', async t => {
+  const f = await registeredGraphFixture(t);
+  assert.throws(() => buildRegisteredGraphProposal({ ...f, activeSnapshot: structuredClone(f.activeSnapshot) }),
+    { code: 'P22_REGISTERED_COMMIT_REQUIRED' });
+  await writeFile(join(f.vaultRoot, f.activeSnapshot.generation.papers[0].reader_presentation.path), '{}');
+  assert.throws(() => buildRegisteredGraphProposal(f), { code: 'P22_OBJECT_HASH_MISMATCH' });
 });

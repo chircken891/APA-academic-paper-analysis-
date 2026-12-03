@@ -4,19 +4,21 @@ import { dirname, isAbsolute, relative, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectApaConfig, resolveApaConfig } from '../lib/apa-config.mjs';
 import { configuredReadingProfile, DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, isMethodsFirstReadingProfile, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
-import { createConfiguredApaRoleModelPolicy, resolveApaRoleModel, buildHostDispatchArguments } from '../apa-model-policy.mjs';
+import { createConfiguredApaRoleModelPolicy, resolveApaRoleModel, buildHostDispatchArguments, OPENCODE_GO_ACTION, validExternalApiBudget } from '../apa-model-policy.mjs';
 import { SCIENCE_INDEX_PROFILE, REQUIRED_SCIENCE_INDEX_PROFILE, createReadingFirstRunControl, fingerprintReadingFirst, getReadingFirstPresentation, renderReadingFirstNotes, snapshotReadingFirstRuntime, getReadingFirstState, recordReadingFirstCandidateInventory } from './reading-first-runtime.mjs';
 import { exportReadingFirstPreview, inspectReadingFirstCandidate, readingFirstPreviewSourceBinding } from './reading-first-preview.mjs';
-import { emitApprovedRunStep, createCurrentMineruBaselinePort, INSTRUCTION_PATH_DISPATCH_PROFILE } from './phase21-runner.mjs';
+import { emitApprovedRunStep, createCurrentMineruBaselinePort, createExternalApiDispatch, INSTRUCTION_PATH_DISPATCH_PROFILE } from './phase21-runner.mjs';
 import { getRoleReplyContract } from './role-reply-contract.mjs';
 import { readCommittedReadingFirstKnowledgeRegistry, assertCommittedReadingFirstKnowledgeRegistry } from './reading-first-knowledge-registry.mjs';
 import { matchPlannedReadingFirstKnowledge, readPlannedReadingFirstKnowledge, recordPlannedReadingFirstKnowledge } from './reading-first-knowledge-plans.mjs';
 import { COMPACTION_POLICY } from './reading-compaction.mjs';
 import { inspectReadingRuntime } from './reading-runtime-binding.mjs';
 import { prepareReadingRuntimeSnapshot } from './reading-runtime-snapshot.mjs';
-import { hasReadingSessionContinuation, readingSessionSourcePreparation } from './reading-session-continuation.mjs';
+import { hasReadingSessionContinuation, readingSessionFrozenLanguageHandoff, readingSessionSourcePreparation } from './reading-session-continuation.mjs';
 import { registerReadingRuntimeCleanupFiles } from './reading-runtime-cleanup.mjs';
 import { CLIPPINGS_SOURCE_POLICY, READ_ONLY_SOURCE_ACCESS, assertReadingSourceOutputPath, prepareReadingSources } from './reading-source-policy.mjs';
+import { SOURCE_ONLY_LANGUAGE_HANDOFF, sourceOnlyLanguage } from './reading-language-handoff.mjs';
+import { assignOpenCodeGoVisualSources } from './opencode-go-results.mjs';
 
 const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const CODE_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
@@ -51,21 +53,49 @@ export function deriveConfiguredMaxCalls({ maxTotalCalls, presentationMode } = {
 }
 
 /** Freeze selected guidance into the binding. Disabled skills contribute no optional instructions. */
-export function buildConfiguredReadingInstructions(writingSkills = {}, { instructionProfile = DEFAULT_CONFIGURED_INSTRUCTION_PROFILE } = {}) {
+export function buildConfiguredReadingInstructions(writingSkills = {}, { instructionProfile = DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, sourceOnly = false } = {}) {
   const { sciencePrompt, readingPrompt, editor } = configuredReadingProfile(instructionProfile);
   const scienceIndexProfile = isContentCompleteReadingProfile(instructionProfile) ? REQUIRED_SCIENCE_INDEX_PROFILE : SCIENCE_INDEX_PROFILE;
   const urls = [sciencePrompt, readingPrompt, editor + '.md'].map(name => new URL('../../prompts/v3/' + name, import.meta.url));
   const buffers = urls.map(url => readFileSync(url));
   const sections = sectionsOf(buffers[1]);
+  const science = sectionsOf(buffers[0]);
   sections['Reading Editor'] = buffers[2].toString('utf8').trim();
+  if (sourceOnly) {
+    const languagePrompt = freezeSupportPrompt(SOURCE_ONLY_LANGUAGE_HANDOFF + '.md', SOURCE_ONLY_LANGUAGE_HANDOFF);
+    const instructions = sectionsOf(languagePrompt.content);
+    const replacements = new Map([
+      ["label:{en,'zh-CN'}", 'label:{[source_language]:string}'],
+      ['concise bilingual labels', 'concise original-language labels'],
+      ['ordered bilingual module labels', 'ordered original-language module labels'],
+      ['new filenames use the clear Chinese canonical name', 'the renderer names new shared files using the final accepted Chinese title'],
+      ['in both languages. Supply an empty', 'in the paper’s original language. Supply an empty'],
+      ['the bilingual labels of modules, visuals and knowledge nodes', 'the original-language catalogue text'],
+      ['<nativePath> <progressPath>`', '<nativePath> <progressPath> <contextPath>`'],
+      ['Translate remaining_sections and remaining_knowledge;', 'Translate remaining_sections, remaining_knowledge and remaining_presentation_text;'],
+    ]);
+    const adapt = section => [...replacements].reduce((value, [oldText, newText]) => value.replaceAll(oldText, newText), section);
+    for (const [key, value] of Object.entries(science)) science[key] = adapt(value);
+    for (const [key, value] of Object.entries(sections)) sections[key] = adapt(value);
+    science['Common scientific contract'] += '\n\n' + instructions['Science and Writer'];
+    for (const key of ['English Writer', 'Chinese Writer', 'Scientific Enrichment']) {
+      sections[key] += '\n\n' + instructions['Science and Writer'];
+    }
+    sections.Translation += '\n\n' + instructions.Translation;
+    for (const key of ['Reading Editor', 'Overall Verifier']) sections[key] += '\n\n' + instructions['Editor and Verifier'];
+    const url = new URL('../../prompts/v3/' + SOURCE_ONLY_LANGUAGE_HANDOFF + '.md', import.meta.url);
+    urls.push(url);
+    buffers.push(readFileSync(url));
+  }
   const writingInstructions = Object.fromEntries(['en', 'zh-CN'].map(language => [language, Object.entries(writingSkills)
     .filter(([key]) => key !== (language === 'en' ? 'humanizer-zh' : 'humanizer'))
     .map(([key, guide]) => 'Selected optional writing guidance: ' + key + '\n' + JSON.stringify({ path: guide.path, sha256: sha(Buffer.from(guide.content)) })
       + '\nApply only guidance relevant to this language and the assigned article module, within the existing APA output contract. Do not run skill workflows, commands, extra roles or review loops.\n' + guide.content).join('\n\n')]));
   return { instruction_profile: instructionProfile,
+    ...(sourceOnly ? { language_handoff: SOURCE_ONLY_LANGUAGE_HANDOFF } : {}),
     ...(isMethodsFirstReadingProfile(instructionProfile) ? { expanded_method_index: true, staged_research_map: true } : {}),
     frozen_support: { science_index: freezeSupportPrompt(scienceIndexProfile + '.md', scienceIndexProfile), role_reply: freezeSupportPrompt('role-reply-1.0.md', 'role-reply-1.0', getRoleReplyContract()) }, prompt_files: urls.map((url, index) => ({ path: fileURLToPath(url), sha256: sha(buffers[index]), byte_length: buffers[index].length })),
-    sections, science_sections: sectionsOf(buffers[0]), writing_instructions: writingInstructions,
+    sections, science_sections: science, writing_instructions: writingInstructions,
     writing_guides: Object.fromEntries(Object.entries(writingSkills).map(([key, guide]) => [key, { path: guide.path, sha256: sha(Buffer.from(guide.content)), byte_length: Buffer.byteLength(guide.content) }])) };
 }
 
@@ -101,13 +131,19 @@ export function prepareConfiguredReading({ repoRoot, mainSession, sessionContext
     knowledge_registry: { policy: 'current-shared-nodes-1.0', vault_root: resolve(repoRoot) },
     dispatch_message_profile: INSTRUCTION_PATH_DISPATCH_PROFILE,
     role_model_policy: createConfiguredApaRoleModelPolicy(mainSession, resolvedConfig.roles),
-    ...buildConfiguredReadingInstructions(resolvedConfig.writingSkills, { instructionProfile }) };
+    ...buildConfiguredReadingInstructions(resolvedConfig.writingSkills, { instructionProfile,
+      sourceOnly: creating && isContentCompleteReadingProfile(instructionProfile)
+        || readingSessionFrozenLanguageHandoff(continuation) === SOURCE_ONLY_LANGUAGE_HANDOFF }) };
   configuredSetup.results_resources = structuredClone(options.resultsResources ?? {
     output_root: 'resources/results',
     manifest_task: { task_id: 'results-resources', artifact_id: 'results-resources', artifact_path: 'science/results-resources.json', native_path: 'native/results-resources.json', revision: '1', owner_actor_id: 'results', role: 'results' },
   });
   configuredSetup.results_resources.python = parserOptions.python;
   configuredSetup.results_resources.figures_dir = 'Figures/' + options.runId + '/';
+  if (options.externalApiAuthorization !== undefined) {
+    if (!validExternalApiBudget(options.externalApiAuthorization)) throw new Error('HOST_EXTERNAL_API_AUTHORIZATION_INVALID');
+    configuredSetup.external_api_authorization = structuredClone(options.externalApiAuthorization);
+  }
   // The language other than the paper's original is translated from the accepted source draft; its tasks run as the translation role.
   const translationKeys = options.sourceLanguage === 'en' ? ['zh-CN', 'zh-CN-r2'] : ['en', 'en-r2'];
   // A caller-supplied role for these keys must already be translation; anything else is a conflict, not something to overwrite.
@@ -145,11 +181,34 @@ function ownedPath(root, path) {
   return target;
 }
 
+export function configuredScienceVisualAssignment(prepared, sourceIds) {
+  return assignOpenCodeGoVisualSources(prepared.scientificInput.sources, sourceIds,
+    prepared.runControl.reading_first_binding.configured_setup.parser.python);
+}
+
 /** Emits the existing runner's approved host action with the resolved science model and role contract. */
 export function createConfiguredScienceRequest({ prepared, role, task, dispatchContext, payload = {} } = {}) {
   if (!scienceSections[role]) throw new Error('APA_CONFIGURED_SCIENCE_ROLE_INVALID');
   const binding = prepared.runControl.reading_first_binding, source = prepared.scientificInput?.sources?.[0] ?? payload.sources?.[0];
   if (!source) throw new Error('APA_CONFIGURED_SCIENCE_SOURCE_REQUIRED');
+  const model = resolveApaRoleModel(role, binding.role_model_policy.main_session, binding.role_model_policy);
+  const visualAssignment = model.external_api && (role === 'evidence' || role === 'methods')
+    ? configuredScienceVisualAssignment(prepared, payload.external_api_visual_source_ids) : undefined;
+  const parserFiles = payload.external_api_parser_files ?? [];
+  if (model.external_api && (!Array.isArray(parserFiles) || role === 'evidence' && !parserFiles.length)) {
+    throw new Error('APA_EXTERNAL_API_ASSIGN_PARSER_TEXT_REQUIRED');
+  }
+  const readPaths = model.external_api ? [
+    ...(payload.committed_knowledge_registry ? [ownedPath(prepared.paths.runRoot, payload.committed_knowledge_registry)] : []),
+    ...parserFiles.map(path => {
+      const absolute = ownedPath(prepared.paths.parseRoot, path), stat = lstatSync(absolute);
+      if (!stat.isFile() || !/\.(?:txt|md|json|jsonl|csv|tsv|html)$/i.test(absolute)) throw new Error('APA_EXTERNAL_API_PARSER_TEXT_INVALID');
+      const bytes = readFileSync(absolute);
+      return { path: absolute, sha256: sha(bytes), byte_length: bytes.length };
+    }),
+    ...Object.values(payload.upstream ?? {}).map(row => ({ path: ownedPath(row.artifact_root ?? prepared.paths.runRoot, row.receipt.path),
+      sha256: row.receipt.sha256, byte_length: row.receipt.byte_length })),
+  ] : [];
   const dispatchMessageProfile = binding.configured_setup.dispatch_message_profile;
   if (dispatchMessageProfile === INSTRUCTION_PATH_DISPATCH_PROFILE
     && (typeof task?.instruction_path !== 'string' || !task.instruction_path.trim())) throw new Error('APA_CONFIGURED_INSTRUCTION_PATH_REQUIRED');
@@ -162,8 +221,12 @@ export function createConfiguredScienceRequest({ prepared, role, task, dispatchC
   const locationInstructions = sourceLocations ? [
     'Read the frozen absolute source paths in sources. In the presentation, use source_locations.vault_path for source_pdf, sources[].path, and visuals[].source_path when present.',
   ] : [];
+  const sourceLanguage = sourceOnlyLanguage(binding);
+  const context = prepared.scientificInput?.context;
   let message = [sections['Common scientific contract'], sections[scienceSections[role]],
-    ...(reply ? [reply] : []), ...locationInstructions, JSON.stringify(requestPayload), 'Write only the assigned complete JSON to: ' + outputPath].join('\n\n');
+    ...(reply ? [reply] : []), ...locationInstructions, ...(sourceLanguage ? ['Original paper language: ' + sourceLanguage] : []),
+    ...(context ? ['Approved reading context and task scope:\n' + context] : []),
+    JSON.stringify(sourceLanguage ? { ...requestPayload, source_language: sourceLanguage } : requestPayload), 'Write only the assigned complete JSON to: ' + outputPath].join('\n\n');
   let instructionFile;
   if (task.instruction_path) {
     const path = ownedPath(prepared.paths.runRoot, task.instruction_path);
@@ -181,16 +244,21 @@ export function createConfiguredScienceRequest({ prepared, role, task, dispatchC
       : 'Read the complete instruction file: ' + path + '\nVerify SHA-256 before following it: ' + instructionFile.sha256 + '\nWrite only to: ' + outputPath;
   }
   const configuration = { profile: 'reading-first-1.0', config_fingerprint: prepared.configurationFingerprint, role, ...(binding.role_reply_contract ? { role_reply_contract: structuredClone(binding.role_reply_contract) } : {}), ...(instructionFile ? { instruction_file: instructionFile } : {}) };
+  if (model.external_api && role === 'results' && payload.results_resources) {
+    configuration.external_results = structuredClone(payload.results_resources);
+  }
+  if (visualAssignment) configuration.external_visual = visualAssignment;
   if (instructionFile && dispatchMessageProfile !== undefined) configuration.dispatch_message_profile = dispatchMessageProfile;
-  const model = resolveApaRoleModel(role, binding.role_model_policy.main_session, binding.role_model_policy);
+  const externalDispatch = model.external_api ? createExternalApiDispatch({ model, role, message, outputPath,
+    configuration, budget: binding.configured_setup.external_api_authorization, readPaths }) : null;
   const packet = { workflow_profile: 'reading-first-1.0', run_id: prepared.runControl.run_id, user_approval_id: binding.authorization_id,
     intended_evidence_tier: 'local_dispatch', source, instruction_fingerprint: sha(Buffer.from(message)), configuration_fingerprint: fingerprintReadingFirst(configuration),
-    allowed_output_root: prepared.paths.runRoot, backend: { identity: 'current-collaboration', version: 'native-collaboration', runtime_configuration_version: 'reading-first-1.0', configuration },
+    allowed_output_root: prepared.paths.runRoot, ...(externalDispatch ?? { backend: { identity: 'current-collaboration', version: 'native-collaboration', runtime_configuration_version: 'reading-first-1.0', configuration },
     endpoint: { value: 'current-session', egress: 'approved', retention: 'approved' }, host_action_scope: binding.host
       ? { action: binding.host.dispatch.tool, dispatch: structuredClone(binding.host.dispatch), role, output_path: outputPath,
         arguments: buildHostDispatchArguments(binding.host.dispatch, { taskName: task.task_name, message, model }), result_bindings: { agent_id: structuredClone(binding.host.dispatch.result_handle ?? null) }, permitted_result_fields: ['raw_result_text', 'agent_id'] }
       : { action: 'collaboration.spawn_agent', role, output_path: outputPath,
-        arguments: { task_name: task.task_name, message, ...model, fork_turns: 'none' }, result_bindings: { agent_id: binding.host_result_agent_id_path }, permitted_result_fields: ['raw_result_text', 'agent_id'] },
+        arguments: { task_name: task.task_name, message, ...model, fork_turns: 'none' }, result_bindings: { agent_id: binding.host_result_agent_id_path }, permitted_result_fields: ['raw_result_text', 'agent_id'] } }),
     role_model_policy: binding.role_model_policy, expected_resource_fields: ['elapsed_ms'], requested_model: model.model, observed_model: 'unknown',
     estimate: { value: 1, unit: 'tool_calls' }, approved_budget_cap: { value: 1, unit: 'tool_calls' }, retry_allowance: 0 };
   const emittedStep = emitApprovedRunStep({ packet, run: { run_id: packet.run_id }, dispatchContext, approvedBudget: packet.approved_budget_cap, retryPolicy: { max_retries: 0 } });
@@ -198,21 +266,26 @@ export function createConfiguredScienceRequest({ prepared, role, task, dispatchC
 }
 
 /** Return only the approved, correlated spawn arguments; this does not invoke the host tool. */
-export function getConfiguredReadingDispatchArguments({ prepared, request } = {}) {
-  validateConfiguredReadingDispatch({ prepared, request });
+export function getConfiguredReadingDispatchArguments({ prepared, request, hostTransfer } = {}) {
+  validateConfiguredReadingDispatch({ prepared, request, hostTransfer });
   return structuredClone(request.emittedStep.arguments);
 }
 
 /** Validate stored actions during recovery without authorizing a new host dispatch. */
-export function validateConfiguredReadingDispatch({ prepared, request } = {}) {
+export function validateConfiguredReadingDispatch({ prepared, request, hostTransfer } = {}) {
   const binding = prepared?.runControl?.reading_first_binding, packet = request?.packet, step = request?.emittedStep;
+  const host = hostTransfer?.host ?? binding?.host;
+  const policy = hostTransfer?.role_model_policy ?? binding?.role_model_policy;
+  const external = policy?.roles?.[packet?.host_action_scope?.role]?.external_api;
   if (!binding || !packet || !step || packet.run_id !== prepared.runControl.run_id
     || packet.user_approval_id !== binding.authorization_id || packet.workflow_profile !== binding.profile
     || packet.allowed_output_root !== prepared.paths.runRoot
     || packet.backend?.configuration?.config_fingerprint !== undefined && packet.backend.configuration.config_fingerprint !== prepared.configurationFingerprint
-    || fingerprintReadingFirst(packet.role_model_policy) !== fingerprintReadingFirst(binding.role_model_policy)
-    || packet.host_action_scope?.action !== (binding.host?.dispatch.tool ?? 'collaboration.spawn_agent')
-    || fingerprintReadingFirst(packet.host_action_scope?.dispatch ?? null) !== fingerprintReadingFirst(binding.host?.dispatch ?? null)) throw new Error('APA_CONFIGURED_DISPATCH_MISMATCH');
+    || packet.backend?.configuration?.host_transfer_authorization_id !== hostTransfer?.authorization.authorization_id
+    || fingerprintReadingFirst(packet.role_model_policy) !== fingerprintReadingFirst(policy)
+    || packet.host_action_scope?.action !== (external ? OPENCODE_GO_ACTION : host?.dispatch.tool ?? 'collaboration.spawn_agent')
+    || fingerprintReadingFirst(packet.host_action_scope?.dispatch ?? null) !== fingerprintReadingFirst((external ? null : host?.dispatch) ?? null)
+    || external && fingerprintReadingFirst(packet.host_action_scope.arguments.execution) !== fingerprintReadingFirst(binding.configured_setup?.external_api_authorization)) throw new Error('APA_CONFIGURED_DISPATCH_MISMATCH');
   configuredRoleReply(binding);
   if (fingerprintReadingFirst(packet.backend?.configuration?.role_reply_contract ?? null) !== fingerprintReadingFirst(binding.role_reply_contract ?? null)) throw new Error('APA_CONFIGURED_DISPATCH_MISMATCH');
   let expected;

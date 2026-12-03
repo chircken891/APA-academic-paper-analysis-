@@ -85,7 +85,7 @@ export function applyReadingFirstKnowledgeContent({ presentation, views }) {
           knowledgeUsedSections(item.id, view, presentation));
       }
       ids.add(entry.id);
-      item.paragraphs[view.language] = structuredClone(entry.paragraphs);
+      item.paragraphs ??= {}; item.paragraphs[view.language] = structuredClone(entry.paragraphs);
       if (entry.sections !== undefined) {
         if (!Array.isArray(entry.sections) || entry.sections.some(section => !text(section.heading) || !Array.isArray(section.paragraphs) || !section.paragraphs.length || section.paragraphs.some(value => !text(value)))) fail('RF_OBSIDIAN_KNOWLEDGE_CONTENT_INVALID');
         item.sections ??= {}; item.sections[view.language] = structuredClone(entry.sections);
@@ -404,17 +404,27 @@ function renderKnowledgeSource(source, target, href) {
   return `- [${label.replace(/[\[\]\r\n]/g, ' ')}](${destination})`;
 }
 
+/** File systems reject these characters; a title may legitimately contain them, so the note path is derived separately. */
+const FILENAME_UNSAFE = /[\x00-\x1f\x7f<>:"/\\|?*#%\[\]^]/g;
+
+/** Deterministic path-safe form of a knowledge title. Display text keeps the original title. */
+export function knowledgeFilename(title) {
+  return title.replace(FILENAME_UNSAFE, '–').replace(/[. ]+$/, '');
+}
+
 /** One generic identity produces one bilingual candidate; formal registry bytes are never mutated. */
 export function renderSharedKnowledge({ item, knowledgeRegistry, paperTargets, paperId, paperTitle, vaultPath, href, resolveReferences = value => value, identityMatch, applicationSections }) {
   const match = identityMatch ?? matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, vaultPath });
   const { matches, paths } = match;
   const directory = knowledgeDirectory(item);
-  const filename = item.title['zh-CN'].normalize('NFC');
-  if (!paths.length && (!text(filename) || /[\x00-\x1f\x7f<>:"/\\|?*#%\[\]^]/.test(filename) || /[. ]$/.test(filename))) fail('RF_OBSIDIAN_KNOWLEDGE_INVALID');
+  const title = item.title['zh-CN'].normalize('NFC');
+  const filename = knowledgeFilename(title);
+  if (!paths.length && !text(filename)) fail('RF_OBSIDIAN_KNOWLEDGE_INVALID');
   const fallback = `${directory}${filename}.md`;
   const occupies = knowledgeRegistry.some(row => (row.canonical_path ?? row.path)?.normalize('NFC').toLowerCase() === fallback.toLowerCase());
   const suffix = fingerprintV3Json({ id: item.id, canonical_key: item.canonical_key ?? item.id }).slice(-12);
-  const target = paths[0] ?? (occupies ? `${directory}${filename}--${suffix}.md` : fallback);
+  // A rewritten title always keeps the identity suffix so two titles cannot collide on one path.
+  const target = paths[0] ?? (occupies || filename !== title ? `${directory}${filename}--${suffix}.md` : fallback);
   if (!target.startsWith(directory)) fail('RF_OBSIDIAN_KNOWLEDGE_INVALID');
   const originals = [...new Set(matches.filter(row => (row.path === target || row.canonical_path === target) && row.content !== undefined).map(row => row.content))];
   if (originals.some(value => typeof value !== 'string') || originals.length > 1) fail('RF_OBSIDIAN_KNOWLEDGE_AMBIGUOUS');

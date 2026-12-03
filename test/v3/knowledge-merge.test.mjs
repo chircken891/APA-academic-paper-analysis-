@@ -14,8 +14,11 @@ import { checkCommittedIndex } from '../../scripts/check-bm25-index.mjs';
 const aliasPath = 'Ontology/knowledge-aliases.json';
 const stateOf = bytes => JSON.parse(Buffer.from(/<!-- KNOWLEDGE_STATE ([A-Za-z0-9+/=]+) -->/.exec(bytes.toString())[1], 'base64'));
 
-async function fixture(t, { removedTitle = '第二种方法' } = {}) {
-  const first = await readingFirstPublicationFixture(t);
+async function fixture(t, { removedTitle = '第二种方法', retainedTitle } = {}) {
+  const initial = await readingFirstPublicationFixture(t, { register: !retainedTitle });
+  const retained = structuredClone(initial.presentationCatalog);
+  if (retainedTitle) retained.knowledge[0].title['zh-CN'] = retainedTitle;
+  const first = retainedTitle ? await readingFirstPublicationFixture(t, { presentation: retained }) : initial;
   await applyBilingualPublication(applyReadingFirstFixture(first));
   const presentation = structuredClone(first.presentationCatalog), method = presentation.knowledge[0];
   method.canonical_key = 'second-synthetic-method';
@@ -113,6 +116,24 @@ test('knowledge merge retargets balanced and escaped Markdown destinations while
   const expected = [`[bare label](${newHref})`, `[titled label]( ${newHref}#English ${title} )`, `[escaped label](${newHref}#English)`,
     `[angle label](<${newHref}#English> 'A title')`, lines.at(-1)];
   assert.ok(paper.endsWith('\n' + expected.join('\n\n') + '\n'), paper.slice(-850));
+});
+
+test('knowledge merge writes Obsidian-resolvable paths and both kinds of renamed heading links', async t => {
+  const f = await fixture(t, { retainedTitle: '保留, 方法+(A&B)', removedTitle: '合并, 方法+(C&D)' });
+  const removed = join(f.vaultRoot, f.remove), paper = f.first.candidate.notes[0].path;
+  const prior = await readFile(removed, 'utf8');
+  await writeFile(removed, prior.replace('<!-- AUTO:END shared-knowledge -->', '[Local heading](#English)\n\n$&'));
+  const inlink = posix.relative(posix.dirname(paper), f.remove).split('/').map(encodeURIComponent).join('/')
+    .replaceAll('(', '%28').replaceAll(')', '%29');
+  const absolute = join(f.vaultRoot, paper);
+  await writeFile(absolute, (await readFile(absolute, 'utf8')) + `\n[Copied heading](${inlink}#English)\n`);
+  const review = await buildKnowledgeMergeReview({ ...f.options, copyRegisteredContent: true,
+    merges: [{ keep_path: f.keep, remove_paths: [f.remove] }] });
+  const output = path => review.outputInventory.find(row => row.path === path)?.bytes.toString();
+  const fragment = 'English%20%C2%B7%20%E5%90%88%E5%B9%B6,%20%E6%96%B9%E6%B3%95+%28C&D%29';
+  const retained = '../methods/%E4%BF%9D%E7%95%99,%20%E6%96%B9%E6%B3%95+%28A&B%29.md';
+  assert.ok(output(f.keep).includes(`[Local heading](#${fragment})`), 'Copied local heading link');
+  assert.ok(output(paper).includes(`[Copied heading](${retained}#${fragment})`), 'Retargeted heading link');
 });
 
 test('a new augmentation resolves the retired entity ID through its committed merge alias', async t => {

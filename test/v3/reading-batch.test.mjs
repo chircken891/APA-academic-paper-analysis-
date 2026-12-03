@@ -85,6 +85,7 @@ test('batch prepares separate run roots with one code snapshot and bounded body-
   assert.deepEqual(batch.papers.map(row => row.source_paths), paths.map(path => [path]));
   const second = JSON.parse(await readFile(join(batch.papers[1].run_root, 'reading-batch-run.json')));
   assert.equal(second.options.instructionProfile, 'configured-reading-2.4');
+  assert.equal(second.language_handoff, 'source-only-1.0');
   assert.equal(second.source_access, 'read-only-original-1.0');
   assert.deepEqual(second.source_locations[0].file_identity,
     { dev: String(initialSource.dev), ino: String(initialSource.ino), mtime_ns: String(initialSource.mtimeNs) });
@@ -280,8 +281,9 @@ for (const version of ['2.4', '2.3', '2.2']) test(`batch CLI freezes ${version}$
   const snapshot = binding.configured_setup.runtime_binding;
   assert.ok(snapshot.files.some(row => row.path === 'prompts/v3/' + sciencePrompt));
   assert.ok(snapshot.files.some(row => row.path === 'prompts/v3/' + handoffProfile + '.md'));
+  assert.equal(binding.configured_setup.language_handoff, version === '2.4' ? 'source-only-1.0' : undefined);
   assert.deepEqual(binding.configured_setup.prompt_files.map(file => basename(file.path)),
-    [sciencePrompt, `reading-configured-${version}.md`, `${editorProfile}.md`]);
+    [sciencePrompt, `reading-configured-${version}.md`, `${editorProfile}.md`, ...(version === '2.4' ? ['source-only-1.0.md'] : [])]);
   assert.equal(binding.configured_setup.prompt_files[0].path, join(snapshot.repo_root, 'prompts', 'v3', sciencePrompt));
   assert.equal(binding.configured_setup.runtime_binding.fingerprint, frozen.snapshot_fingerprint);
 });

@@ -25,15 +25,19 @@ function localPath(value) {
   return value;
 }
 function decoded(value) {
-  try { return decodeURIComponent(value); } catch { fail('RF_PREVIEW_LINK_INVALID', { target: value }); }
+  // Obsidian leaves URI-reserved characters encoded in local file paths.
+  try { return decodeURI(value); } catch { fail('RF_PREVIEW_LINK_INVALID', { target: value }); }
 }
 function markdownTarget(value) {
   return value.startsWith('<') ? value.slice(1, -1) : value.replace(/\s+["'][\s\S]*$/, '');
 }
 function linkDestination(source, target) {
   const fragmentIndex = target.indexOf('#');
-  const location = fragmentIndex < 0 ? target : target.slice(0, fragmentIndex);
-  const fragment = fragmentIndex < 0 ? '' : target.slice(fragmentIndex + 1);
+  const location = decoded(fragmentIndex < 0 ? target : target.slice(0, fragmentIndex));
+  let fragment = '';
+  // Split before decoding so %23 in a path cannot become a heading separator.
+  try { fragment = fragmentIndex < 0 ? '' : decodeURIComponent(target.slice(fragmentIndex + 1)); }
+  catch { fail('RF_PREVIEW_LINK_INVALID', { target }); }
   const relative = location ? path.posix.normalize(path.posix.join(path.posix.dirname(source), location)) : source;
   return { location, fragment, relative };
 }
@@ -56,7 +60,7 @@ function previewSourceLinks(file, dependencies, paths) {
       .replace(markdownLink, (original, embed, label, href) => {
         const target = markdownTarget(href).trim();
         if (externalLink(target)) return original;
-        const { relative } = linkDestination(file.path, decoded(target));
+        const { relative } = linkDestination(file.path, target);
         if (!dependencies.has(relative)) return original;
         const fragment = target.includes('#') ? target.slice(target.indexOf('#')) : '';
         return `${embed}[[${wikiDestination(relative)}${fragment}${label ? '|' + label : ''}]]`;
@@ -65,7 +69,7 @@ function previewSourceLinks(file, dependencies, paths) {
         const alias = link.indexOf('|');
         const target = (alias < 0 ? link : link.slice(0, alias)).trim();
         if (externalLink(target)) return original;
-        const { location, relative } = linkDestination(file.path, decoded(target));
+        const { location, relative } = linkDestination(file.path, target);
         if (!pdfPath(location)) return original;
         const destination = wikiPath(location, relative);
         if (!dependencies.has(destination)) return original;
@@ -117,7 +121,7 @@ export function validateReadingFirstPreviewFiles(files, sourcePaths = new Set())
       if (externalLink(reference.target)) continue;
       const target = decoded(reference.target.trim());
       if (!target || target.startsWith('/') || /[\\\x00-\x1f]/.test(target) || /^[a-z][a-z0-9+.-]*:/i.test(target)) fail('RF_PREVIEW_LINK_INVALID', { source: file.path, target });
-      const { location, fragment, relative } = linkDestination(file.path, target);
+      const { location, fragment, relative } = linkDestination(file.path, reference.target.trim());
       if (reference.wiki && sourcePaths.has(location)) {
         if (byPath.has(location) || byPath.has(relative)) fail('RF_PREVIEW_PATH_COLLISION', { path: location });
         links++;

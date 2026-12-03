@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 const DEFAULT_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const TREES = ['scripts', 'Schema', 'prompts', 'docs/apa-v3'];
 const READING_MAP_TEMPLATE = 'Templates/apa-v3/研究导图模板.canvas';
-const PATHS = [...TREES, 'package.json', READING_MAP_TEMPLATE];
+const GO_MODEL_CATALOGUE = 'config/opencode-go-models.json';
+const PATHS = [...TREES, 'package.json', READING_MAP_TEMPLATE, GO_MODEL_CATALOGUE];
 const SHA256 = /^sha256:[a-f0-9]{64}$/;
 const RUN_ID = /^[a-zA-Z0-9_-]+$/;
 export const READING_RUNTIME_SNAPSHOT_PROFILE = 'reading-runtime-snapshot-1.0';
@@ -65,6 +66,7 @@ function scan(root, snapshot = false) {
     TREES.forEach(walk);
     add('package.json');
     if (stat(join(root, READING_MAP_TEMPLATE))) add(READING_MAP_TEMPLATE);
+    if (stat(join(root, GO_MODEL_CATALOGUE))) add(GO_MODEL_CATALOGUE);
   }
   return new Map([...files.keys()].sort().map(path => [path, files.get(path)]));
 }
@@ -157,7 +159,7 @@ export function previewReadingRuntimeSnapshot(options) {
 function validFilePath(path) {
   return typeof path === 'string' && !path.includes('\\') && !path.includes('\0')
     && path.split('/').every(part => part && part !== '.' && part !== '..' && !part.includes(':'))
-    && (path === 'package.json' || path === READING_MAP_TEMPLATE || TREES.some(tree => path.startsWith(tree + '/')));
+    && (path === 'package.json' || path === READING_MAP_TEMPLATE || path === GO_MODEL_CATALOGUE || TREES.some(tree => path.startsWith(tree + '/')));
 }
 
 function validReceipt(row) {

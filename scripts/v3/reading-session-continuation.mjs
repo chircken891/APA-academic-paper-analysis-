@@ -1,17 +1,18 @@
 import { configuredReadingProfile } from '../lib/reading-profiles.mjs';
 import { assertBatchRunOptions, readBatchRun } from './reading-batch-summary.mjs';
 import { READ_ONLY_SOURCE_ACCESS } from './reading-source-policy.mjs';
+import { SOURCE_ONLY_LANGUAGE_HANDOFF } from './reading-language-handoff.mjs';
 
 const verifiedContinuations = new WeakMap();
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 
 /** Re-read saved evidence in the process that will consume it. */
 export async function resolveReadingSessionContinuation({ options, inspection, runRoot, reference, manifest = reference?.manifest }) {
-  let migration;
+  let migration, languageHandoff;
   if (options.scienceMigration) {
     if (['scientificInput', 'sciencePayloads', 'sourceLanguage', 'maxCalls', 'presentationMode', 'includeRepairs', 'enrichmentPolicy', 'scienceTaskOverrides'].some(key => options[key] !== undefined)) fail('SCIENCE_MIGRATION_INPUT_INVALID');
     const { prepareScienceHostMigration } = await import('./science-controller.mjs');
-    migration = await prepareScienceHostMigration({ ...options, runsPath: inspection.config.paths.runs, host: inspection.config.host });
+    ({ languageHandoff, ...migration } = await prepareScienceHostMigration({ ...options, runsPath: inspection.config.paths.runs, host: inspection.config.host }));
     options = { ...options, ...migration };
   } else if (options.scientificInput?.science_migration !== undefined) fail('SCIENCE_MIGRATION_INPUT_INVALID');
 
@@ -24,8 +25,14 @@ export async function resolveReadingSessionContinuation({ options, inspection, r
   const context = {};
   if (batchRun?.source_access !== undefined && (batchRun.source_access !== READ_ONLY_SOURCE_ACCESS
     || !Array.isArray(batchRun.source_locations))) fail('READING_BATCH_RUN_RECORD_INVALID');
-  verifiedContinuations.set(context, { runId: options.runId, repoRoot: options.repoRoot, instructionProfile, batchRun });
+  if (batchRun?.language_handoff !== undefined && batchRun.language_handoff !== SOURCE_ONLY_LANGUAGE_HANDOFF) fail('READING_BATCH_RUN_RECORD_INVALID');
+  verifiedContinuations.set(context, { runId: options.runId, repoRoot: options.repoRoot, instructionProfile, batchRun,
+    languageHandoff: batchRun?.language_handoff ?? languageHandoff });
   return { options: { ...options, instructionProfile }, batchRun, context };
+}
+
+export function readingSessionFrozenLanguageHandoff(context) {
+  return verifiedContinuations.get(context)?.languageHandoff;
 }
 
 export function readingSessionSourcePreparation(context) {

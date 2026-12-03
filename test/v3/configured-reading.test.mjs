@@ -11,6 +11,7 @@ import { createConfiguredScienceRequest, getConfiguredReadingDispatchArguments, 
 import { reviewedReadingFirstFixture as reviewedFixture } from './helpers/reading-first-publication-source-fixtures.mjs';
 import { commitOwnedArtifact } from '../../scripts/v3/owned-artifact-store.mjs';
 import { ingestObservedRunStep } from '../../scripts/v3/phase21-runner.mjs';
+import { executeOpenCodeGoRole } from '../../scripts/v3/opencode-go-executor.mjs';
 import { createReadingFirstRevisionRequests, createReadingFirstPresentationRequest, createReadingFirstReviewRequest, renderReadingFirstNotes, fingerprintReadingFirst, restoreReadingFirstRuntime, snapshotReadingFirstRuntime, getReadingFirstState, createReadingFirstRequests, getReadingFirstRunControlRef } from '../../scripts/v3/reading-first-runtime.mjs';
 import { readingFirstPublicationFixture, applyReadingFirstFixture } from './helpers/reading-first-publication-fixtures.mjs';
 import { readingFirstIndexFixture } from './helpers/reading-first-index-fixtures.mjs';
@@ -91,7 +92,7 @@ for (const { instructionProfile, expectedVersion, handoffProfile } of [
   assert.equal(setup.frozen_support.science_index.metadata.profile, handoffProfile);
   assert.equal(binding.presentation_profile, 'reading-editor-1.5');
   assert.deepEqual(setup.prompt_files.map(file => basename(file.path)),
-    [`science-configured-${expectedVersion}.md`, `reading-configured-${expectedVersion}.md`, 'reading-editor-1.5.md']);
+    [`science-configured-${expectedVersion}.md`, `reading-configured-${expectedVersion}.md`, 'reading-editor-1.5.md', 'source-only-1.0.md']);
   assert.equal(binding.max_total_calls, 20);
   assert.equal(setup.source_policy, 'clippings-originals-1.0');
   assert.equal(setup.source_access, 'read-only-original-1.0');
@@ -463,6 +464,45 @@ test('configured preparation rejects non-text context before any science call', 
   for (const context of [{ source_scope: 'object context' }, ['list'], '  ', undefined]) {
     assert.throws(() => prepareConfiguredReading({ ...options, repoRoot: root, scientificInput: { ...options.scientificInput, context } }), /READING_FIRST_CONTEXT_TEXT_REQUIRED/);
   }
+});
+
+test('science dispatch sends the approved run context to native and external roles', async t => {
+  const { root, config } = await configuredRepo(t);
+  const choice = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash',
+    reasoning_effort: 'max', credential_env: 'APA_TEST_CONTEXT_TOKEN' };
+  config.models.overrides.evidence = choice;
+  await writeFile(join(root, 'config/apa.local.json'), JSON.stringify(config));
+  await mkdir(join(root, 'Clippings'));
+  const path = join(root, 'Clippings/paper.pdf'), bytes = Buffer.from('synthetic source');
+  await writeFile(path, bytes);
+  const context = 'Report calibration_label and criterion_positive using the supplied source.';
+  const prepared = prepareCurrentConfiguredReading({
+    repoRoot: root, runId: 'run', sourceLanguage: 'en', authorizationId: 'synthetic', maxTotalCalls: 20,
+    mainSession: { model: 'gpt-6.1-sol', reasoning_effort: 'low' },
+    scientificInput: { profile: 'reading-first-1.0', identity: { run_id: 'run', paper_id: 'synthetic' }, context,
+      sources: [{ id: 'paper', path, sha256: 'sha256:' + createHash('sha256').update(bytes).digest('hex'), byte_length: bytes.length }] },
+    externalApiAuthorization: { authorization_id: 'synthetic', roles: ['evidence'], max_tasks: 1, max_requests: 1, max_tokens: 4096 }
+  });
+  await mkdir(prepared.paths.parseRoot, { recursive: true });
+  await writeFile(join(prepared.paths.parseRoot, 'evidence.md'), 'synthetic evidence');
+  const native = createConfiguredScienceRequest({ prepared, role: 'methods', dispatchContext: {},
+    task: { task_name: 'synthetic_methods', native_path: 'native/methods.json', instruction_path: 'instructions/methods.txt' } });
+  assert.ok((await readInstructions(native)).includes(context));
+  const request = createConfiguredScienceRequest({ prepared, role: 'evidence', dispatchContext: {},
+    task: { task_name: 'synthetic_evidence', native_path: 'native/evidence.json', instruction_path: 'instructions/evidence.txt' },
+    payload: { external_api_parser_files: ['evidence.md'] } });
+  const { action_id, arguments: args } = request.emittedStep;
+  const result = await executeOpenCodeGoRole({ runRoot: prepared.paths.runRoot, taskId: action_id, role: 'evidence',
+    route: { model: args.model, reasoning_effort: args.reasoning_effort, external_api: { provider: choice.provider, credential_env: args.credential_env } },
+    instruction: request.instruction_file, readPaths: args.read_paths, outputPath: request.packet.host_action_scope.output_path,
+    maxRequests: args.execution.max_requests, maxTokens: args.execution.max_tokens,
+    env: { APA_TEST_CONTEXT_TOKEN: ['oc', 'sk', 'fixture-token-12345678'].join('_') },
+    fetch: async (_, { body }) => {
+      const instruction = JSON.parse(body).messages.find(message => message.role === 'user').content;
+      assert.ok(instruction.includes(context));
+      return Response.json({ choices: [{ message: { content: '{"role":"evidence"}' }, finish_reason: 'stop' }] });
+    } });
+  assert.equal(result.status, 'observed');
 });
 
 test('reading requests name the prepared proposal shape and accept the derived run control handle', async t => {

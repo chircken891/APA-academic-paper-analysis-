@@ -15,9 +15,12 @@
   - `effort_argument`：选择推理强度的参数；工具没有这个参数时填 `null`。`model_argument` 为 `null` 时它也必须为 `null`，因为子代理连推理强度也一并沿用主会话。
   - `instruction_argument`：传递完整任务正文的参数。
   - `task_name_argument`：任务名或描述参数；没有则填 `null`。
+  - `fixed_arguments` 记录每次首次派发都需要携带的固定键值。以 OpenCode 为例，检测到工具要求代理类型、且该类型适于执行本库角色时，可在页面展示 `{"agent":"general"}` 供用户采用。没有固定参数时省略此字段。
   - `fresh_context`：怎样保证子代理不继承主会话历史。工具用某个参数控制继承时，填 `{argument, value}`，`value` 是“完全不继承”的取值；新调用本来就从空白上下文开始时填 `null`。不要把会复制主会话历史的分叉方式当作新上下文。
 
   找不到能独立派发的工具时，`dispatch` 填 `null`。
+- 从本会话的工具定义提取全部必填参数，记录在档案顶层 `tool_requirements.dispatch`。调查续接能力时，同样填写 `tool_requirements.continuation`。两项各含 `tool`、`required_arguments` 和指向工具定义的 `reference`。工具没有必填参数时可以登记空列表，查不到签名时省略该项。
+- 对允许用模型标识选择档位的宿主，把工具实际接受的完整标识列入模型选项。例如 OpenCode 可列出 `provider/model#high`，该条目的 `reasoning_efforts` 为空，主会话的已知变体使用同一写法。
 - **可用模型**（`models`）：只列派发工具实际能接受的模型。`model_argument` 为 `null` 时，派发工具不接受任何模型选择，`models` 填空数组，所有角色只能“跟随主会话”；主会话用的是什么模型，写在 `session` 里。来源按可靠程度依次为：工具定义里的枚举值（`tool-schema`）、用户为本宿主配置的文件（`host-config`，如宿主配置或模型目录文件；只读取，不复制密钥、令牌或认证内容）、宿主官方文档（`host-docs`）。每个模型写出派发工具对它可用的推理强度档位，不支持推理强度时写空数组。档位只能取 `none minimal low medium high xhigh max ultra` 中的值；宿主用别的叫法时，在 `notes` 里写明对应关系，对应不上的不填。无法列举时 `models` 填空数组，来源写 `unavailable`。
 
 重复自检时，先读取当前项目已保存配置、归属明确的旧宿主档案，以及 `config/backups/<owner>/` 中的自有适配说明和入口；旧档案按其已知路径读取，不按时间最新一份直接认定归属。核对当前工具定义、宿主版本、实际生效设置与入口是否变化。有效的自有补丁继续复用，将仍有效的 `capabilities`、`achievement` 和 `adapters` 声明及来源纳入本次档案；仅针对变化、缺失或失效项补充调查，必要时新建独立补丁。不得因再次自检而丢弃已有成果、重复安装或从头重建全部适配。旧档案缺少达成方式时补充该项证据，不将其他有效项一并重做。
@@ -84,6 +87,8 @@
 3. `concise_replies`：核对角色请求是否携带 `role-reply-1.0`，短回执的实际遵守情况仍须真实观察。
 4. `science_recovery`：核对本库已保存的派发声明与本次检测一致，并检查 `dispatch.result_handle` 是否与真实派发结果匹配、查询或等待工具与参数是否明确，以及原宿主是否仍可访问；上述条件均成立才可标记 `achieved`。尚未保存时报告需要配置，继续第 4、5 步由用户选择和确认，不自行保存。代理依据真实宿主格式编写文本正则，提取第一捕获组；查不到时记录 `not-found`。已配置 `host` 的新科学请求仅在已保存的 host 段声明 `dispatch.result_handle` 时从派发结果文本提取真实句柄，否则记为 `null`；本地 `action_id` 不是可查询的宿主句柄，缺少真实句柄时自检报告该续接为 `blocked`。控制器不主动查询或等待宿主，本地持久化只覆盖控制器退出后原宿主仍可访问的情况，不证明宿主重启恢复。
 5. `threshold_compaction`：核对**实际启用的压缩后端**、覆盖方法与参数单位、作用于当前会话还是新会话或整个实例、计量口径及阈值约束。记录用户指定的候选 token 数、上下文窗口 W、输出预留 O、压缩余量 headroom、保留预算 retained 和参数允许的上下限；未知值填 `null`，不能当作 0。`formula` 按证据选择绝对 token 触发 `absolute`、比例并受上限约束 `window-ratio-bounded` 或 `unknown`；公式必须与单位相符。对比例阈值，仅在已确认宿主公式与各值时换算并检查参数范围及取整。
+
+6. `task_continuation`：若续接工具需要沿用原调用的参数，在 `continuation.from_dispatch_arguments` 中按“续接参数名 → 首次派发参数名”填写。例如 OpenCode 可填写 `{"agent":"agent","description":"description"}`，句柄和新指令分别绑定 `sessionID`、`prompt`。若宿主规定只能由原父会话续接，将同一合同的 `requires_same_parent_session` 设为 `true`。
 
 阈值检测按现场安装版本、实际生效的后端及作用域核实，确认候选值的换算依据后再展示操作；无法核实有效目标时报告阻塞，不更换模型或覆盖其他设置绕过。
 

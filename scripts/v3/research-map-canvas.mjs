@@ -51,22 +51,23 @@ const local = (value, language) => typeof value === 'string' ? value : value[lan
 const fail = (code, value) => { throw Object.assign(new Error(`${code}: ${value}`), { code }); };
 const encodeWikilinkTarget = value => value.replace(/[%[\]|]/g, encodeURIComponent);
 
-export function normalizeResearchMapStepLinks(map, { required = false } = {}) {
+export function normalizeResearchMapStepLinks(map, { required = false, sourceLanguage } = {}) {
   if (!map || typeof map !== 'object' || Array.isArray(map)) fail('RF_CANVAS_STEP_LINK_INVALID', 'map');
   if (!Object.hasOwn(map, 'step_links') && !required) return undefined;
   const links = map.step_links;
   if (!Array.isArray(links) || !Array.isArray(map.steps)) fail('RF_CANVAS_STEP_LINK_INVALID', 'step_links');
   const ids = new Set(map.steps.map(step => step?.id));
   const known = new Set();
+  const languages = sourceLanguage ? [sourceLanguage] : ['en', 'zh-CN'];
   return links.map(link => {
     const { from_step_id, to_step_id, label } = link ?? {};
     if (typeof from_step_id !== 'string' || typeof to_step_id !== 'string' || from_step_id === to_step_id
       || !ids.has(from_step_id) || !ids.has(to_step_id)
-      || !['en', 'zh-CN'].every(language => typeof label?.[language] === 'string' && label[language].trim()
+      || !languages.every(language => typeof label?.[language] === 'string' && label[language].trim()
         && !/[\x00-\x1f\x7f]/.test(label[language]))) {
       fail('RF_CANVAS_STEP_LINK_INVALID', `${from_step_id} → ${to_step_id}`);
     }
-    const labels = { en: label.en.trim(), 'zh-CN': label['zh-CN'].trim() };
+    const labels = Object.fromEntries(languages.map(language => [language, label[language].trim()]));
     const identity = JSON.stringify([from_step_id, to_step_id, labels]);
     if (known.has(identity)) fail('RF_CANVAS_STEP_LINK_INVALID', `${from_step_id} → ${to_step_id}`);
     known.add(identity);

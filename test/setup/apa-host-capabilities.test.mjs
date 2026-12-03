@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { inspectApaConfig, loadHostProfile } from '../../scripts/lib/apa-config.mjs';
 import { resolveHostContinuation } from '../../scripts/lib/apa-host-capabilities.mjs';
+import { buildHostDispatchArguments, hostDispatchArgumentsMatch } from '../../scripts/apa-model-policy.mjs';
 
 const temporary = t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'apa-host-check-'));
@@ -54,6 +55,30 @@ test('continuation requires evidence for the same live host and binds only the o
   report.capabilities.task_continuation.status = 'unsupported';
   assert.equal(resolveHostContinuation(report, options).status, 'unsupported');
   assert.deepEqual(fs.readdirSync(repoRoot), []);
+});
+
+test('same-tool continuation uses the observed agent and task label from the original parent session', () => {
+  const report = profile();
+  report.dispatch = { ...report.dispatch, tool: 'subagent', model_argument: 'model', task_name_argument: 'description', fixed_arguments: { agent: 'general' } };
+  const model = { model: 'provider/model#high' };
+  const original = buildHostDispatchArguments(report.dispatch, { taskName: 'methods', message: 'instruction-path', model });
+  assert.deepEqual(original, { agent: 'general', description: 'methods', prompt: 'instruction-path', model: model.model });
+  assert.equal(hostDispatchArgumentsMatch(report.dispatch, { ...original, agent: 'explore' }, model), false);
+  assert.throws(() => buildHostDispatchArguments({ ...report.dispatch, fixed_arguments: { prompt: 'collision' } },
+    { taskName: 'methods', message: 'instruction-path', model }), /prompt/);
+
+  report.tool_requirements = { continuation: { tool: 'subagent', required_arguments: ['agent', 'description', 'prompt', 'sessionID'], reference: 'tool schema' } };
+  report.capabilities = { task_continuation: { ...finding(), scope: 'current-session', continuation: {
+    tool: 'subagent', handle_argument: 'sessionID', instruction_argument: 'prompt', same_context: true,
+    original_host_accessible: true, requires_same_parent_session: true,
+    from_dispatch_arguments: { agent: 'agent', description: 'description' },
+  } } };
+  const options = { hostName: report.host, handle: 'child', message: 'continue', originalDispatchArguments: original,
+    originalParentSessionId: 'parent', currentParentSessionId: 'parent' };
+  assert.deepEqual(resolveHostContinuation(report, options).arguments, { sessionID: 'child', prompt: 'continue', agent: 'general', description: 'methods' });
+  assert.equal(resolveHostContinuation(report, { ...options, currentParentSessionId: 'other' }).status, 'blocked');
+  delete report.capabilities.task_continuation.continuation.from_dispatch_arguments;
+  assert.deepEqual(resolveHostContinuation(report, options).missing_arguments, ['agent', 'description']);
 });
 
 test('continuation capability is a validated optional host report, not a saved configuration choice', t => {

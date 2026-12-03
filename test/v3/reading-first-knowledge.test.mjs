@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { applyReadingFirstKnowledgeContent, assertSharedKnowledgeApplicationMirror, bindPublishedKnowledgeReferences, collectSharedKnowledgeApplications, draftReadingFirstKnowledgeComparisons, matchReadingFirstKnowledgeIdentity,
+import { applyReadingFirstKnowledgeContent, assertSharedKnowledgeApplicationMirror, bindPublishedKnowledgeReferences, collectSharedKnowledgeApplications, draftReadingFirstKnowledgeComparisons, knowledgeFilename, matchReadingFirstKnowledgeIdentity,
   registeredKnowledgeReference, renderSharedKnowledge } from '../../scripts/v3/reading-first-knowledge.mjs';
 import { reviewedReadingFirstFixture } from './helpers/reading-first-publication-source-fixtures.mjs';
 
@@ -308,4 +308,24 @@ test('does not infer a target if two prior papers have the same visible identity
   const { applications } = render(links, { prior: [prior, other] });
   assert.equal(applications[0].targets['zh-CN'], 'Wiki/sources/Bray.zh-CN.md');
   assert.equal(applications[1].targets['zh-CN'], 'Wiki/sources/Bray.zh-CN.md');
+});
+
+test('derives a path-safe file name while the displayed title keeps its punctuation', () => {
+  assert.equal(knowledgeFilename('谷氨酸脱氢酶 1（GDH1/GLUD1）'), '谷氨酸脱氢酶 1（GDH1–GLUD1）');
+  assert.equal(knowledgeFilename('α-酮戊二酸作为 Fe(II)/2-酮戊二酸双加氧酶的共底物'), 'α-酮戊二酸作为 Fe(II)–2-酮戊二酸双加氧酶的共底物');
+  assert.equal(knowledgeFilename('  . '), '');
+  const titled = { ...item, id: 'gdh1', canonical_key: 'method:gdh1', title: { 'zh-CN': '谷氨酸脱氢酶 1（GDH1/GLUD1）', en: 'Glutamate dehydrogenase 1 (GDH1/GLUD1)' } };
+  const options = { knowledgeRegistry: [], paperTargets: currentTargets, paperId: 'new', paperTitle: 'New paper', vaultPath: value => value, href };
+  const { note } = renderSharedKnowledge({ ...options, item: titled });
+  assert.match(note.path, /^Wiki\/methods\/谷氨酸脱氢酶 1（GDH1–GLUD1）--[0-9a-f]{12}\.md$/);
+  assert.ok(note.content.includes('GDH1/GLUD1'), 'the visible heading keeps the original title');
+  const twin = renderSharedKnowledge({ ...options, item: { ...titled, id: 'gdh1-twin' } }).note.path;
+  assert.notEqual(twin, note.path, 'two rewritten titles never share one path');
+});
+
+test('still rejects a title that leaves nothing usable as a file name', () => {
+  assert.throws(() => renderSharedKnowledge({
+    item: { ...item, title: { 'zh-CN': '  . ', en: 'dots' } }, knowledgeRegistry: [], paperTargets: currentTargets,
+    paperId: 'new', paperTitle: 'New paper', vaultPath: value => value, href,
+  }), /RF_OBSIDIAN_KNOWLEDGE_INVALID/);
 });

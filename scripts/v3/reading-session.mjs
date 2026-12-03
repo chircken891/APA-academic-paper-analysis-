@@ -3,9 +3,10 @@ import { statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { inspectApaConfig, checkHostProfile, evaluateReadingPreflight } from '../lib/apa-config.mjs';
-import { prepareConfiguredReading, getConfiguredReadingDispatchArguments, materializeConfiguredReadingCandidate, DEFAULT_CONFIGURED_INSTRUCTION_PROFILE } from './configured-reading.mjs';
-import { resolveHostContinuation } from '../lib/apa-host-capabilities.mjs';
+import { inspectApaConfig, checkHostProfile, evaluateReadingPreflight, resolveApaConfig } from '../lib/apa-config.mjs';
+import { CODEX_HOST_DISPATCH, createConfiguredApaRoleModelPolicy, validateApaRoleModelPolicy, validHostDispatch, OPENCODE_GO_BACKEND, validExternalApiBudget } from '../apa-model-policy.mjs';
+import { prepareConfiguredReading, configuredScienceVisualAssignment, getConfiguredReadingDispatchArguments, materializeConfiguredReadingCandidate, DEFAULT_CONFIGURED_INSTRUCTION_PROFILE } from './configured-reading.mjs';
+import { continuationParentSessionCode, resolveHostContinuation } from '../lib/apa-host-capabilities.mjs';
 import { buildReadingActionSummary } from './reading-action-summary.mjs';
 import { readBatchRun, writeBatchCheckpoint } from './reading-batch-summary.mjs';
 import { readCommittedReadingFirstKnowledgeRegistry } from './reading-first-knowledge-registry.mjs';
@@ -18,7 +19,7 @@ import { getScienceBudgetSummary, getSciencePendingContinuations, getScienceCont
 import { assertReadingBindingCurrent, getReadingBudgetSummary, getReadingPendingContinuations, reserveReadingContinuation, markReadingContinuationDispatched, recordReadingContinuationReceipt } from './reading-first-runtime.mjs';
 import { buildReadingSessionTasks } from './reading-session-tasks.mjs';
 import { resolveReadingSessionContinuation } from './reading-session-continuation.mjs';
-import { ingestObservedRunStep } from './phase21-runner.mjs';
+import { ingestObservedRunStep, isExternalResultsEnrichment } from './phase21-runner.mjs';
 import { compactionEnabled } from './reading-compaction.mjs';
 import { validateHostReceiptEvidence, normalizeHostReceipt } from './reading-host-evidence.mjs';
 import { inspectReadingRuntime, validateRuntimeRepairApproval, validateHistoricalRuntimeRepairApproval, validateRuntimeRebindApproval, describeReadingRuntimeChanges } from './reading-runtime-binding.mjs';
@@ -28,7 +29,7 @@ import { prepareReadingSessionExecution, readReadingSessionExecution, retryReadi
 import { createOwnedArtifactBroker, commitOwnedArtifact, readOwnedArtifact } from './owned-artifact-store.mjs';
 import { recoverReadingFirstRejectedEditor, authorizeReadingFirstContinuation, inspectReadingFirstContinuation, annotateReadingFirstReviewScope, inspectReadingFirstSavedCandidate, registerReadingFirstUserRevision, finalizeReadingFirstUserRevision, retainReviewedReadingFirstCandidate, recordReadingFirstKnowledgeIdentityResolution, recordReadingFirstRendererKnowledgeRepair, recordReadingFirstResourceRepair, getReadingFirstRenderedResources } from './reading-first-runtime.mjs';
 import { createScienceController, restoreScienceController, getScienceState, prepareScienceRequests, getScienceRequest, recordScienceDispatchIntent, recordScienceHostObservation, acceptScienceResult, createScienceHandoff, getScienceCompactionReminder } from './science-controller.mjs';
-import { fingerprintReadingFirst, restoreReadingFirstRuntime, snapshotReadingFirstRuntime, getReadingFirstPendingRequests, getReadingFirstState, recordReadingFirstRequestEvent, getReadingFirstRequestEvents, acceptReadingFirstResult, createReadingFirstEnrichmentRequests, createReadingFirstDraftRequests, createReadingFirstPresentationRequest, createReadingFirstReviewRequest, createReadingFirstRevisionRequests, validateReadingFirstRenderRepair, getReadingCompactionReminder, captureReadingFirstPublicationSource } from './reading-first-runtime.mjs';
+import { fingerprintReadingFirst, restoreReadingFirstRuntime, snapshotReadingFirstRuntime, getReadingFirstPendingRequests, getReadingFirstState, recordReadingFirstRequestEvent, getReadingFirstRequestEvents, acceptReadingFirstResult, createReadingFirstEnrichmentRequests, createReadingFirstDraftRequests, createReadingFirstPresentationRequest, createReadingFirstReviewRequest, createReadingFirstRevisionRequests, validateReadingFirstRenderRepair, getReadingCompactionReminder, captureReadingFirstPublicationSource, inspectReadingFirstHostTransfer, setReadingFirstHostTransfer } from './reading-first-runtime.mjs';
 
 const sessions = new WeakMap();
 const delegatedSessions = new WeakMap();
@@ -130,6 +131,21 @@ async function runtimeCheckpointBasis(state) {
 const runtimeCheckpoint = async state => fingerprintReadingFirst(await runtimeCheckpointBasis(state));
 const sessionBindings = (brokerConfig, runId, actorId) => brokerConfig.authorized_bindings.filter(row => row.run_id === runId && row.actor_id === actorId && row.role === 'control' && /^control\/session-state-\d+\.json$/.test(row.artifact_path)).map(row => ({ artifact_id: `session-state-${row.revision}`, artifact_path: row.artifact_path, revision: row.revision, owner_actor_id: actorId, role: 'control' })).sort((a, b) => Number(a.revision) - Number(b.revision));
 const sha256 = /^sha256:[a-f0-9]{64}$/;
+const validCodexTransferHost = host => host?.name === 'codex' && validHostDispatch(host.dispatch)
+  && Object.entries(CODEX_HOST_DISPATCH).every(([key, value]) => same(host.dispatch[key], value));
+const validHostTransferAuthorization = value => value && Object.keys(value).sort().join() === 'authorization_id,checkpoint_fingerprint,user_reply'
+  && text(value.authorization_id) && text(value.user_reply) && sha256.test(value.checkpoint_fingerprint);
+
+async function verifySavedHostTransfer(state, transfer) {
+  const binding = state.prepared.runControl.reading_first_binding;
+  if (!validHostTransferAuthorization(transfer?.authorization) || binding.host?.name !== 'dsh'
+    || !validCodexTransferHost(transfer.host) || !validateApaRoleModelPolicy(transfer.role_model_policy) || !transfer.role_model_policy.roles
+    || !sha256.test(transfer.config_fingerprint ?? '')) fail('READING_SESSION_HOST_TRANSFER_INVALID');
+  const task = state.checkpoints.find(row => row.artifact_id === transfer.source_checkpoint?.artifact_id);
+  const saved = task && await existingControl(state, task);
+  if (!saved || saved.receipt.sha256 !== transfer.source_checkpoint.sha256
+    || JSON.parse(saved.bytes).checkpoint_fingerprint !== transfer.authorization.checkpoint_fingerprint) fail('READING_SESSION_HOST_TRANSFER_CHECKPOINT_INVALID');
+}
 
 async function savedApprovalCheckpoint(state, item, path) {
   const basis = item.runtime_checkpoint;
@@ -169,6 +185,8 @@ async function readControllerSessionMetadata(state, pendingCheckpoint) {
     if (value?.schema_version !== 'reading-session-state-2.2' || value.run_id !== runId || !Array.isArray(value.approvals)
       || value.approvals.length < previousApprovals.length || value.approvals.length > previousApprovals.length + 1
       || previousApprovals.some((item, index) => !same(item, value.approvals[index]))) fail('READING_SESSION_METADATA_CONFLICT', { path });
+    if (latest?.host_transfer && (!value.host_transfer || !same(latest.host_transfer, value.host_transfer))) fail('READING_SESSION_METADATA_CONFLICT', { path });
+    if (value.host_transfer && !latest?.host_transfer) await verifySavedHostTransfer(state, value.host_transfer);
     const item = value.approvals[previousApprovals.length];
     if (value.approvals.length > previousApprovals.length) {
       if (!item?.previous || !item.current || !item.approval || !same(item.previous, manifest)
@@ -197,6 +215,7 @@ async function readSessionMetadata(state) {
   state.renderOptions = latest?.render_options === undefined ? undefined : clone(latest.render_options);
   state.rendererRepairReady = latest?.renderer_repair_ready === true;
   state.translationStop = clone(latest?.translation_stop ?? null);
+  state.hostTransfer = clone(latest?.host_transfer ?? null);
 }
 
 /** Read owned runtime approvals without resuming a session or changing its active reference. */
@@ -254,7 +273,8 @@ async function refreshSessionResources(state) {
 }
 function sessionMetadata(state, approvals = state.approvals) {
   return { schema_version: 'reading-session-state-2.2', run_id: state.prepared.runControl.run_id, approvals: clone(approvals),
-    ...(state.renderOptions !== undefined ? { render_options: clone(state.renderOptions) } : {}), renderer_repair_ready: state.rendererRepairReady === true, ...(state.translationStop ? { translation_stop: clone(state.translationStop) } : {}) };
+    ...(state.renderOptions !== undefined ? { render_options: clone(state.renderOptions) } : {}), renderer_repair_ready: state.rendererRepairReady === true, ...(state.translationStop ? { translation_stop: clone(state.translationStop) } : {}),
+    ...(state.hostTransfer ? { host_transfer: clone(state.hostTransfer) } : {}) };
 }
 
 async function saveSessionMetadata(state, value = sessionMetadata(state)) {
@@ -273,12 +293,17 @@ function compactionPause(state, reminder) {
   state.remindedBoundaries.add(reminder.boundary_id);
   return { action: 'await-user', kind: 'compaction-reminder', ...reminder };
 }
-function evaluateSessionPreflight(state) {
+function evaluateSessionPreflight(state, additionalVisualRoles = []) {
   const inspection = clone(state.frozenInspection);
-  const frozenPolicy = state.prepared.runControl.reading_first_binding.role_model_policy;
-  const host = state.prepared.runControl.reading_first_binding.host;
+  const binding = state.prepared.runControl.reading_first_binding;
+  const frozenPolicy = state.hostTransfer?.role_model_policy ?? binding.role_model_policy;
+  const host = state.hostTransfer?.host ?? binding.host;
+  if (state.hostTransfer) inspection.config.host = clone(host);
   if (!host || host.dispatch.model_argument !== null) {
-    const asChoice = role => ({ mode: 'explicit', ...frozenPolicy.roles[role] });
+    const asChoice = role => {
+      const { external_api, ...model } = frozenPolicy.roles[role];
+      return external_api ? { mode: 'external-api', ...model, ...external_api } : { mode: 'explicit', ...model };
+    };
     inspection.config.models = { science: asChoice('evidence'), overrides: Object.fromEntries(['methods', 'results', 'interpretation', 'scientific-reading', 'integration'].map(role => [role, asChoice(role)])), roles: Object.fromEntries(['english-writer', 'chinese-writer', 'translation', 'reading-editor', 'independent-verifier'].map(role => [role, asChoice(role)])) };
   }
   inspection.dependencies = inspection.dependencies.map(item => {
@@ -288,9 +313,37 @@ function evaluateSessionPreflight(state) {
     } catch (error) { return { ...item, status: error.code === 'ENOENT' ? 'missing' : 'unavailable' }; }
   });
   if (state.hostProfile) inspection.host_check = checkHostProfile(inspection.config, state.hostProfile);
-  const result = evaluateReadingPreflight({ inspection, hostProfile: state.hostProfile, evidence: state.evidence, instructionProfile: state.prepared.runControl.reading_first_binding.configured_setup?.instruction_profile });
-  const observed = state.hostProfile?.session, frozen = state.prepared.runControl.reading_first_binding.role_model_policy.main_session;
-  const inherited = state.prepared.runControl.reading_first_binding.host?.dispatch.model_argument === null;
+  const externalVisualRoles = [...additionalVisualRoles], invalidVisualAssignments = [];
+  for (const role of ['evidence', 'methods']) {
+    if (!frozenPolicy.roles[role].external_api) continue;
+    try {
+      if (configuredScienceVisualAssignment(state.prepared, state.sciencePayloads?.[role]?.external_api_visual_source_ids)) externalVisualRoles.push(role);
+    } catch (error) {
+      invalidVisualAssignments.push({ id: `external_api_visual_sources:${role}`, status: 'blocked', reason: error.message });
+    }
+  }
+  const result = evaluateReadingPreflight({ inspection, hostProfile: state.hostProfile, evidence: state.evidence, instructionProfile: binding.configured_setup?.instruction_profile, sourceLanguage: binding.source_language, externalVisualRoles });
+  if (invalidVisualAssignments.length) {
+    result.status = 'blocked';
+    result.checks.push(...invalidVisualAssignments);
+    result.reasons.push(...invalidVisualAssignments.map(check => `${check.id}: ${check.reason}`));
+  }
+  const rolesInUse = Object.entries(frozenPolicy.roles).filter(([role, route]) => route.external_api
+    && role !== (binding.source_language === 'en' ? 'chinese-writer' : 'english-writer')
+    && (role !== 'reading-editor' || binding.presentation_mode === 'reading-editor'));
+  const externalBudget = binding.configured_setup?.external_api_authorization;
+  if (rolesInUse.length && (!validExternalApiBudget(externalBudget) || !rolesInUse.every(([role]) => externalBudget.roles.includes(role)))) {
+    result.status = 'blocked';
+    result.checks.push({ id: 'external_api_authorization', status: 'blocked', reason: 'Material egress and API request and output-token limits require run authorization.' });
+    result.reasons.push('external_api_authorization: material egress and API budget required');
+  }
+  if (frozenPolicy.roles.evidence.external_api && !state.sciencePayloads?.evidence?.external_api_parser_files?.length) {
+    result.status = 'blocked';
+    result.checks.push({ id: 'external_api_parser_text', status: 'blocked', reason: 'Evidence needs approved parser text paths in sciencePayloads.evidence.external_api_parser_files.' });
+    result.reasons.push('external_api_parser_text: assigned Evidence parser files required');
+  }
+  const observed = state.hostProfile?.session, frozen = frozenPolicy.main_session;
+  const inherited = host?.dispatch.model_argument === null;
   const mustMatch = state.needsInitialSessionMatch || inherited;
   const available = state.hostProfile?.sources?.session && state.hostProfile.sources.session !== 'unavailable' && text(observed?.model);
   const status = !mustMatch ? 'pass' : !available ? 'unknown' : observed.model === frozen.model && (observed.reasoning_effort ?? null) === (frozen.reasoning_effort ?? null) ? 'pass' : 'blocked';
@@ -427,7 +480,7 @@ async function createSession(options, execution) {
   const { instructionProfile = DEFAULT_CONFIGURED_INSTRUCTION_PROFILE } = options;
   const tasks = buildReadingSessionTasks({ runId, scientificInput, sourceLanguage, instructionProfile, checkpointCount: maxControlCheckpoints, controllerActorId: options.controllerActorId, taskOverrides: options.taskOverrides, scienceTaskOverrides: options.scienceTaskOverrides, includeRepairs: options.includeRepairs === true, presentationMode, enrichmentPolicy: options.enrichmentPolicy }, continuation?.context);
   const sourceMatchMetadata = await readRegisteredSourceMatchMetadata({ vaultRoot: repoRoot });
-  const prepared = prepareConfiguredReading({ repoRoot, runId, scientificInput, sourceMatchMetadata, sourceLanguage, instructionProfile, authorizationId, maxCalls, maxTotalCalls, priorCalls: 6, sessionContext, hostProfile, taskBindings: tasks.taskBindings, controllerActorId: options.controllerActorId, ...(options.enrichmentPolicy !== undefined ? { enrichmentPolicy: options.enrichmentPolicy, enrichmentSessionProfile: 'reading-session-enrichment-1.0' } : {}) }, execution?.manifest, continuation?.context);
+  const prepared = prepareConfiguredReading({ repoRoot, runId, scientificInput, sourceMatchMetadata, sourceLanguage, instructionProfile, authorizationId, maxCalls, maxTotalCalls, priorCalls: 6, sessionContext, hostProfile, taskBindings: tasks.taskBindings, controllerActorId: options.controllerActorId, externalApiAuthorization: options.externalApiAuthorization, ...(options.enrichmentPolicy !== undefined ? { enrichmentPolicy: options.enrichmentPolicy, enrichmentSessionProfile: 'reading-session-enrichment-1.0' } : {}) }, execution?.manifest, continuation?.context);
   const configBytes = await readFile(join(repoRoot, 'config', 'apa.local.json'));
   if (createHash('sha256').update(configBytes).digest('hex') !== prepared.configurationFingerprint || !same(JSON.parse(configBytes), inspection.config)) fail('READING_SESSION_CONFIG_CHANGED');
   const actor = prepared.runControl.reading_first_binding.controller_actor_id;
@@ -545,6 +598,10 @@ async function resumeSession({ runRoot, readOnly }, execution) {
     }
   }
   if (state.reading) await refreshSessionResources(state);
+  if (state.hostTransfer) {
+    if (!state.reading) fail('READING_SESSION_HOST_TRANSFER_INVALID');
+    setReadingFirstHostTransfer(state.reading, state.hostTransfer);
+  }
   state.resumed = true;
   return wrap(state);
 }
@@ -588,6 +645,24 @@ function actionForScience(state, role) {
 }
 
 const pendingContinuations = state => state.reading ? getReadingPendingContinuations({ controller: state.reading }) : getSciencePendingContinuations({ controller: state.science });
+function initialReadingBoundary(binding, current, request) {
+  if (request.language === binding.source_language && !request.task.task_id.endsWith('-r2')) return 'before-writer';
+  if (request.task.role === 'independent-verifier' && (compactionEnabled(binding)
+    ? request.task.task_id === binding.task_bindings.review.task_id : current.review_rounds === 0)) return 'before-review';
+  return null;
+}
+
+// A reminder presented for Writer or Verifier already has a saved request without a dispatch intent.
+function savedCompactionBoundary(state) {
+  const binding = state.prepared.runControl.reading_first_binding;
+  if (state.poisoned || state.runtimeRestartRequired || !state.science || state.translationStop
+    || !compactionEnabled(binding) || pendingContinuations(state).length) return null;
+  if (!state.reading) return getScienceCompactionReminder({ controller: state.science })?.boundary_id;
+  if (state.nextCheckpoint >= state.checkpoints.length - 3) return null;
+  const [request] = getReadingFirstPendingRequests(state.reading);
+  if (!request || getReadingFirstRequestEvents({ controller: state.reading, request }).intent) return null;
+  return initialReadingBoundary(binding, getReadingFirstState(state.reading), request);
+}
 const continuationRow = (state, executionId) => state.reading
   ? snapshotReadingFirstRuntime(state.reading).state.executionLedger?.find(row => row.execution_id === executionId && row.kind === 'continuation') ?? null
   : getScienceContinuation({ controller: state.science, executionId });
@@ -634,12 +709,21 @@ async function saveBatchProgress(state, action = {}, summary, snapshot) {
 }
 
 /** Compute the next action and a bounded projection for routine Controller replies. */
-export async function nextReadingAction(session) {
+export async function nextReadingAction(session, { ackCompactionBoundary, runtimeEvent } = {}) {
   const delegated = delegatedSessions.get(session);
-  if (delegated) return delegated.api.nextReadingAction(session);
+  if (delegated) return delegated.api.nextReadingAction(session, { ackCompactionBoundary, runtimeEvent });
   const state = stateOf(session);
   return sessionQueue(state, () => withSessionConsumer(state, async () => {
     readOnlySessionSources(state)?.forEach(assertReadingSourceUnchanged);
+    if (ackCompactionBoundary !== undefined) {
+      if (typeof ackCompactionBoundary !== 'string' || savedCompactionBoundary(state) !== ackCompactionBoundary) fail('READING_CLI_COMPACTION_ACK_MISMATCH');
+      if (runtimeEvent !== undefined) {
+        if (runtimeEvent?.kind !== 'runtime-evidence') fail('READING_CLI_RUNTIME_INPUT_INVALID');
+        await recordSessionEvent(session, runtimeEvent);
+      }
+      state.remindedBoundaries ??= new Set();
+      state.remindedBoundaries.add(ackCompactionBoundary);
+    }
     const action = await nextSessionAction(session);
     if (!state.science || action.kind === 'runtime-drift' || action.code === 'READING_SESSION_RUNTIME_RESTART_REQUIRED') {
       await saveBatchProgress(state, action);
@@ -684,6 +768,11 @@ async function nextSessionAction(session) {
   if (continuation) {
     const stage = state.reading ? 'reading' : 'science';
     if (continuation.status !== 'prepared') return { action: 'reconcile', kind: 'continuation', stage, execution_id: continuation.execution_id, action_id: continuation.action_id, code: 'HOST_CONTINUATION_OUTCOME_UNKNOWN' };
+    const parentSessionId = continuation.context?.parent_session_id;
+    if (parentSessionId !== undefined) {
+      const code = continuationParentSessionCode(parentSessionId, state.evidence.current_host?.session_id);
+      if (code) return { action: 'provide-input', kind: 'host-continuation', stage, execution_id: continuation.execution_id, action_id: continuation.action_id, code };
+    }
     if (state.reading) {
       if (state.nextCheckpoint >= state.checkpoints.length - 2) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
       markReadingContinuationDispatched({ controller: state.reading, executionId: continuation.execution_id });
@@ -808,27 +897,24 @@ async function nextSessionAction(session) {
     }
     if (!events.host_observation || events.host_observation.payload?.status === 'outcome_unknown') return { action: 'reconcile', stage: 'reading', action_id: request.emittedStep.action_id, code: 'HOST_OBSERVATION_OUTCOME_UNKNOWN' };
     const observed = ingestObservedRunStep({ packet: request.packet, emittedStep: request.emittedStep, run: { run_id: state.prepared.runControl.run_id }, observation: events.host_observation.payload });
-    const host = state.prepared.runControl.reading_first_binding.host;
-    const handle = host && !host.dispatch.result_handle ? null : observed.agent_id;
+    const scope = request.packet.host_action_scope;
+    const handle = scope.dispatch && !scope.dispatch.result_handle ? null : observed.agent_id;
     return handle ? { action: 'wait', stage: 'reading', action_id: request.emittedStep.action_id, host_handle: handle } : { action: 'reconcile', stage: 'reading', action_id: request.emittedStep.action_id, code: 'HOST_HANDLE_UNKNOWN' };
   }
   // Reserve the intent, initial host return, result event and terminal snapshot.
   if (state.nextCheckpoint >= state.checkpoints.length - 3) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
-  const firstWriter = request.language === state.prepared.runControl.reading_first_binding.source_language && !request.task.task_id.endsWith('-r2');
-  const firstReview = request.task.role === 'independent-verifier'
-    && (compactionEnabled(state.prepared.runControl.reading_first_binding)
-      ? request.task.task_id === state.prepared.runControl.reading_first_binding.task_bindings.review.task_id : current.review_rounds === 0);
-  if (firstReview && !state.presentation && state.reviewedPresentation) {
+  const boundaryId = initialReadingBoundary(state.prepared.runControl.reading_first_binding, current, request);
+  if (boundaryId === 'before-review' && !state.presentation && state.reviewedPresentation) {
     if (!state.resources || !state.renderOptions) return { action: 'provide-input', kind: 'render-assets' };
     const restored = await materializeConfiguredReadingCandidate({ prepared: state.prepared, controller: state.reading, handoff: state.handoff, resources: state.resources, ...state.renderOptions, candidateRevision: current.candidate_revision, reuseExisting: true });
     if (restored.candidate.presentation_fingerprint !== (current.candidate_fingerprint ?? state.reviewedPresentation.presentation_fingerprint)) fail('READING_SESSION_REVIEWED_CANDIDATE_CHANGED');
     state.presentation = restored.candidate;
   }
-  if (firstWriter || firstReview) {
-    const pause = compactionPause(state, getReadingCompactionReminder({ controller: state.reading, boundaryId: firstReview ? 'before-review' : 'before-writer', checkpointReceipt: state.checkpointReceipt, ...(firstReview ? { presentation: state.presentation } : {}) }));
+  if (boundaryId) {
+    const pause = compactionPause(state, getReadingCompactionReminder({ controller: state.reading, boundaryId, checkpointReceipt: state.checkpointReceipt, ...(boundaryId === 'before-review' ? { presentation: state.presentation } : {}) }));
     if (pause) return pause;
   }
-  const args = getConfiguredReadingDispatchArguments({ prepared: state.prepared, request });
+  const args = getConfiguredReadingDispatchArguments({ prepared: state.prepared, request, hostTransfer: state.hostTransfer });
   const intent = { action_id: request.emittedStep.action_id, host_action: request.emittedStep.action, arguments: args };
   recordReadingFirstRequestEvent({ controller: state.reading, request, eventKey: 'intent', payload: intent });
   await saveReading(state);
@@ -854,9 +940,12 @@ async function continuationIntent(state, event) {
     if (!same(existing.context?.continuation_request, requestIdentity)) fail('READING_SESSION_CONTINUATION_CONFLICT');
     return { recorded: true, execution_id: existing.execution_id, status: existing.status };
   }
-  let handle, taskId, role, entry, progress, translationDecision, scopeOutput;
+  const continuation = state.hostProfile?.capabilities?.task_continuation?.continuation;
+  const requiresParentSession = continuation?.requires_same_parent_session === true;
+  let handle, taskId, role, entry, progress, translationDecision, scopeOutput, originalDispatchArguments, originalParentSessionId;
   if (state.reading) {
     entry = snapshotReadingFirstRuntime(state.reading).state.request_entries.find(row => row.request.emittedStep.action_id === event.action_id);
+    if (entry?.request.emittedStep.port === OPENCODE_GO_BACKEND) fail('READING_EXTERNAL_API_LOCAL_RECOVERY_REQUIRED');
     const current=getReadingFirstState(state.reading);
     if (current.status==='review_unroutable' && entry?.consumed && entry.request.task.role==='independent-verifier') scopeOutput='native/'+entry.request.task.task_id+'-scope.json';
     if (!entry || (entry.consumed && !scopeOutput) || !entry.events?.host_observation
@@ -864,10 +953,19 @@ async function continuationIntent(state, event) {
     const observed = ingestObservedRunStep({ packet: entry.request.packet, emittedStep: entry.request.emittedStep,
       run: { run_id: state.prepared.runControl.run_id }, observation: entry.events.host_observation.payload });
     handle = observed.agent_id; taskId = entry.request.task.task_id;
+    originalDispatchArguments = observed.tool_call?.arguments;
+    originalParentSessionId = entry.events.host_observation.payload.parent_session_id;
   } else {
     const found = Object.entries(getScienceState(state.science).roles).find(([, item]) => item.action_id === event.action_id);
     if (!found || found[1].status !== 'observed') fail('READING_SESSION_CONTINUATION_INVALID');
+    if (actionForScience(state, found[0]).request.emittedStep.port === OPENCODE_GO_BACKEND) fail('READING_EXTERNAL_API_LOCAL_RECOVERY_REQUIRED');
     role = found[0]; handle = found[1].agent_id;
+    if (continuation?.from_dispatch_arguments || requiresParentSession) {
+      const original = getScienceRequest({ controller: state.science, role });
+      const observed = original.observations.findLast(row => row.validated?.status === 'observed' && row.validated.agent_id === handle);
+      originalDispatchArguments = observed?.validated.tool_call?.arguments ?? original.intent?.arguments;
+      originalParentSessionId = observed?.raw?.parent_session_id;
+    }
   }
   const editorRecovery = entry?.events?.host_observation?.payload?.editor_dispatch_recovery;
   let message = event.message;
@@ -903,12 +1001,19 @@ async function continuationIntent(state, event) {
     message += '\nRead the original frozen input references from ' + entry.request.instruction_file.path
       + '. Preserve every completed translation fragment. Translate only the following remaining IDs, then finalize and validate the complete original output JSON.\n'
       + JSON.stringify({ remaining_sections: progress.remaining_sections, remaining_knowledge: progress.remaining_knowledge,
+        ...(progress.remaining_presentation_text === undefined ? {} : { remaining_presentation_text: progress.remaining_presentation_text }),
         progress_path: join(state.prepared.paths.runRoot, entry.request.task.progress_path), source_fingerprint: progress.source_fingerprint });
   }
-  const host = resolveHostContinuation(state.hostProfile, { hostName: binding.host?.name ?? state.hostProfile?.host, handle, message });
-  if (host.status !== 'detected') return { action: 'provide-input', kind: 'host-continuation', code: host.code };
+  const transfer = entry?.request.packet.backend.configuration.host_transfer_authorization_id;
+  const hostName = transfer ? state.hostTransfer?.host.name : binding.host?.name;
+  const host = resolveHostContinuation(state.hostProfile, { hostName: hostName ?? state.hostProfile?.host, handle, message,
+    originalDispatchArguments, originalParentSessionId, currentParentSessionId: state.evidence.current_host?.session_id });
+  if (host.status !== 'detected') return { action: 'provide-input', kind: 'host-continuation', code: host.code,
+    ...(host.missing_arguments ? { missing_arguments: host.missing_arguments } : {}), ...(host.reason ? { reason: host.reason } : {}) };
   const input = { executionId: event.execution_id, actionId: `${event.action_id}:continuation:${event.execution_id}`, handle, tool: host.host_action,
-    arguments: host.arguments, context: { continuation_request: requestIdentity, host_evidence: host.evidence, ...(scopeOutput ? {review_scope_output:scopeOutput} : {}), ...(progress ? { translation_progress: progress } : {}), ...(translationDecision ? { translation_decision: translationDecision, stop_reason: clone(event.stop_reason ?? { kind: 'unknown' }) } : {}) } };
+    arguments: host.arguments, context: { continuation_request: requestIdentity, host_evidence: host.evidence,
+      ...(requiresParentSession ? { parent_session_id: originalParentSessionId } : {}), ...(scopeOutput ? {review_scope_output:scopeOutput} : {}),
+      ...(progress ? { translation_progress: progress } : {}), ...(translationDecision ? { translation_decision: translationDecision, stop_reason: clone(event.stop_reason ?? { kind: 'unknown' }) } : {}) } };
   let row;
   if (state.reading) {
     if (state.nextCheckpoint >= state.checkpoints.length - 3) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
@@ -936,6 +1041,70 @@ async function continuationReceipt(state, event) {
   return result;
 }
 
+/** Execute or recover the original local executor task after its dispatch intent is durable. */
+export async function executeReadingExternalAction(session, { actionId } = {}) {
+  const delegated = delegatedSessions.get(session);
+  if (delegated) return delegated.api.executeReadingExternalAction(session, { actionId });
+  const state = stateOf(session);
+  return sessionQueue(state, () => withSessionConsumer(state, async () => {
+    if (!text(actionId) || state.readOnly || !state.science || state.preflight.status !== 'pass'
+      || runtimeInspection(state).status !== 'current') fail('READING_EXTERNAL_API_PREFLIGHT_REQUIRED');
+    readOnlySessionSources(state)?.forEach(assertReadingSourceUnchanged);
+    let request, intent, existing;
+    if (state.reading) {
+      const entry = snapshotReadingFirstRuntime(state.reading).state.request_entries.find(item => item.request.emittedStep.action_id === actionId);
+      if (entry?.consumed && entry.events?.terminal && entry.request.emittedStep.port === OPENCODE_GO_BACKEND) {
+        return { status: 'observed', action_id: actionId, result: clone(entry.events.terminal.payload) };
+      }
+      request = findReadingRequest(state, actionId);
+      const events = request && getReadingFirstRequestEvents({ controller: state.reading, request });
+      intent = events?.intent?.payload;
+      existing = events?.host_observation?.payload;
+    } else {
+      const role = Object.entries(getScienceState(state.science).roles).find(([, row]) => row.action_id === actionId)?.[0];
+      const entry = role && actionForScience(state, role);
+      request = entry?.request;
+      intent = entry?.intent;
+      existing = entry?.observations?.at(-1)?.raw;
+    }
+    if (!intent || request?.emittedStep.port !== OPENCODE_GO_BACKEND) fail('READING_EXTERNAL_API_ACTION_INVALID');
+    const args = getConfiguredReadingDispatchArguments({ prepared: state.prepared, request, hostTransfer: state.hostTransfer });
+    const step = request.emittedStep, scope = request.packet.host_action_scope;
+    const configuration = request.packet.backend.configuration;
+    if (configuration.external_visual && state.reading) {
+      const preflight = evaluateSessionPreflight(state, [scope.role]);
+      if (preflight.status !== 'pass') return { status: 'blocked', reason: 'READING_EXTERNAL_API_VISUAL_PREFLIGHT_REQUIRED', action_id: actionId, preflight };
+    }
+    const { executeOpenCodeGoRole } = await import('./opencode-go-executor.mjs');
+    const runRoot = state.prepared.paths.runRoot;
+    const returned = await executeOpenCodeGoRole({ runRoot, repoRoot: runtimeLocation(state).repoRoot, taskId: actionId, role: scope.role,
+      route: { model: args.model, ...(args.reasoning_effort === undefined ? {} : { reasoning_effort: args.reasoning_effort }),
+        external_api: { provider: OPENCODE_GO_BACKEND, credential_env: args.credential_env, ...(args.capabilities ? { capabilities: args.capabilities } : {}) } },
+      translationBinding: configuration.external_translation,
+      resultsAssignment: configuration.external_results,
+      resultsEnrichment: isExternalResultsEnrichment(scope.role, configuration) ? true : undefined,
+      visualAssignment: configuration.external_visual,
+      instruction: request.instruction_file, readPaths: args.read_paths, outputPath: scope.output_path,
+      maxRequests: args.execution.max_requests, maxTokens: args.execution.max_tokens });
+    if (returned.artifact_paths?.length) {
+      await registerReadingRuntimeCleanupFiles({ ...runtimeLocation(state), files: returned.artifact_paths.map(path => ({ path, kind: 'host' })) });
+    }
+    const { status, reason, request_index, http_status, retry_at, transport_failure, transport_error_code, request_timeout_ms } = returned;
+    if (status !== 'observed' && status !== 'outcome_unknown') {
+      return { status, reason, action_id: actionId, request_index, http_status, retry_at };
+    }
+    const observation = { status, action_id: actionId, run_id: step.run_id, input_fingerprint: step.input_fingerprint, port: step.port,
+      tool_call: { name: step.action, arguments: args }, agent_id: status === 'observed' ? returned.agent_id : null,
+      raw_result_text: returned.raw_result_text ?? '', ...(returned.evidence ? { evidence: returned.evidence } : {}) };
+    if (!existing || !same(existing, observation)) await recordSessionEvent(session, { kind: 'host_observation', action_id: actionId, observation });
+    if (status !== 'observed') return { status, reason, action_id: actionId, request_index, http_status,
+      ...(transport_failure ? { transport_failure, request_timeout_ms } : {}), ...(transport_error_code ? { transport_error_code } : {}) };
+    const result = await recordSessionEvent(session, { kind: 'result', action_id: actionId, observation });
+    await saveBatchProgress(state, result);
+    return { status, action_id: actionId, result };
+  }));
+}
+
 /** Record observed host events or explicit runtime inputs without invoking a host tool. */
 export async function recordReadingEvent(session, event = {}) {
   const delegated = delegatedSessions.get(session);
@@ -951,6 +1120,12 @@ export async function recordReadingEvent(session, event = {}) {
   }
   const state = stateOf(session);
   return sessionQueue(state, () => withSessionConsumer(state, async () => {
+    if (['host_observation', 'result', 'host_update'].includes(event.kind)) {
+      const request = state.reading ? findReadingRequest(state, event.action_id)
+        : state.science && Object.entries(getScienceState(state.science).roles).find(([, row]) => row.action_id === event.action_id)?.[0];
+      const port = typeof request === 'string' ? actionForScience(state, request).request.emittedStep.port : request?.emittedStep.port;
+      if (port === OPENCODE_GO_BACKEND) fail('READING_EXTERNAL_API_EXECUTOR_REQUIRED');
+    }
     const result = await recordSessionEvent(session, event);
     const evidence = event.observation?.evidence;
     const path = evidence?.source_reference, hash = evidence?.sha256 ?? evidence?.source_sha256;
@@ -976,6 +1151,44 @@ async function inspectRuntimeRebind(state) {
   const current = previewReadingRuntimeSnapshot({ ...location, codeRoot: previous.source_code_root });
   return { previous_runtime_fingerprint: previous.fingerprint, current_runtime_fingerprint: current.fingerprint,
     checkpoint_fingerprint: await runtimeCheckpoint(state), changed_files: describeReadingRuntimeChanges(previous, current), current_snapshot_hash: current.snapshot_hash };
+}
+
+async function inspectHostTransfer(state) {
+  if (!state.reading) fail('READING_SESSION_HOST_TRANSFER_UNAVAILABLE');
+  if (state.hostTransfer) return { can_transfer: false, reason: 'READING_SESSION_HOST_TRANSFER_ALREADY_RECORDED',
+    authorization: clone(state.hostTransfer.authorization), target_host: state.hostTransfer.host.name };
+  return inspectReadingFirstHostTransfer({ controller: state.reading, checkpointReceipt: state.checkpointReceipt });
+}
+
+async function authorizeHostTransfer(state, { authorization, hostProfile, evidence } = {}) {
+  if (!validHostTransferAuthorization(authorization) || !hostProfile || !evidence) fail('READING_SESSION_HOST_TRANSFER_INVALID');
+  if (state.hostTransfer) {
+    if (!same(authorization, state.hostTransfer.authorization)) fail('READING_SESSION_HOST_TRANSFER_CONFLICT');
+    return { recorded: true, target_host: state.hostTransfer.host.name };
+  }
+  const inspection = await inspectHostTransfer(state);
+  if (!inspection.can_transfer) fail(inspection.reason);
+  if (inspection.checkpoint_fingerprint !== authorization.checkpoint_fingerprint) fail('READING_SESSION_HOST_TRANSFER_CHECKPOINT_INVALID');
+  if (!state.sessionCheckpoints[state.nextSessionCheckpoint]) fail('CONTROL_CHECKPOINT_CAPACITY');
+  const { repoRoot } = runtimeLocation(state);
+  const config = inspectApaConfig({ repoRoot, hostProfile });
+  if (!validCodexTransferHost(config.config.host) || config.host_check?.host !== 'match'
+    || !text(hostProfile.session?.model) || !hostProfile.sources?.session || hostProfile.sources.session === 'unavailable') fail('READING_SESSION_HOST_TRANSFER_TARGET_INVALID');
+  const mainSession = hostProfile.session;
+  const { roles } = resolveApaConfig({ repoRoot, config: config.config, mainSession });
+  const hostTransfer = { authorization: clone(authorization), host: clone(config.config.host),
+    role_model_policy: createConfiguredApaRoleModelPolicy(mainSession, roles), config_fingerprint: 'sha256:' + config.fingerprint,
+    source_checkpoint: { artifact_id: state.checkpointReceipt.artifact_id, sha256: state.checkpointReceipt.sha256 } };
+  const runtimeEvidence = { ...clone(evidence), control_write: state.evidence.control_write };
+  const preflight = evaluateSessionPreflight({ ...state, hostTransfer, hostProfile, evidence: runtimeEvidence });
+  if (preflight.status !== 'pass') fail('READING_SESSION_HOST_TRANSFER_PREFLIGHT_REQUIRED', { preflight });
+  await saveSessionMetadata(state, { ...sessionMetadata(state), host_transfer: hostTransfer });
+  state.hostTransfer = hostTransfer;
+  state.hostProfile = clone(hostProfile);
+  state.evidence = runtimeEvidence;
+  state.preflight = preflight;
+  setReadingFirstHostTransfer(state.reading, hostTransfer);
+  return { recorded: true, target_host: hostTransfer.host.name, checkpoint_fingerprint: inspection.checkpoint_fingerprint };
 }
 
 async function rebindRuntime(state, approval) {
@@ -1039,6 +1252,8 @@ async function recordSessionEvent(session, event = {}) {
   }
   if (event.kind === 'inspect-runtime-rebind') return inspectRuntimeRebind(state);
   if (event.kind === 'rebind') return rebindRuntime(state, event.approval);
+  if (event.kind === 'inspect-host-transfer') return inspectHostTransfer(state);
+  if (event.kind === 'authorize-host-transfer') return authorizeHostTransfer(state, event);
   if (event.kind === 'terminate' || event.kind === 'close-with-limits') return terminateRuntime(state, event);
   if (['host_observation', 'continuation-receipt'].includes(event.kind)) event = { ...event, observation: normalizeHostReceipt(event.observation, { strict: true }) };
   if (['host_update', 'result'].includes(event.kind)) { validateHostReceiptEvidence(event.observation, { strict: true }); if (event.observation?.status === 'outcome_unknown') fail('READING_SESSION_EVENT_OBSERVATION_REQUIRED'); }
@@ -1191,8 +1406,8 @@ async function recordSessionEvent(session, event = {}) {
   }
   if (event.kind === 'host_update') {
     const original = prior.host_observation && ingestObservedRunStep({ packet: request.packet, emittedStep: request.emittedStep, run: { run_id: state.prepared.runControl.run_id }, observation: prior.host_observation.payload });
-    const host = state.prepared.runControl.reading_first_binding.host;
-    if (!original || !original.agent_id || host && !host.dispatch.result_handle || payload?.action_id !== event.action_id || payload?.agent_id !== original.agent_id || typeof payload?.raw_result_text !== 'string' || !text(payload?.tool_call?.name) || !payload?.tool_call?.arguments) fail('READING_SESSION_HOST_UPDATE_INVALID');
+    const dispatch = request.packet.host_action_scope.dispatch;
+    if (!original || !original.agent_id || dispatch && !dispatch.result_handle || payload?.action_id !== event.action_id || payload?.agent_id !== original.agent_id || typeof payload?.raw_result_text !== 'string' || !text(payload?.tool_call?.name) || !payload?.tool_call?.arguments) fail('READING_SESSION_HOST_UPDATE_INVALID');
   }
   if (state.nextCheckpoint >= state.checkpoints.length - (event.kind === 'result' ? 1 : 2)) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
   if (!prior[key] || upgradeUnknown) {

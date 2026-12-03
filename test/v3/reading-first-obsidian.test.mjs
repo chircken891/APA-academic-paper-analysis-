@@ -708,6 +708,18 @@ test('compact rendering preserves partial panel coverage when the supplied chart
   assert.match(zh, /a: \[率图\].*b: \[率图\]/);
 });
 
+test('chart types carrying only a localized panel_label keep their panel prefix', () => {
+  const data = compactInput();
+  const [visual] = data.presentation.visuals;
+  visual.chart_types = [{ ...visual.chart_types[0], panel_label: { en: 'b, d', 'zh-CN': 'b、d' } }];
+
+  const { notes } = renderReadingFirstObsidian(data);
+  const en = notes[0].content.split('\n').find(line => line.startsWith('**Chart type**'));
+  const zh = notes[1].content.split('\n').find(line => line.startsWith('**图型**'));
+  assert.match(en, /b, d: \[Rate plot\]/);
+  assert.match(zh, /b、d: \[率图\]/);
+});
+
 test('reading editor preserves uppercase research-map IDs and their relations in both languages', () => {
   const data = compactInput();
   data.presentation.map.steps[0].id = 'D1';
@@ -814,6 +826,23 @@ test('editor preserves existing strong emphasis without double-wrapping the sele
   assert.doesNotMatch(note, /\*{4}/);
 });
 
+
+test('local destinations preserve Obsidian URI reserved punctuation in both languages', () => {
+  const data = editedInput();
+  data.presentation.bibliography.title = 'Health, CD8+ & lipid';
+  data.presentation.source_pdf = 'Raw/中文, CD8+ & lipid (original).pdf';
+  data.presentation.visuals[0].path = 'Figures/paper/table, CD8+ & lipid (1).png';
+  const result = renderReadingFirstObsidian(data);
+  for (const note of [...result.notes, ...result.supportNotes]) {
+    for (const match of note.content.matchAll(/\]\(([^)\n]+)\)/g)) {
+      if (/^https?:/.test(match[1])) continue;
+      assert.doesNotMatch(match[1], /%(?:2C|2B|26|3A)/i);
+    }
+  }
+  assert.match(result.notes[0].content, /,%20CD8\+%20&%20lipid%20%28original%29\.pdf/);
+  assert.equal(validateReadingFirstPreviewFiles([...result.notes, ...result.supportNotes,
+    ...result.assetPaths.map(path => ({ path, bytes: Buffer.from('resource') }))]).status, 'passed');
+});
 
 test('editor encodes parentheses in visual headings and resource paths without changing displayed titles', () => {
   const data = editedInput();

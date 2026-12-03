@@ -353,18 +353,26 @@ function readResearchMapBytes(root, path) {
 
 /** Read a registered object under a pair-only capability. */
 export function readRegisteredObject(snapshot, path) {
+  return readRegisteredObjects(snapshot, [path])[0];
+}
+
+/** Read a batch with per-object verification and shared commit-pair boundary checks. */
+export function readRegisteredObjects(snapshot, paths) {
   const record = assertRegisteredCommit(snapshot);
-  const object = snapshot.generation.objects.find(row => row.path === path);
-  if (!object || path.startsWith('Wiki/')) fail('P22_REGISTERED_OBJECT_MISSING', { path });
-  const currentMap = object.kind === 'asset' && /\.canvas$/i.test(path)
-    && registeredResearchMapPaths(snapshot.generation, sidecar => readRegular(record.root, sidecar)).has(path);
-  const bytes = currentMap ? readResearchMapBytes(record.root, path) : readRegular(record.root, path);
-  const sha256 = sha(bytes);
-  if (currentMap) parseRegisteredResearchMap(bytes, path);
-  else if (sha256 !== object.sha256) fail('P22_OBJECT_HASH_MISMATCH', { path });
-  if (object.kind === 'knowledge-aliases') parseRegisteredKnowledgeAliases(bytes, snapshot.generation);
+  const objects = paths.map(path => {
+    const object = snapshot.generation.objects.find(row => row.path === path);
+    if (!object || path.startsWith('Wiki/')) fail('P22_REGISTERED_OBJECT_MISSING', { path });
+    const currentMap = object.kind === 'asset' && /\.canvas$/i.test(path)
+      && registeredResearchMapPaths(snapshot.generation, sidecar => readRegular(record.root, sidecar)).has(path);
+    const bytes = currentMap ? readResearchMapBytes(record.root, path) : readRegular(record.root, path);
+    const sha256 = sha(bytes);
+    if (currentMap) parseRegisteredResearchMap(bytes, path);
+    else if (sha256 !== object.sha256) fail('P22_OBJECT_HASH_MISMATCH', { path });
+    if (object.kind === 'knowledge-aliases') parseRegisteredKnowledgeAliases(bytes, snapshot.generation);
+    return { bytes, sha256 };
+  });
   assertRegisteredCommit(snapshot);
-  return { bytes, sha256 };
+  return objects;
 }
 
 /** Only this double-read observer can mint a public-query snapshot capability. */

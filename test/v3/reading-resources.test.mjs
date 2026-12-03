@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, linkSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, symlinkSync, linkSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { validateReadingResources } from '../../scripts/v3/reading-resources.mjs';
 
 const hash = value => 'sha256:' + createHash('sha256').update(value).digest('hex');
 test('resource registry validates source and image fingerprints and unique targets', async () => {
@@ -84,6 +85,60 @@ test('resource tool extracts requested DOCX media into a recorded output', () =>
 });
 
 const createPdf = (source, pages = 1) => spawnSync('python', ['-c', `import fitz,sys; d=fitz.open(); [d.new_page(width=100,height=100) for _ in range(${pages})]; d.save(sys.argv[1])`, source], { encoding: 'utf8' });
+
+test('native CLI, bytecode-disabled import and Go runpy preserve the frozen resource tools', t => {
+  const root = mkdtempSync(join(tmpdir(), 'apa-resource-cache-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const code = join(root, 'snapshot');
+  const helperFile = 'lib/reading-resource-tool.py';
+  const goFile = 'v3/opencode-go-results-resource.py';
+  for (const dir of ['lib', 'v3']) mkdirSync(join(code, dir), { recursive: true });
+  for (const file of [helperFile, goFile]) copyFileSync(join('scripts', file), join(code, file));
+  function inventory() {
+    return readdirSync(code, { recursive: true, withFileTypes: true }).map(entry => {
+      const path = join(entry.parentPath, entry.name);
+      return [path, entry.isDirectory() ? null : hash(readFileSync(path))];
+    }).sort(([a], [b]) => a.localeCompare(b));
+  }
+  const baseline = inventory();
+  const source = join(root, 'source.pdf');
+  const created = createPdf(source);
+  assert.equal(created.status, 0, created.stderr);
+  const bytes = readFileSync(source);
+  const sources = [{ id: 'paper', path: source, sha256: hash(bytes), byte_length: bytes.length }];
+  const env = { ...process.env };
+  delete env.PYTHONDONTWRITEBYTECODE;
+  delete env.PYTHONPYCACHEPREFIX;
+  const loadHelper = [
+    'import importlib.util, sys',
+    'spec = importlib.util.spec_from_file_location("reading_resource", sys.argv[1])',
+    'module = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(module)',
+    'assert callable(module.extract)',
+  ].join('\n');
+  const loaded = spawnSync('python', ['-B', '-c', loadHelper, join(code, helperFile)], { env, encoding: 'utf8' });
+  assert.equal(loaded.status, 0, loaded.stderr);
+  assert.deepEqual(inventory(), baseline);
+
+  for (const [name, args] of [['native', ['-B', join(code, helperFile)]], ['go', [join(code, goFile)]]]) {
+    const resourcesRoot = join(root, name);
+    mkdirSync(resourcesRoot);
+    const item = { id: 'fig-1', locator: { kind: 'pdf-page', page: 1 }, rect: [0, 0, 50, 50],
+      filename: 'fig-1.png', path: 'Figures/paper/fig-1.png' };
+    const request = { source_id: 'paper', source_path: source, resources_root: resourcesRoot, items: [item] };
+    const result = spawnSync('python', args, { input: JSON.stringify(request), env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const rows = validateReadingResources({ manifest: JSON.parse(result.stdout), resourcesRoot, sources, figuresDir: 'Figures/paper/' });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].path, item.path);
+    assert.deepEqual(rows[0].locator, item.locator);
+    const png = readFileSync(rows[0].source_path);
+    assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.equal(png.readUInt32BE(16), 100);
+    assert.equal(png.readUInt32BE(20), 100);
+    assert.deepEqual(inventory(), baseline);
+  }
+});
 
 test('resource tool round-trips non-ASCII paths under a non-UTF-8 locale', t => {
   const base = mkdtempSync(join(tmpdir(), 'apa-utf8-')), root = join(base, '文献资料');

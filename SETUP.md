@@ -23,7 +23,7 @@ npm run setup:check
 
 ## 配置当前库
 
-先按本库 [apa-setup 技能](.agents/skills/apa-setup/SKILL.md) 检测六项宿主能力，由运行代理依据现场证据寻找达成方式；检测报告只提供事实，用户仍需自行选择配置。再次自检时先读取当前 owner 的既有档案和适配说明，结合当前证据核对；有效自有补丁可继续复用，仅对变化和缺口继续调查，需要新补丁时放在 `config/backups/<owner>/adapters/<id>/`，`owner` 按 agent 身份及归属证据确定，不从所选模型推断。设置变更须展示目标和差异，待用户确认后将备份保存到 `config/backups/<owner>/`，并应用、回读；真实能力验证单独报告。下面的 `$apaProjectRoot` 须事先设为用户已明确确认的项目绝对路径，不得从当前目录自动取值；`$apaDetectionDir` 填写本次检测已写入档案的实际目录，替换占位符；选择目录时须确认未被占用，两个名称均使用 kebab-case：
+先按本库 [apa-setup 技能](.agents/skills/apa-setup/SKILL.md) 检测六项宿主能力，由运行代理依据现场证据寻找达成方式；检测报告只提供事实，用户仍需自行选择配置。再次自检时先读取当前 owner 的既有档案和适配说明，结合当前证据核对；有效自有补丁可继续复用，仅对变化和缺口继续调查，需要新补丁时放在 `config/backups/<owner>/adapters/<id>/`，`owner` 按 agent 身份及归属证据确定，不从所选模型推断。设置变更须展示目标和差异，待用户确认后应用并回读。完善配置时，除非用户明确要求，否则应用前不备份配置或宿主设置，也不自动导出；真实能力验证单独报告。下面的 `$apaProjectRoot` 须事先设为用户已明确确认的项目绝对路径，不得从当前目录自动取值；`$apaDetectionDir` 填写本次检测已写入档案的实际目录，替换占位符；选择目录时须确认未被占用，两个名称均使用 kebab-case：
 
 ```powershell
 $apaDetectionDir = ".tmp/apa-setup/<owner>/<detection-id>"
@@ -35,7 +35,7 @@ npm run apa:setup -- page --repo-root "$apaProjectRoot" --host-profile "$apaDete
 
 用户在页面确认组件和配置项。安装组件默认选中，可在存放位置页取消，写作指导在完善配置中逐项选择。预览列出最终选择和前后差异。助手应用前核对目标，安装前另行报告已有项、缺项、目标和影响。其余未选择项保持未配置或原值。单独导出或按明确范围挖空配置时，可以使用相应 CLI 完成。
 
-页面方式下载完善或去除的操作 JSON 后，将路径交给助手并明确要求应用；也可复制该功能的同一 JSON 到对话。用户提交完整操作且明确要求应用时，不重复询问已确定的目标与字段。导出生成的是已保存答案的备份，用于以后导入。助手导出默认使用 `config/backups/<owner>/apa-config-backup-YYYYMMDD-HHmmss-SSS.json`；用户指定路径或文件名时优先采用。手动应用和回读：
+页面方式下载完善或去除的操作 JSON 后，将路径交给助手并明确要求应用；也可复制该功能的同一 JSON 到对话。用户提交完整操作且明确要求应用时，不重复询问已确定的目标与字段。导出生成的是已保存答案的备份，用于以后导入。用户明确要求导出时，助手默认使用 `config/backups/<owner>/apa-config-backup-YYYYMMDD-HHmmss-SSS.json`；用户指定路径或文件名时优先采用。手动应用和回读：
 
 ```powershell
 node scripts/apa-setup.mjs apply --repo-root "$apaProjectRoot" --file "$env:USERPROFILE\Downloads\apa-config-operation.json"

@@ -23,6 +23,13 @@ const script = fileURLToPath(new URL('../../scripts/v3/bilingual.mjs', import.me
 const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const publicationFolder = (root, run) => join(root, 'Eval', 'apa-v3', 'runs', run, 'publication');
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
+async function assertLinkEncoderBound(root, run) {
+  const pointer = await json(join(root, '.apa-v3/phase22/runs', run, 'CURRENT.json'));
+  const bundle = await json(join(root, pointer.bundle.path));
+  const encoder = fileURLToPath(new URL('../../scripts/lib/obsidian-link.mjs', import.meta.url));
+  const hash = sha(await readFile(encoder));
+  assert.ok(bundle.tool_bindings.some(row => row.path === encoder && row.sha256 === hash));
+}
 function cli(root, command, run, args, env = process.env) {
   const result = spawnSync(process.execPath, [script, command, '--vault-root', root, '--run', run, ...args], { encoding: 'utf8', env, timeout: 120_000 });
   assert.ifError(result.error);
@@ -95,7 +102,7 @@ async function knowledgeAdditionFixture(t) {
   const methods = { role: 'Methods', run_id: paper.run_id, revision: '1', reusable_knowledge_candidates: { items: [
     { type: 'method', title: '示例聚合', english_title: 'Example aggregation', definition: 'Combine matched measures.',
       operation: 'Average the measures.', applicability_and_limit: 'Use a common measurement scale.', source_location: 'paper, physical page 1' },
-    { type: 'method_context', title: '示例变换', english_title: 'Example transform', definition: 'Transform the resulting measure.',
+    { type: 'method_context', title: '示例, 变换+(A&B)', english_title: 'Example transform', definition: 'Transform the resulting measure.',
       operation: 'Double the value.', applicability_and_limit: 'It preserves the order of real numbers.', source_location: 'paper, physical page 1' },
   ] } };
   const methodsBytes = Buffer.from(JSON.stringify(methods));
@@ -135,6 +142,7 @@ test('knowledge addition promotes only the approved method links and new shared 
   await writeFile(methodsPath, methodsBytes);
   const result = apply(root, run, candidate.inventory_sha256);
   assert.equal(result.status, 'committed', JSON.stringify(result));
+  await assertLinkEncoderBound(root, run);
   const committed = await readCommittedGeneration({ vaultRoot: root });
   assert.equal(committed.generation_id, run, JSON.stringify(committed.errors));
   const { reader_presentation, ...updatedPaper } = committed.generation.papers.find(row => row.paper_id === paper.paper_id);
@@ -145,6 +153,7 @@ test('knowledge addition promotes only the approved method links and new shared 
     const bytes = await readFile(join(root, path));
     const links = bytes.toString('utf8').split('\r\n').find(line => line.startsWith(index_lines[language]));
     assert.match(links, /\.md#(?:English|%E4%B8%AD%E6%96%87)\).* · .*\.md#/);
+    assert.ok(links.includes('../methods/%E7%A4%BA%E4%BE%8B,%20%E5%8F%98%E6%8D%A2+%28A&B%29.md#'), links);
     assert.deepEqual(Buffer.from(bytes.toString('utf8').replace(links, index_lines[language])), paperNotes[language]);
     verifyReadingFirstPaperBytes({ ...updatedPaper, reader_presentation }, language, bytes, committed.generation, presentation);
   }
@@ -502,24 +511,26 @@ test('compact map refresh moves the map ahead of design and synchronizes bilingu
   const manifestPath = join(root, paper.reader_presentation.path), manifest = await json(manifestPath);
   const notes = {}, expected = [];
   for (const [language, path] of Object.entries(paper.paths)) {
-    const en = language === 'en', design = en ? 'Study design' : '研究设计';
-    const next = en ? 'Measurements (in vivo)' : '测量（体内）';
+    const en = language === 'en', originalDesign = en ? 'Study design' : '研究设计';
+    const design = `${originalDesign}, A+B & C`;
+    const next = en ? 'Measurements: A/B (in vivo)' : '测量（体内）';
     const mapTitle = en ? 'Research map' : '研究导图';
-    const href = title => '#' + encodeURIComponent(title).replaceAll('(', '%28').replaceAll(')', '%29');
-    const entry = title => `>   - [${title}](${href(title)})\n`;
+    const href = (title, legacy = false) => '#' + (legacy ? encodeURIComponent(title).replaceAll('%2F', '/') : encodeURI(title))
+      .replaceAll('(', '%28').replaceAll(')', '%29');
+    const entry = (title, legacy = false) => `>   - [${title}](${href(title, legacy)})\n`;
     const module = `## 2. ${design}\n\n`;
     const first = `2.1 ${design}`, second = `2.2 ${next}`;
     const oldMap = `\`\`\`mermaid\nflowchart LR\n  design["Design"]\n\`\`\`\n\n${en ? 'Findings not shown in the map: example' : '未画入导图的发现：示例'}\n\n`;
     const lead = en ? 'Follow the main line from left to right, then consult **the 7 linked details**.' : '沿主线从左向右看，再查阅 **7 项关联细节**。';
     const revisedLead = en ? 'Follow the main steps in order, then consult **the 7 linked details**.' : '按顺序阅读主要步骤，再查阅 **7 项关联细节**。';
-    const links = `${lead} [${next}](${href(second)})\n\n`;
+    const links = `${lead} [${next}](${href(second, en)})\n\n`;
     const duplicate = 'Duplicate map wording.';
-    const personal = `\nUser annotation 🧪 [${first}](${href(first)})   \n`;
+    const personal = `\nUser annotation 🧪 [${first}](${href(first, en)})   \n`;
     const original = (await readFile(join(root, path), 'utf8'))
-      .replace('<!-- AUTO:END source -->', `> [!note] ${en ? 'Contents' : '目录'}\n${entry(first)}${entry(second)}\n`
-        + `> [${design}](${href(first)})\n\n<!-- AUTO:END source -->`)
-      .replace(new RegExp(`^## ${design}\\n\\n### ${mapTitle}\\n\\n` + '```mermaid\\n[\\s\\S]*?^\`\`\`\\n\\n(?:- [^\\n]+\\n)+\\n', 'm'), module)
-      .replace(`### ${design}\n\n`, `### ${first}\n\n`)
+      .replace('<!-- AUTO:END source -->', `> [!note] ${en ? 'Contents' : '目录'}\n${entry(first, en)}${entry(second, en)}\n`
+        + `> [${design}](${href(first, en)})\n\n<!-- AUTO:END source -->`)
+      .replace(new RegExp(`^## ${originalDesign}\\n\\n### ${mapTitle}\\n\\n` + '```mermaid\\n[\\s\\S]*?^\`\`\`\\n\\n(?:- [^\\n]+\\n)+\\n', 'm'), module)
+      .replace(`### ${originalDesign}\n\n`, `### ${first}\n\n`)
       .replace(en ? '## Methods\n' : '## 方法\n', `${oldMap}${links}${duplicate}\n\n### ${second}\n\n${duplicate}\n\nMeasurement details.\n\n$&`)
       + personal;
     assert.match(original, /\`\`\`mermaid\nflowchart LR\n/);
@@ -532,12 +543,12 @@ test('compact map refresh moves the map ahead of design and synchronizes bilingu
     Object.assign(manifest.targets.notes[language], { managed_hash: managedHash, byte_sha256: sha(notes[language]) });
     const mapHeading = `2.1 ${mapTitle}`, afterFirst = `2.2 ${design}`, afterSecond = `2.3 ${next}`;
     const text = original
-      .replace(entry(first) + entry(second), entry(mapHeading) + entry(afterFirst) + entry(afterSecond))
-      .replace(`[${design}](${href(first)})`, `[${design}](${href(afterFirst)})`)
+      .replace(entry(first, en) + entry(second, en), entry(mapHeading) + entry(afterFirst) + entry(afterSecond))
+      .replace(`[${design}](${href(first, en)})`, `[${design}](${href(afterFirst)})`)
       .replace(`### ${first}\n`, `### ${afterFirst}\n`)
       .replace(`### ${second}\n`, `### ${afterSecond}\n`)
-      .replace(oldMap + links, links.replace(href(second), href(afterSecond)));
-    const before = links.trimEnd().replace(href(second), href(afterSecond));
+      .replace(oldMap + links, links.replace(href(second, en), href(afterSecond)));
+    const before = links.trimEnd().replace(href(second, en), href(afterSecond));
     expected.push({ language, path, text: text.replaceAll('\n', '\r\n'), module: module.replaceAll('\n', '\r\n'), mapHeading, afterFirst,
       edit: { before, after: before.replace(lead, revisedLead) }, duplicate });
   }
@@ -654,6 +665,7 @@ test('a path-only maintenance plan registers through its owned relocation review
   await assert.rejects(registerBilingualPublication({ vaultRoot: root, run, plan }), { code: 'P22_PUBLICATION_CONTROL_REQUIRED' });
   const candidate = await review(root, run, 'relocate', { papers });
   assert.equal(apply(root, run, candidate.inventory_sha256).status, 'committed');
+  await assertLinkEncoderBound(root, run);
   const current = await readRegisteredCommit({ vaultRoot: root });
   assert.match(current.generation.papers[0].paths['zh-CN'], /^Wiki\/translations\//);
 });
@@ -689,6 +701,7 @@ test('structured merge retains registered content and permits exact compensation
   const candidate = await review(root, run, 'merge', options);
   const transaction = apply(root, run, candidate.inventory_sha256);
   assert.equal(transaction.status, 'committed', JSON.stringify(transaction));
+  await assertLinkEncoderBound(root, run);
   const content = await readFile(keepPath, 'utf8');
   assert.match(content, /Existing qualification must survive the merge/);
   assert.match(content, /Existing method source/);
