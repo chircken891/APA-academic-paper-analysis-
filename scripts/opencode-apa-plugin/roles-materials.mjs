@@ -1,0 +1,223 @@
+import { createHash } from 'node:crypto';
+import { lstat, readFile, realpath } from 'node:fs/promises';
+import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
+
+const visualRoles = new Set(['evidence', 'methods', 'results']);
+const parseTypes = new Set(['.md', '.txt', '.json', '.jsonl', '.csv', '.tsv', '.png', '.jpg', '.jpeg', '.webp']);
+const imageTypes = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+const named = value => typeof value === 'string' && Boolean(value);
+export const roleError = code => Object.assign(new Error(code), { code });
+
+export function normalizedPath(root, value) {
+  if (!named(value) || value.includes('\0') || /^[\\/]{2}/.test(value)) return null;
+  if (process.platform === 'win32') {
+    if (value.replace(/^[a-z]:[\\/]/i, '').includes(':') || /(^|[\\/])(?:con|aux|nul|prn|com[1-9¹²³]|lpt[1-9¹²³])(?:[. ][^\\/]*)?(?=$|[\\/])/i.test(value)) return null;
+    if (value.split(/[\\/]/).some(part => part !== '.' && part !== '..' && /[. ]$/.test(part))) return null;
+  }
+  return resolve(root, value);
+}
+
+const key = path => process.platform === 'win32' ? path.toLowerCase() : path;
+export const samePath = (a, b) => Boolean(a && b && key(a) === key(b));
+export function within(root, path) {
+  if (!root || !path) return false;
+  const rel = relative(root, path);
+  return Boolean(rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+// Compare the resolved filesystem path at the actual tool boundary. This also rejects junctions
+// and symlink targets which a lexical string match alone would have admitted.
+export async function plainFile(path, { write = false } = {}) {
+  if (!path) return false;
+  let current = path;
+  for (;;) {
+    let info;
+    try { info = await lstat(current); }
+    catch (error) {
+      if (!write || error.code !== 'ENOENT') return false;
+      const parent = dirname(current);
+      if (parent === current) return false;
+      current = parent;
+      continue;
+    }
+    if (info.isSymbolicLink() || (current === path ? !info.isFile() || write && info.nlink > 1 : !info.isDirectory())) return false;
+    try { return samePath(current, await realpath(current)); } catch { return false; }
+  }
+}
+
+function frozenPath(root, ref) {
+  return normalizedPath(root, typeof ref === 'string' ? ref : ref?.path);
+}
+
+async function frozenPayload(descriptor) {
+  const reference = descriptor.request?.instruction_file ?? descriptor.request?.packet?.backend?.configuration?.instruction_file;
+  const instruction = frozenPath(descriptor.runRoot, reference);
+  if (!within(descriptor.runRoot, instruction) || !await plainFile(instruction)) throw roleError('APA_ROLE_INSTRUCTION_UNAVAILABLE');
+  const bytes = await readFile(instruction);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  if (reference.byte_length !== bytes.length || reference.sha256?.replace(/^sha256:/, '') !== sha256) throw roleError('APA_ROLE_INSTRUCTION_CHANGED');
+  if (descriptor.payload) return { instruction, payload: descriptor.payload };
+  const chunks = bytes.toString('utf8').trimEnd().split(/\r?\n\r?\n/);
+  // The two maintained builders serialize the assignment in one JSON block. The scientific
+  // builder follows it with an owned-output instruction. Prose and unrecognized keys grant no access.
+  const data = chunks.at(-1)?.startsWith('Write only the assigned complete JSON to: ') ? chunks.at(-2) : chunks.at(-1);
+  try {
+    const payload = JSON.parse(data);
+    if (!payload || Array.isArray(payload) || typeof payload !== 'object') throw new Error();
+    return { instruction, payload };
+  } catch { throw roleError('APA_ROLE_ASSIGNMENT_INVALID'); }
+}
+
+function sourceGrant(source, root, page) {
+  const path = frozenPath(root, source);
+  if (!path || !named(source?.id) || !/^[a-f0-9]{64}$/i.test(source.sha256?.replace(/^sha256:/, '') ?? '')) return null;
+  return { id: source.id, path, sha256: source.sha256.replace(/^sha256:/, ''), byteLength: source.byte_length, ...(page ? { page } : {}) };
+}
+
+export async function deriveRoleScope(directory, descriptor) {
+  const { runRoot, codeRoot, parseRoot, candidateRoot, assignment, action } = descriptor;
+  if (!assignment || !runRoot || !action?.action_id) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+  const { instruction, payload } = await frozenPayload(descriptor);
+  const out = frozenPath(runRoot, assignment.native_path);
+  if (!within(runRoot, out) || !samePath(out, frozenPath(runRoot, descriptor.request.packet?.host_action_scope?.output_path))) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+  const reads = [instruction, out], writes = [out];
+  const readTrees = [], writeTrees = [];
+  const add = (ref, root = runRoot) => { const path = frozenPath(root, ref); if (path) reads.push(path); };
+  for (const row of Object.values(payload.upstream ?? {})) add(row.receipt?.path, row.artifact_root ?? runRoot);
+  for (const row of payload.handoff?.science_index ?? []) add(row);
+  for (const row of payload.view_receipts ?? []) add(row);
+  for (const row of payload.support_note_files ?? []) add(row);
+
+  const role = assignment.role;
+  const enrichment = Boolean(assignment.source_root);
+  const sourceSources = enrichment ? payload.original_sources ?? [] : payload.sources ?? descriptor.sources ?? [];
+  const repairPage = payload.original_page_chart_repair?.visual?.locator?.page;
+  const repairSource = payload.original_page_chart_repair?.scope?.source_id;
+  const gaps = payload.gaps ?? [];
+  const gapIds = gaps.filter(row => row.source_kind === 'original_page').flatMap(row => row.source_ids ?? []);
+  const sources = visualRoles.has(role) ? sourceSources
+    .filter(source => !enrichment || repairSource === source.id || gapIds.includes(source.id)
+      || gaps.some(gap => gap.source_kind === 'original_page' && !gap.source_ids?.length))
+    .map(source => sourceGrant(source, directory, repairPage ?? source.page)).filter(Boolean) : [];
+
+  if (visualRoles.has(role) && !enrichment) {
+    const root = frozenPath(directory, parseRoot);
+    for (const item of [...(payload.parser_files ?? []), ...(payload.external_api_parser_files ?? [])]) {
+      const path = root && frozenPath(root, item);
+      if (within(root, path) && parseTypes.has(extname(path).toLowerCase())) add(path);
+    }
+    add(payload.committed_knowledge_registry);
+  }
+  if (enrichment) {
+    const root = frozenPath(runRoot, assignment.source_root);
+    if (!within(runRoot, root)) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+    const ownedSources = { root, types: ['.pdf', '.md', '.txt', '.json', '.html'] };
+    readTrees.push(ownedSources);
+    writeTrees.push(ownedSources);
+    for (const approved of payload.enrichment_policy?.sources ?? []) {
+      const applies = gaps.some(gap => gap.source_kind === approved.kind && gap.source_ids?.includes(approved.id));
+      if (!applies) continue;
+      if (approved.kind === 'original_page') {
+        const parent = sourceSources.find(source => source.id === approved.parent_source_id);
+        const match = /^(?:apa-source:([^#]+)#)?page=([1-9]\d*)$/.exec(approved.locator);
+        const page = Number(match?.[2]);
+        if (!parent || !Number.isSafeInteger(page) || match[1] && match[1] !== parent.id) continue;
+        const source = sourceGrant({ ...parent, id: approved.id }, directory, page);
+        if (source) sources.push(source);
+      } else {
+        const source = sourceGrant(approved, directory);
+        if (!source) continue;
+        if (extname(source.path).toLowerCase() === '.pdf') sources.push(source);
+        else if (parseTypes.has(extname(source.path).toLowerCase())) add(source.path);
+      }
+    }
+  }
+
+  const results = payload.results_resources;
+  const resourceReference = results?.resource_manifest ?? descriptor.resultsManifest;
+  const registeredResults = resolve(runRoot, 'resources', 'results');
+  const addImages = catalogue => {
+    for (const visual of catalogue?.visuals ?? []) {
+      if (!named(visual.path) || !imageTypes.has(extname(visual.path).toLowerCase())) continue;
+      const base = candidateRoot && frozenPath(candidateRoot, visual.path);
+      if (within(candidateRoot, base)) add(base);
+      const original = frozenPath(registeredResults, visual.resource_path);
+      if (within(registeredResults, original)) add(original);
+    }
+  };
+  if (['integration', 'english-writer', 'chinese-writer', 'reading-editor', 'independent-verifier'].includes(role)) {
+    addImages(payload.presentation);
+    addImages(payload.handoff?.presentation);
+    for (const reference of [...(payload.presentation?.assetPaths ?? []), ...(payload.presentation?.notes ?? []).map(row => row.path)]) {
+      const path = candidateRoot && frozenPath(candidateRoot, reference);
+      if (within(candidateRoot, path) && /\.(?:md|png|jpe?g|webp)$/i.test(path)) add(path);
+    }
+    for (const row of payload.handoff?.presentation_assets ?? []) {
+      const path = frozenPath(runRoot, row);
+      if (path && imageTypes.has(extname(path).toLowerCase())) add(path);
+    }
+    for (const item of results?.resources ?? []) {
+      const image = frozenPath(registeredResults, item.source_path);
+      if (within(registeredResults, image) && imageTypes.has(extname(image).toLowerCase())) add(image);
+    }
+    const manifest = frozenPath(runRoot, resourceReference);
+    if (within(runRoot, manifest) && await plainFile(manifest)) {
+      const bytes = await readFile(manifest);
+      if (resourceReference.byte_length !== bytes.length || resourceReference.sha256?.replace(/^sha256:/, '') !== createHash('sha256').update(bytes).digest('hex')) {
+        throw roleError('APA_ROLE_RESULTS_MANIFEST_CHANGED');
+      }
+      add(manifest);
+      for (const item of JSON.parse(bytes.toString('utf8')).resources ?? []) {
+        const image = frozenPath(registeredResults, item.source_path);
+        if (within(registeredResults, image) && imageTypes.has(extname(image).toLowerCase())) add(image);
+      }
+    }
+  }
+  let resultRoot;
+  if (role === 'results' && !enrichment && results?.resources_root && results?.native_manifest_path) {
+    resultRoot = frozenPath(runRoot, results.resources_root);
+    const manifest = frozenPath(runRoot, results.native_manifest_path);
+    if (!samePath(registeredResults, resultRoot) || !within(runRoot, manifest)) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+    reads.push(manifest);
+    writes.push(manifest);
+    readTrees.push({ root: resultRoot, types: [...imageTypes] });
+  }
+  if (role === 'translation') {
+    for (const field of ['source_view_path', 'translation_context_path', 'progress_path']) {
+      const path = frozenPath(runRoot, assignment[field]);
+      if (!within(runRoot, path)) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+      reads.push(path);
+    }
+  }
+  const reviewScope = descriptor.continuation?.context?.review_scope_output;
+  if (reviewScope && action.kind === 'continuation' && role === 'independent-verifier') {
+    const output = frozenPath(runRoot, reviewScope);
+    if (!samePath(output, resolve(runRoot, 'native', `${assignment.task_id}-scope.json`))) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+    writes.splice(0, writes.length, output);
+    reads.push(output);
+  }
+  const python = frozenPath(directory, results?.python ?? descriptor.python);
+  return {
+    actionID: action.original_action_id ?? action.action_id, instruction, role, runRoot, codeRoot, nodePath: descriptor.nodePath,
+    task: assignment, nativePath: reviewScope ? writes[0] : out, reviewScope: Boolean(reviewScope), reads, writes, readTrees, writeTrees, sources, python, resultRoot,
+  };
+}
+
+export async function authorizeRolePath(directory, scope, inputPath, { write = false } = {}) {
+  const path = normalizedPath(directory, inputPath);
+  if (!path) return false;
+  const exact = write ? scope.writes : scope.reads;
+  const trees = write ? scope.writeTrees : scope.readTrees;
+  if (!exact.some(item => samePath(item, path)) && !trees.some(({ root, types }) => within(root, path) && types.includes(extname(path).toLowerCase()))) return false;
+  return plainFile(path, { write });
+}
+
+export async function validateRoleSource(scope, sourceID, { page } = {}) {
+  const source = scope.sources.find(row => row.id === sourceID);
+  if (!source || source.page !== undefined && source.page !== page || extname(source.path).toLowerCase() !== '.pdf' || !await plainFile(source.path)) {
+    throw roleError('APA_ROLE_SOURCE_DENIED');
+  }
+  const bytes = await readFile(source.path);
+  if (source.byteLength !== bytes.length || source.sha256 !== createHash('sha256').update(bytes).digest('hex')) throw roleError('APA_ROLE_SOURCE_CHANGED');
+  return source;
+}

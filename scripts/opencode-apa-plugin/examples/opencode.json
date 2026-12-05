@@ -1,0 +1,4 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["./local-packages/apa-reading-session-permissions"]
+}

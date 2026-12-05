@@ -15,6 +15,8 @@ Use `Clippings/` under the user's selected repository for the analyzed paper and
 
 ## Controller scope
 
+When starting or resuming a paper reading in an OpenCode main session, check whether the current session offers the `apa_status` tool. Use the actual host and its tools for this check. If available, call it and follow the plugin's session status and controlled actions. If unavailable, tell the user once in this conversation: “本次 OpenCode 会话未加载 APA 阅读权限插件。可按说明全局安装一次，再用 opencode plugin list 核对当前服务器。” Link to the [global installation instructions](../../../scripts/opencode-apa-plugin/README.md). The notice is optional guidance and requires no change to the user's reading configuration. Apply it only to a paper reading in OpenCode.
+
 Controller only coordinates dispatch, waits, state, artifact registration and deterministic validation. It must not parse, extract or read PDF bodies, pages or figures, including through scripts, OCR, rendering or another parser to guide later work. While MinerU is running, inspect only the original parser task status/logs and output readiness, and wait on that same process. Source path, existence, byte length and SHA-256 checks remain allowed. Use metadata supplied by the user, registered records or completed parser output for paper identity and language; missing scientific information belongs to the assigned science roles. Evidence, Methods and Results perform necessary original-page checks within their assignments and existing budget.
 
 ## Multiple-paper requests

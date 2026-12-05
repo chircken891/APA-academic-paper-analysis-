@@ -31,7 +31,7 @@
     },
     {
       "path": ".agents/skills/academic-paper-analysis/SKILL.md",
-      "sha256": "493588dd5cee38d127e65a3395d73a9801c1a4f9ca6a00223b3dad17650da038"
+      "sha256": "5519d9666161864feff35d2302af3767371d6722a392e73dabfc91208142c067"
     },
     {
       "path": ".agents/skills/apa-query/agents/openai.yaml",
@@ -123,7 +123,7 @@
     },
     {
       "path": "config/apa-public-files.json",
-      "sha256": "7a02f57889036385b12ef1eaf9e9f8cf927bd578f8058ccbdf925ce05816265a"
+      "sha256": "dada929f8172374140306ec538555bf4626e20d7cb010268f83d2a43d5f9da33"
     },
     {
       "path": "config/environment.json",
@@ -187,7 +187,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "506d2095faabee0985b8cb5d9b7ef86b9d77dc23ef5d18cb08f53640140efe18"
+      "sha256": "f1612f22661916febba128767867fe5d853aafa1efc30d36e447c8f09ea1551d"
     },
     {
       "path": "prompts/v3/phase21-scientific-contracts.md",
@@ -259,7 +259,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "6fdadef3024fbd79ff3b54e3e993da763e528138614c51737b9730d40487f0d6"
+      "sha256": "4f644846df79704e893491f2acd197a7d0e5e0ce7c6b067cb6e07391e0e5f11e"
     },
     {
       "path": "Schema/config/apa-config.schema.json",
@@ -472,6 +472,134 @@
     {
       "path": "scripts/obsidian/apa-official-graph/manifest.json",
       "sha256": "453172f222da2a1e991220ba8187ca749aef62763313670a703f71a01eded39f"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/bridge-batch-worker.mjs",
+      "sha256": "adf40c78fad4a7ce576cf6518295982a13222c203a385ad699f21b4e121820aa"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/bridge-batch.mjs",
+      "sha256": "07729538629e1df94d9303767a7662297f2646caf4ca47b1b1009561474ec55b"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/bridge-host-api.mjs",
+      "sha256": "bde684a7cf36d5af77ccb5e6642190001960b69a306aa737af93b5edbf3a502f"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/bridge-preflight.mjs",
+      "sha256": "8fa59345fe970d7befd0ac3da5bb60c8d0f60734fd22d3f17a4657bd5b4a65b8"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/bridge-review-worker.mjs",
+      "sha256": "cfa21a2b2ff1b4a76fa0384801e28a7d5579276c7774c750cbc76339ab36ac56"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/bridge-runtime.mjs",
+      "sha256": "713d08db8c8a78f41657097802a01bd9f9b62c932ec6434caa62204734ed2f0d"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/bridge.mjs",
+      "sha256": "559f65dfb3c7e186e7a8ea1f6469bd3c42881b5575568ff00b056c38a25992d1"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/compat/fixture_mcp.py",
+      "sha256": "a4fae4753967ec3f08282acf9cb008636515873df4ba6deebf4edd499e24c533"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/compat/probe.py",
+      "sha256": "34f651fcfd968e15bdcab43fff5f5ddab913b2e166fa8cea45a2063bb82cdf90"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/compat/README.md",
+      "sha256": "8723fe8702463d523a19975f236919efc58fcc9de31d3db38f63fa1dfe88820b"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/examples/opencode.json",
+      "sha256": "a2ca975df47f6c72a8dd8609b926fb1bac8f7dac429dcd0340dd2d3ff534f80e"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/index.ts",
+      "sha256": "f1aed2e519575a6590907251f5bfd56a66bdb943ed4bfea1ce0f39770280a029"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/package.json",
+      "sha256": "9e3b71e672a82f6ab4ae78b4221b81ad0911f308fba76fa6657d45f8c0e70b0f"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/preparation-worker.mjs",
+      "sha256": "829a32240afbd9681d0a35760b367883df601176dc2cd53f83472b227877aed7"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/preparation.mjs",
+      "sha256": "898050b7d1ff4a5edc4170bdefbedee6ffc52516c4818396f7716e6c47a56c79"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/README.md",
+      "sha256": "7fae6822c63ccfe9f722ef19902bf60b5d377f949945815b79177f5f827db442"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/roles-materials.mjs",
+      "sha256": "23a90c921b375741ee82d1fede8d55256fd5cc3a44a65cc8870a7436c1ecde0d"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/roles-tools.mjs",
+      "sha256": "10f9f8516cc1bc4d05bfff3231aa17c74fa573629ce93f70eef1441b0237ecdd"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/roles.mjs",
+      "sha256": "deb0331ed78c126b0df22826b48697e7e7ce157172236f152f698bcdeeeb643f"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/session.mjs",
+      "sha256": "d36ab9cde102e830e79d85dec4a2043a77c7d88b23d9fe4355b272b5ae50a06a"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/bilingual.test.mjs",
+      "sha256": "f15f64d387dfea0cde49ec66bcf39bef04f5f8af20b640247c24950d985ee61e"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/bridge-batch.test.mjs",
+      "sha256": "f282a661a6de5f241b2e9851a2caef7c08a3432d8044357f3cc99a48a444717c"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/bridge.test.mjs",
+      "sha256": "df3eafea39ae5180f69d164526e9c78a4623778a3d7c5b7ac5f925b93eda3fe9"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/host_pipeline.py",
+      "sha256": "4eb287d00fc805f6442d427dada5add505549425237d5dfc3d678ea643d523d7"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/pause-host.py",
+      "sha256": "a6eed745194e71d8ea7872c98229fc30b222e4050181f0ba617580d2e0ecc9fc"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/preparation.test.mjs",
+      "sha256": "a3973f1ce322eabfa27754bd702074c1e1a4f69bb2db6c5129ecfb8b165f5688"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/roles-host-bridge.mjs",
+      "sha256": "0d2ed10063ecebf37fb905a69484e32bd750c8fd867469879b905de018c6f6bd"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/roles-host-entry.ts",
+      "sha256": "3cc7f80c563a84454a9cd3528b19fd51f45f00647a81731092666c5ed63be8c7"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/roles-host.py",
+      "sha256": "96436adc6f4d6ff6b4cfe9309145bc3056cbabc778b695efbbacc093b506f396"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/roles.test.mjs",
+      "sha256": "89b044519061ecd2a2ea1b5f04e68590d7b914748b0756eaf1a41093e00cd0e9"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/session.test.mjs",
+      "sha256": "86393d667cc7d87581665b0daf1073f45f2c01a0156e9f2cff5ea88c34d68568"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/synthetic-pdf.mjs",
+      "sha256": "de8f10c0a99833ad5bf1390b6fc14070e4a5a13d4a05f9ac4f8a52cdea8453a0"
     },
     {
       "path": "scripts/setup/apa-api-credential-cli.mjs",

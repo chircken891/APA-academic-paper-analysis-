@@ -1,0 +1,22 @@
+{
+  "name": "opencode-apa-reading-permissions",
+  "version": "0.1.0",
+  "description": "OpenCode V2 server permissions for APA reading sessions",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts"
+  },
+  "files": [
+    "index.ts",
+    "*.mjs",
+    "README.md",
+    "compat",
+    "examples",
+    "test"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "UNLICENSED"
+}

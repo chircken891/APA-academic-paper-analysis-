@@ -1,0 +1,23 @@
+import { fileURLToPath } from 'node:url';
+
+const worker = fileURLToPath(new URL('./preparation-worker.mjs', import.meta.url));
+
+// Only the session bridge calls this adapter. Nothing here is a model tool schema.
+export function createPreparation({ directory, runNode }) {
+  return {
+    async prepare(binding, { budget, runId, host }) {
+      const languageReply = binding.admittedMessages?.findLast(({ text }) => /^原文语言[：:]\s*(英语|中文|en|zh-CN)$/u.test(text));
+      const language = languageReply && {
+        source: languageReply.messageID, value: /(?:英语|en)$/u.test(languageReply.text) ? 'en' : 'zh-CN',
+      };
+      const request = {
+        runId, sessionID: binding.sessionID, activationMessageID: binding.activationMessageID,
+        paths: binding.sourcePaths, authorized: Boolean(budget?.authorizationId && budget?.maxTotalCalls),
+        authorizationId: budget?.authorizationId, hostProfile: host?.hostProfile, language,
+        codeRoot: binding.batchMemberCodeRoot, frozenLanguage: binding.batchMemberSourceLanguage,
+        configurationFingerprint: binding.batchMemberConfigurationFingerprint,
+      };
+      return runNode([worker, 'prepare', directory], { input: request, cwd: directory });
+    },
+  };
+}

@@ -1,0 +1,272 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { access, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, relative } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import test from 'node:test';
+import { createBridge } from '../bridge.mjs';
+import { createNodeRunner } from '../bridge-runtime.mjs';
+import { createRoles } from '../roles.mjs';
+
+const checkout = fileURLToPath(new URL('../../../', import.meta.url));
+const helper = join(checkout, 'test', 'v3', 'helpers', 'reading-first-publication-source-fixtures.mjs');
+const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+const fixtureAgent = 'general';
+const parentID = 'ses_bilingualparent';
+const rolesOrder = ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'integration',
+  'english-writer', 'translation', 'reading-editor', 'independent-verifier'];
+
+async function createProject(t, report) {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'APA 双语 '));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const code = ['scripts', 'Schema', 'prompts', 'docs/apa-v3', 'Templates/apa-v3', 'config/opencode-go-models.json', 'package.json'];
+  for (const name of code) {
+    const path = join(directory, name);
+    await mkdir(dirname(path), { recursive: true });
+    await cp(join(checkout, name), path, { recursive: true, filter: source => basename(source) !== 'opencode-apa-plugin' });
+  }
+  await symlink(join(checkout, 'node_modules'), join(directory, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  const parser = join(directory, 'fixture-mineru');
+  const python = join(parser, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+  await mkdir(dirname(python), { recursive: true });
+  await writeFile(python, 'synthetic; no interpreter launched by this harness');
+  await writeFile(join(parser, 'config.yaml'), 'synthetic');
+  const dispatch = { tool: 'subagent', model_argument: null, effort_argument: null, instruction_argument: 'prompt',
+    task_name_argument: 'description', fresh_context: null, fixed_arguments: { agent: fixtureAgent },
+    result_handle: { source: 'text', pattern: 'sessionID: (ses_[A-Za-z0-9]+)' } };
+  const hostProfile = { schema_version: 'apa-host-profile-1.0', host: 'opencode', detected_at: new Date().toISOString(),
+    session: { model: 'fixture/local', reasoning_effort: null }, models: [{ model: 'fixture/local', reasoning_efforts: [] }],
+    dispatch, sources: { session: 'system-context', models: 'tool-schema', dispatch: 'tool-schema' } };
+  const writingSkills = ['nature-writing', 'nature-polishing', 'nature-shared', 'humanizer', 'humanizer-zh', 'stss'];
+  const choice = { mode: 'follow-main' };
+  await writeFile(join(directory, 'config', 'apa.local.json'), JSON.stringify({
+    schema_version: 'apa-local-config-1.0', models: { science: choice, roles: Object.fromEntries([
+      ...rolesOrder.slice(6), 'chinese-writer',
+    ].map(role => [role, choice])) }, paths: { runs: 'runs', parse: 'parse', candidates: 'candidates' },
+    parser: { runtime_home: parser }, reading: { presentation_mode: 'reading-editor' },
+    writing_skills: Object.fromEntries(writingSkills.map(key => [key, { enabled: false }])),
+    host: { name: 'opencode', dispatch },
+  }));
+  const observed = { status: 'pass', source: 'tool-declaration', reference: 'synthetic SDK fixture',
+    method: 'fixture declaration', observation: 'declared by synthetic tool adapter' };
+  const evidence = { current_host: { name: 'opencode', session_id: parentID, reference: 'synthetic parent' },
+    dispatch: { source: 'tool-schema', tool: 'subagent', reference: 'synthetic OpenCode schema' },
+    fresh_context: { source: 'host-docs', reference: 'synthetic OpenCode context', blank_context: true },
+    file_read: observed, input: observed, results_tools: {
+      python: { ...observed, path: python }, libraries: { ...observed, names: ['fitz'] }, visual_read: observed, file_read: observed,
+    } };
+  const runId = 'bilingual-fixture';
+  const runRoot = join(directory, 'runs', runId);
+  const clippings = join(directory, 'Clippings');
+  const paper = join(clippings, '虚构 阈值.pdf');
+  const sourceBytes = Buffer.from('Synthetic paper: validation fold thresholds of 4 and 8, fixed threshold of 6; 8 of 10 in the independent cohort.');
+  await mkdir(clippings);
+  await writeFile(paper, sourceBytes);
+  const source = { id: 'paper', path: paper, sha256: sha(sourceBytes), byte_length: sourceBytes.length };
+  report.source_sha256 = source.sha256;
+  const createInput = { repoRoot: directory, runId, sourceLanguage: 'en', maxCalls: 8, maxTotalCalls: 14,
+    includeRepairs: true, sessionContext: { model: 'fixture/local' }, evidence, hostProfile, authorizationId: 'bilingual-synthetic',
+    scientificInput: { profile: 'reading-first-1.0', identity: { run_id: runId, paper_id: 'pap_' + source.sha256.slice(7,39) },
+      sources: [source], context: 'Synthetic held-out cohort reading fixture.', role_artifacts: rolesOrder.slice(0,6) } };
+  const { runNode } = createNodeRunner(directory, process.execPath);
+  const action = await runNode([join(directory, 'scripts', 'v3', 'reading-session-cli.mjs'), 'create', '--input', '-',
+    '--export-dir', join(directory, '.tmp', 'opencode-apa-plugin', runId, 'actions')], { input: createInput });
+  const main = { runId, runRoot, sessionID: parentID, kind: 'main', activationConfirmed: true, pendingAction: action,
+    runtimeEvent: { kind: 'runtime-evidence', hostProfile, evidence } };
+  return { directory, runId, runRoot, source, main, action };
+}
+
+function adaptHost(directory, main) {
+  const bridge = createBridge({ directory, options: { nodePath: process.execPath } });
+  const bindings = new Map([[parentID, main]]), sessions = new Map();
+  const updateBinding = async (id, update) => {
+    const next = await update(bindings.get(id));
+    bindings.set(id, next);
+    return next;
+  };
+  const ctx = { permission: { async assert(event) {
+    assert.equal(await roles.authorize({ binding: bindings.get(event.sessionID), event }), true,
+      'permission denied: ' + JSON.stringify(event));
+  } } };
+  const roles = createRoles({ directory, ctx, bridge, loadBinding: async id => bindings.get(id), updateBinding,
+    getSession: async id => sessions.get(id) });
+  const controller = () => bindings.get(parentID);
+  const host = { sessionID: parentID, saveBinding: async value => bindings.set(parentID, value) };
+  const invoke = operation => bridge.invoke({ operation, binding: controller(), host });
+  return { bridge, bindings, controller, host, invoke, roles, sessions };
+}
+
+const fixturePng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aX8AAAAASUVORK5CYII=', 'base64');
+
+test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach reviewed candidate', async t => {
+  try {
+    await access(helper);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return t.skip('完整 APA checkout 提供 reading-first 双语夹具及会话 CLI。');
+  }
+  if (!process.env.APA_BILINGUAL_PLUGIN_TEST) return t.skip('Set APA_BILINGUAL_PLUGIN_TEST=1 in a full APA checkout.');
+  const report = { status: 'fail', fixture: 'Synthetic PDF text, role output and host callbacks. Actual plugin bridge, role filesystem tools, Node 24 APA CLI and rendered candidate.',
+    roles: [], pauses: [], checks: [] };
+  try {
+    const { reviewedReadingFirstFixture, originalLanguageFixture, originalLanguageFixtureViews } = await import(pathToFileURL(helper).href);
+    const { readingFirstViewsFingerprint } = await import(pathToFileURL(join(checkout, 'scripts/v3/reading-first-editor.mjs')).href);
+    const f = await createProject(t, report);
+    const h = adaptHost(f.directory, f.main);
+    const { directory, runRoot, source, runId } = f;
+    const figurePath = 'Figures/' + runId + '/figure.png';
+    const template = await reviewedReadingFirstFixture(t, { instructionProfile: 'configured-reading-2.4', figurePath });
+    const views = originalLanguageFixtureViews(template.views, template.presentationCatalog, 'en');
+    template.editor.views_fingerprint = readingFirstViewsFingerprint(views);
+    const presentation = originalLanguageFixture(template.presentationCatalog, 'en');
+    presentation.source_pdf = 'Clippings/' + basename(source.path);
+    presentation.sources = [{ id: 'paper', path: presentation.source_pdf, kind: 'main' }];
+    presentation.visuals = presentation.visuals.map(visual => ({ ...visual, source_id: 'paper', locator: { kind: 'pdf-page', page: 1 } }));
+    const resourcesRoot = join(runRoot, 'resources', 'results');
+    const image = join(resourcesRoot, 'figure.png');
+    // The visual producer is a deterministic fixture. Evidence page rendering is checked by the live host pipeline.
+    await mkdir(resourcesRoot, { recursive: true });
+    await writeFile(image, fixturePng);
+    const manifest = JSON.stringify({ version: 'reading-resources-1.0', resources: presentation.visuals.map(visual => ({
+      id: visual.id, path: visual.path, source_id: source.id, source_path: image, sha256: sha(fixturePng),
+      byte_length: fixturePng.length, parent: source, locator: visual.locator,
+    })) });
+    const ref = { path: join(runRoot, 'science', 'results-resources.json'), resources_root: resourcesRoot,
+      sha256: sha(manifest), byte_length: Buffer.byteLength(manifest) };
+    const controlOutside = join(directory, 'isolated sibling.json');
+    await writeFile(controlOutside, '{"protected":true}');
+    let action = f.action;
+    let turn = 0;
+    for (;turn < 24;turn++) {
+      if (action.action === 'complete') break;
+      if (action.action === 'await-user') {
+        const { pause } = await h.bridge.inspectPause(h.controller());
+        assert.equal(pause.run_id, runId);
+        action = await h.bridge.consumePause(h.controller(), { messageID: 'reply-' + turn, sessionID: parentID,
+          text: '继续', pauseID: pause.pause_id }, h.host);
+        report.pauses.push({ boundary: pause.boundary_id, next: action.action });
+        continue;
+      }
+      if (action.kind === 'render-assets') {
+        report.render = await h.invoke('render-assets');
+        action = await h.invoke('next');
+        continue;
+      }
+      assert.equal(action.action, 'dispatch', JSON.stringify(action));
+      const descriptor = await h.bridge.inspectAction(h.controller(), action);
+      const role = descriptor.assignment.role;
+      if (action.role !== undefined) assert.equal(action.role, role);
+      const instruction = action.arguments.prompt;
+      const toolEvent = { sessionID: parentID, agent: 'build', id: 'call-' + turn, messageID: 'msg-' + turn,
+        tool: 'subagent', input: action.arguments };
+      const row = { role, task: descriptor.assignment.task_id, action_id: action.action_id, reads: [] };
+      report.roles.push(row);
+      assert.equal(await h.roles.authorize({ binding: h.controller(), event: toolEvent }), true);
+      await h.roles.before({ binding: h.controller(), event: toolEvent });
+      const childID = 'ses_child' + turn;
+      const childSession = { id: childID, parentID, agent: fixtureAgent };
+      h.sessions.set(childID, childSession);
+      const binding = await h.roles.onPrompt({ session: childSession, parentBinding: h.controller(),
+        event: { messageID: 'child-' + turn, prompt: { text: 'You are a subagent spawned by another session.\n' + instruction } } });
+      assert.equal(binding.scope.role, role);
+      const tool = (operation, args = {}) => h.roles.operate({ binding, operation, args,
+        context: { id: operation, messageID: 'child-' + turn, sessionID: childID, agent: fixtureAgent } });
+      const read = async (path, verify) => {
+        const result = await tool('read-assignment', { path });
+        verify?.(result);
+        row.reads.push(relative(directory, path).replaceAll('\\','/'));
+        return result;
+      };
+      const instructionResponse = await read(instruction);
+      assert.equal(typeof JSON.parse(instructionResponse.content).text, 'string');
+      await assert.rejects(tool('read-assignment', { path: controlOutside }), /APA_ROLE_PATH_DENIED/);
+      await assert.rejects(tool('write-output', { path: controlOutside, content: '{}' }), /APA_ROLE_PATH_DENIED/);
+
+      let output;
+      if (rolesOrder.slice(0,6).includes(role)) {
+        const upstream = template.handoff.science.find(item => item.receipt.role === role).content;
+        output = { role, text: 'synthetic',
+          ...(upstream.result_modules ? { result_modules: upstream.result_modules } : {}),
+          ...(upstream.method_steps ? { method_steps: upstream.method_steps } : {}) };
+        if (role === 'results') {
+          await tool('write-output', { path: join(runRoot, 'native', 'results-resources.json'), content: manifest });
+          output.resource_manifest = ref;
+        }
+        if (role === 'integration') Object.assign(output, { presentation, visual_handoff: { resource_manifest: ref } });
+      } else if (role === 'english-writer') {
+        for (const science of ['results', 'interpretation']) {
+          await read(join(runRoot,'science',science+'.json'), result => assert.match(result.content,/result_modules/));
+        }
+        await read(image, result => assert.match(result.content[0].uri, /^data:image\/png;base64,/));
+        output = views.find(view => view.language === 'en');
+      } else if (role === 'translation') {
+        for (const key of ['source_view_path','translation_context_path']) await read(join(runRoot, descriptor.assignment[key]));
+        await assert.rejects(tool('write-output', { path: join(runRoot, descriptor.assignment.progress_path), content: '{}' }),
+          /APA_ROLE_PATH_DENIED/);
+        output = views.find(view => view.language === 'zh-CN');
+      } else if (role === 'reading-editor') {
+        for (const language of ['en','zh-CN']) {
+          await read(join(runRoot,'reading',language+'.json'), result => assert.match(result.content, /sections/));
+        }
+        await read(image, result => assert.match(result.content[0].uri, /^data:image\/png;base64,/));
+        output = template.editor;
+      } else if (role === 'independent-verifier') {
+        for (const science of ['results', 'interpretation']) {
+          await read(join(runRoot,'science',science+'.json'), result => assert.match(result.content,/result_modules/));
+        }
+        await read(image, result => assert.match(result.content[0].uri, /^data:image\/png;base64,/));
+        const allowedNotes = binding.scope.reads.filter(path => path.endsWith('.md'));
+        for (const path of allowedNotes) await read(path);
+        row.note_count = allowedNotes.length;
+        assert.ok(row.note_count >= 3, JSON.stringify(row));
+        output = template.review;
+      }
+      assert.ok(output, role);
+      const native = join(runRoot, descriptor.assignment.native_path);
+      await tool('write-output', { path: native, content: JSON.stringify(output) });
+      row.native = relative(runRoot, native).replaceAll('\\','/');
+      if (role === 'translation') {
+        const response = JSON.parse((await tool('translation-checkpoint')).content);
+        const progress = response.progress ?? response;
+        for (const key of ['remaining_sections', 'remaining_knowledge', 'remaining_presentation_text'])
+          assert.deepEqual(progress[key], [], JSON.stringify(progress));
+        row.checkpoint = true;
+      }
+      await h.roles.after({ binding: h.controller(), event: { ...toolEvent, status: 'completed', result: {
+        content: [{ type: 'text', text: 'Synthetic subagent callback (sessionID: ' + childID + ').' }],
+        metadata: { sessionID: childID, status: 'running' },
+      } } });
+      h.sessions.set(childID, { ...childSession, outcome: 'succeeded', time: { idle: Date.now() + 1 } });
+      const accepted = JSON.parse((await h.roles.operate({ binding: h.controller(), operation: 'collect',
+        args: { action_id: action.action_id } })).content);
+      assert.deepEqual(accepted, [{ action_id: action.action_id, status: 'accepted' }]);
+      row.accepted = true;
+      action = await h.invoke('next');
+    }
+    assert.equal(action.status, 'reading_complete', JSON.stringify(action));
+    assert.deepEqual(report.roles.map(row => row.role), rolesOrder);
+    const candidate = join(directory, 'candidates', runId);
+    const files = await readdir(candidate, { recursive: true });
+    const notes = files.filter(path => /Wiki[\\/](?:sources|translations)[\\/].*\.md$/u.test(path));
+    assert.equal(notes.length, 2);
+    const [en, zh] = await Promise.all([
+      readFile(join(candidate, notes.find(path => /sources/u.test(path))), 'utf8'),
+      readFile(join(candidate, notes.find(path => /translations/u.test(path))), 'utf8'),
+    ]);
+    assert.match(en, /8 of 10/);
+    assert.match(zh, /10 名参与者中，有 8 人/);
+    assert.match(en, /figure\.png/);
+    assert.match(zh, /figure\.png/);
+    assert.equal(await readFile(controlOutside,'utf8'), '{"protected":true}');
+    report.final = { status: action.status, publishable: action.publishable, budget: action.summary?.budget,
+      notes: notes.map(path => path.replaceAll('\\','/')), note_sha256: [sha(en),sha(zh)] };
+    report.checks.push('two notes contain registered figure and same comparison', 'adjacent fixture never modified');
+    report.status = 'pass';
+  } catch (error) {
+    report.error = String(error);
+    throw error;
+  } finally {
+    if (process.env.APA_BILINGUAL_PLUGIN_REPORT) await writeFile(process.env.APA_BILINGUAL_PLUGIN_REPORT, JSON.stringify(report, null, 2) + '\n');
+  }
+});
