@@ -7,6 +7,7 @@ import { inspectApaConfig, resolveApaConfig } from '../lib/apa-config.mjs';
 import { DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, configuredReadingProfile, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
 import { SOURCE_ONLY_LANGUAGE_HANDOFF } from './reading-language-handoff.mjs';
 import { deriveConfiguredMaxCalls } from './configured-reading.mjs';
+import { createConfiguredApaRoleModelPolicy, validHostApiAuthorization } from '../apa-model-policy.mjs';
 import { assertReadingFirstRegisteredSourcesCurrent } from './reading-first-publication.mjs';
 import { readReadingFirstPublicationQueue } from './reading-first-publication-queue.mjs';
 import { withReadingRuntimeConsumer } from './reading-runtime-cleanup.mjs';
@@ -49,7 +50,7 @@ async function batchLocation(root, batchId, create = false) {
 }
 
 function budgetOptions(paper, defaults, presentationMode) {
-  const { authorizationId, maxTotalCalls, maxCalls, includeRepairs, sessionContext, enrichmentPolicy,
+  const { authorizationId, maxTotalCalls, maxCalls, includeRepairs, sessionContext, enrichmentPolicy, hostApiAuthorization, sourceLanguage,
     instructionProfile = DEFAULT_CONFIGURED_INSTRUCTION_PROFILE } = { ...defaults, ...paper };
   configuredReadingProfile(instructionProfile, { creating: true });
   const cap = presentationMode === 'reading-editor' ? 8 : 6;
@@ -62,8 +63,12 @@ function budgetOptions(paper, defaults, presentationMode) {
     || sessionContext.reasoning_effort !== undefined && sessionContext.effort !== undefined && sessionContext.reasoning_effort !== sessionContext.effort) {
     fail('READING_BATCH_SESSION_CONTEXT_INVALID');
   }
+  if (hostApiAuthorization !== undefined && !validHostApiAuthorization(hostApiAuthorization)) fail('HOST_ROLE_API_AUTHORIZATION_INVALID');
+  if (sourceLanguage !== undefined && !['en', 'zh-CN'].includes(sourceLanguage)) fail('READING_BATCH_SOURCE_LANGUAGE_INVALID');
   return { authorizationId, maxCalls: count, maxTotalCalls, includeRepairs: includeRepairs === true, instructionProfile,
     sessionContext: { model: sessionContext.model, ...(effort === undefined ? {} : { reasoning_effort: effort }) },
+    ...(hostApiAuthorization === undefined ? {} : { hostApiAuthorization }),
+    ...(sourceLanguage === undefined ? {} : { sourceLanguage }),
     ...(enrichmentPolicy === undefined ? {} : { enrichmentPolicy }) };
 }
 
@@ -146,7 +151,11 @@ export async function prepareReadingBatch({ vaultRoot, batchId = 'batch-' + rand
       row.sources.push(await identifySource(input.pdf, 'paper', true));
       for (const [i, path] of (input.supplements ?? []).entries()) row.sources.push(await identifySource(path, 'supplement-' + (i + 1), false));
       row.options = budgetOptions(input, defaults, inspection.config.reading.presentation_mode);
-      resolveApaConfig({ config: inspection.config, repoRoot: root, mainSession: row.options.sessionContext });
+      const { roles } = resolveApaConfig({ config: inspection.config, repoRoot: root, mainSession: row.options.sessionContext,
+        hostProfile: input.hostProfile ?? defaults.hostProfile, sourceLanguage: row.options.sourceLanguage });
+      if (Object.values(roles).some(role => role.host_api || role.inactive_host_api)) {
+        row.frozenRolePolicy = createConfiguredApaRoleModelPolicy(row.options.sessionContext, roles);
+      }
     } catch (error) {
       row.error = { code: errorCode(error), ...(error.details ? { details: error.details } : {}) };
     }
@@ -180,6 +189,7 @@ export async function prepareReadingBatch({ vaultRoot, batchId = 'batch-' + rand
           marker = { schema_version: 'reading-batch-run-1.0', vault_root: root, batch_id: batchId,
             run_id: runId, run_root: runRoot, snapshot_hash: captured.snapshot_hash, snapshot_fingerprint: captured.fingerprint,
             configuration_fingerprint: inspection.fingerprint, options,
+            ...(row.frozenRolePolicy ? { role_model_policy: row.frozenRolePolicy } : {}),
             sources: prepared.scientificInput.sources, source_access: READ_ONLY_SOURCE_ACCESS, source_locations: prepared.source_locations,
             ...(isContentCompleteReadingProfile(options.instructionProfile) ? { language_handoff: SOURCE_ONLY_LANGUAGE_HANDOFF } : {}),
             ...(input.paperId ? { paper_id: input.paperId } : {}) };
@@ -221,7 +231,7 @@ async function paperStatus(root, row, queue) {
     observed_calls: row.status === 'prepared' ? 0 : null, issued_unconfirmed: row.status === 'prepared' ? 0 : null,
     remaining_total: row.budget?.max_total_calls,
   } });
-  let summary = initial, raw = [], publication = null;
+  let summary = initial, raw = [], publication = null, terminalStatus = null;
   if (row.status === 'prepared') {
     try {
       if (!isAbsolute(row.run_root) || await realpath(row.run_root) !== row.run_root) fail('READING_BATCH_RUN_RECORD_INVALID');
@@ -233,7 +243,7 @@ async function paperStatus(root, row, queue) {
       }
       const terminal = await readBatchJson(join(row.run_root, 'runtime-terminal.json'), 8192);
       if (terminal && terminal.run_id === row.run_id && ['published', 'terminated', 'completed_with_limits'].includes(terminal.status)) {
-        summary = { ...summary, status: terminal.status, pending_decision: null, next_action: null };
+        terminalStatus = terminal.status;
       }
     } catch (error) {
       summary = { ...initial, status: 'status_unavailable', error: errorCode(error) };
@@ -245,11 +255,20 @@ async function paperStatus(root, row, queue) {
     raw = rawRows(entry.result);
     publication = 'published';
   }
-  if (publication) summary = { ...summary, stage: 'publication', status: publication, pending_decision: null, next_action: null };
-  const pending = entry?.status === 'awaiting_reapproval'
-    ? { action: 'await-user', kind: 'publication-reapproval', code: null } : summary.pending_decision;
+  if (publication || terminalStatus) {
+    delete summary.action_id;
+    summary = { ...summary, ...(publication ? { stage: 'publication' } : {}), status: publication ?? terminalStatus,
+      pending_decision: null, next_action: null, task: null };
+  } else if (entry?.status === 'awaiting_reapproval') {
+    delete summary.action_id;
+    summary = { ...summary, stage: 'publication', status: entry.status, next_action: 'await-user', task: null,
+      pending_decision: { action: 'await-user', kind: 'publication-reapproval',
+        code: typeof entry.error?.code === 'string' ? [...entry.error.code].slice(0, 128).join('') : null,
+        authorization_id: [...entry.authorization_id].slice(0, 128).join(''),
+        approval_sha256: entry.approval_sha256 } };
+  }
   const error = row.error?.code;
-  return { ...summary, pending_decision: pending,
+  return { ...summary,
     ...(error ? { error } : {}),
     publication_queue: entry ? { status: entry.status, position: entry.status === 'published' ? null
       : queue.slice(0, queueIndex + 1).filter(item => item.status !== 'published').length } : null,

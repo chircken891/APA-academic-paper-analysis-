@@ -297,8 +297,89 @@
     "readingModelChoice": {
       "oneOf": [
         { "$ref": "#/definitions/modelChoice" },
-        { "$ref": "#/definitions/externalApiChoice" }
+        { "$ref": "#/definitions/externalApiChoice" },
+        { "$ref": "#/definitions/hostApiChoice" }
       ]
+    },
+    "hostApiChoice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "provider", "model"],
+      "properties": {
+        "mode": { "const": "host-api" },
+        "provider": { "$ref": "#/definitions/hostRoleModelIdentifier" },
+        "model": { "$ref": "#/definitions/hostRoleModelIdentifier" },
+        "reasoning_effort": { "$ref": "#/definitions/serviceReasoningEffort" }
+      }
+    },
+    "hostRoleModelIdentifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/#@+~-]{0,191}$"
+    },
+    "serviceReasoningEffort": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "hostRoleModelRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model", "proof", "service", "arguments"],
+      "properties": {
+        "provider": { "$ref": "#/definitions/hostRoleModelIdentifier" },
+        "model": { "$ref": "#/definitions/hostRoleModelIdentifier" },
+        "reasoning_effort": { "$ref": "#/definitions/serviceReasoningEffort" },
+        "proof": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source", "reference", "revision"],
+          "properties": {
+            "source": { "enum": ["tool-enumeration", "registered-mapping"] },
+            "reference": { "type": "string", "pattern": "\\S" },
+            "revision": { "$ref": "#/definitions/hostRoleModelIdentifier" },
+            "selector_argument": { "$ref": "#/definitions/hostArgumentName" }
+          }
+        },
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reference", "credential"],
+          "properties": {
+            "reference": { "type": "string", "pattern": "\\S" },
+            "credential": { "enum": ["host-login", "host-reference", "apa-only", "unknown"] },
+            "credential_reference": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$" }
+          }
+        },
+        "arguments": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/definitions/hostArgumentName" },
+          "additionalProperties": { "$ref": "#/definitions/hostRoleModelIdentifier" }
+        },
+        "result_model": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "value"],
+          "dependencies": { "source": ["reference"], "reference": ["source"] },
+          "properties": {
+            "path": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "$ref": "#/definitions/hostArgumentName" } },
+            "value": { "$ref": "#/definitions/hostRoleModelIdentifier" },
+            "source": { "const": "host-execution-metadata" },
+            "reference": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scope", "reference"],
+          "anyOf": [{ "required": ["requests_argument"] }, { "required": ["tokens_argument"] }],
+          "properties": {
+            "scope": { "const": "task-lifetime" },
+            "requests_argument": { "$ref": "#/definitions/hostArgumentName" },
+            "tokens_argument": { "$ref": "#/definitions/hostArgumentName" },
+            "reference": { "type": "string", "pattern": "\\S" }
+          }
+        }
+      }
     },
     "externalApiChoice": {
       "type": "object",
@@ -467,6 +548,7 @@
           }
         },
         "dispatch": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/hostDispatch" }] },
+        "role_model_routes": { "type": "array", "items": { "$ref": "#/definitions/hostRoleModelRoute" } },
         "tool_requirements": {
           "type": "object",
           "minProperties": 1,

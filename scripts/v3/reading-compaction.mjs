@@ -1,6 +1,7 @@
 // Forced stage compaction reminders. The Controller only builds the reminder text; it never measures context,
-// invokes compaction, records the user's reply or writes host settings. Automatic compaction is the host threshold setting.
-export const COMPACTION_POLICY = 'boundary-reminders-2.0';
+// invokes compaction or writes host settings. The reading session owns the pause and its reply.
+export const LEGACY_COMPACTION_POLICY = 'boundary-reminders-2.0';
+export const COMPACTION_POLICY = 'boundary-reminders-3.0';
 const stageGuidance = {
   'evidence-accepted': ['Evidence 完成', '保留研究问题、研究设计、数据来源、证据定位与尚未报告的内容；下一步由 Methods 和 Results 基于已接受证据继续。'],
   'methods-results-accepted': ['Methods/Results 完成', '保留关键方法、结果、数值及单位、比较条件、公式和表图定位、方法背景与本文参数的区别、局限和待解决分歧；下一步继续 Interpretation、Synthesizer 和 Integrator。'],
@@ -36,15 +37,15 @@ function stageCompactionPrompt(id, continuation = {}) {
   ].join('\n\n');
 }
 
-export function createCompactionPolicy() {
-  return { profile: COMPACTION_POLICY };
+export function createCompactionPolicy(profile = COMPACTION_POLICY) {
+  return { profile };
 }
 
 export function compactionEnabled(binding) {
-  return binding?.compaction_policy?.profile === COMPACTION_POLICY;
+  return [LEGACY_COMPACTION_POLICY, COMPACTION_POLICY].includes(binding?.compaction_policy?.profile);
 }
 
-/** The reminder shown once per stage boundary; the session pauses and continues on the user's next reply. */
+/** Build the stage reminder from the current checkpoint. */
 export function compactionReminder(id, continuation) {
   if (!stageGuidance[id]) throw Object.assign(new Error('APA_COMPACTION_BOUNDARY_INVALID'), { code: 'APA_COMPACTION_BOUNDARY_INVALID' });
   const compaction_prompt = stageCompactionPrompt(id, continuation);

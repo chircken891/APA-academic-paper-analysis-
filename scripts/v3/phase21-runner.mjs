@@ -10,7 +10,10 @@ import { getRunControlForDispatch } from './owned-artifact-store.mjs';
 import { recordEvidenceCase, validateEvaluationApprovalPacket } from './phase21-evaluation-driver.mjs';
 import { assertReadingSourceOutputPath, assertReadingSourceUnchanged } from './reading-source-policy.mjs';
 import { parseOpenCodeGoResponse } from './opencode-go-executor.mjs';
-import { DEFAULT_APA_REASONING_EFFORT, APA_VERIFIER_ROLES, resolveApaRoleModel, validateApaRoleModelPolicy, hostDispatchArgumentsMatch, validHostDispatch, extractHostTaskHandle, OPENCODE_GO_ACTION, OPENCODE_GO_BACKEND, OPENCODE_GO_ENDPOINT, OPENCODE_GO_EXECUTION_VERSION, validExternalApiBudget, openCodeGoRoleCapability } from '../apa-model-policy.mjs';
+import { DEFAULT_APA_REASONING_EFFORT, APA_VERIFIER_ROLES, resolveApaRoleModel, validateApaRoleModelPolicy, hostDispatchArgumentsMatch, validHostDispatch, extractHostTaskHandle, OPENCODE_GO_ACTION, OPENCODE_GO_BACKEND, OPENCODE_GO_ENDPOINT, OPENCODE_GO_EXECUTION_VERSION, validExternalApiBudget, openCodeGoRoleCapability, validHostApiAuthorization } from '../apa-model-policy.mjs';
+import { observeHostRoleModel } from '../lib/apa-host-role-model.mjs';
+import { hostApiPathsCovered } from '../lib/reading-preflight.mjs';
+import { validateHostReceiptEvidence } from './reading-host-evidence.mjs';
 
 const READING_FIRST_ROLE_ORDER = ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'integration'];
 const READING_FIRST_HOST_ROLES = [...READING_FIRST_ROLE_ORDER, 'comparison', 'ledger', 'english-writer', 'chinese-writer', 'translation', 'reading-editor', 'independent-verifier'];
@@ -120,8 +123,16 @@ function validateDispatchedHostScope(packet) {
   if (!validateApaRoleModelPolicy(rolePolicy)) fail('HOST_ROLE_MODEL_POLICY_INVALID');
   const profile = resolveApaRoleModel(scope.role, rolePolicy.main_session, rolePolicy);
   if (packet.requested_model !== profile.model) fail('HOST_ROLE_MODEL_POLICY_MISMATCH');
+  const configuration = packet.backend.configuration;
+  const hostApiAuthorization = configuration.host_api_authorization;
+  if (profile.host_api && (!validHostApiAuthorization(hostApiAuthorization)
+    || !hostApiAuthorization.roles.includes(scope.role)
+    || !hostApiPathsCovered(hostApiAuthorization.read_paths, [packet.source.path])
+    || !dispatch.result_handle
+    || configuration.dispatch_message_profile !== INSTRUCTION_PATH_DISPATCH_PROFILE)) fail('HOST_ROLE_API_AUTHORIZATION_INVALID');
+  if (!profile.host_api && hostApiAuthorization !== undefined) fail('HOST_ROLE_API_AUTHORIZATION_INVALID');
   const message = args?.[dispatch.instruction_argument];
-  if (typeof message !== 'string' || !message.trim() || !hostDispatchArgumentsMatch(dispatch, args, profile)
+  if (typeof message !== 'string' || !message.trim() || !hostDispatchArgumentsMatch(dispatch, args, profile, hostApiAuthorization)
     || dispatch.task_name_argument && (typeof args[dispatch.task_name_argument] !== 'string' || !/^[a-z0-9_]+$/.test(args[dispatch.task_name_argument]))) fail('HOST_ARGUMENTS_INVALID');
   if (hash(Buffer.from(message)) !== packet.instruction_fingerprint) fail('HOST_INSTRUCTION_FINGERPRINT_MISMATCH');
   validateHostScopeLimits(packet);
@@ -465,6 +476,14 @@ export function ingestObservedRunStep({ packet, emittedStep, observation, store,
       && matchesNativeToolCall(approved, emittedStep, observation);
     const raw = typeof observation?.raw_result_text === 'string' ? observation.raw_result_text : null;
     const resultHandle = approved.host_action_scope.dispatch?.result_handle;
+    const nativeApi = approved.role_model_policy?.roles?.[approved.host_action_scope.role]?.host_api;
+    const rawHostReceipt = nativeApi && correlated && observation.evidence?.kind === 'raw';
+    let identity;
+    if (rawHostReceipt) validateHostReceiptEvidence(observation, { strict: true });
+    if (nativeApi) {
+      identity = rawHostReceipt && observation.status !== 'rejected'
+        ? observeHostRoleModel(nativeApi, parseHostJson(raw)) : { status: 'unknown', observed_model: null };
+    }
     const idPath = resultHandle ? null : approved.host_action_scope.result_bindings.agent_id;
     const returnedId = raw && idPath ? observedAgentId(raw, idPath) : null;
     const continuation = approved.host_action_scope.action === 'collaboration.followup_task';
@@ -481,7 +500,11 @@ export function ingestObservedRunStep({ packet, emittedStep, observation, store,
     const agentId = continuation ? previousObservation.agent_id : resultHandle ? hostHandle : idPath ? returnedId : hasReturn ? emittedStep?.action_id ?? null : null;
     const reason = !matching ? 'EMITTED_STEP_PACKET_SCOPE_MISMATCH' : !correlated ? 'OBSERVATION_CORRELATION_MISMATCH'
       : externalApi && !externalReceipt ? 'HOST_EXTERNAL_API_RECEIPT_INVALID'
-        : !hasReturn ? 'HOST_RAW_RESULT_REQUIRED' : !agentId && !resultHandle ? 'HOST_AGENT_ID_UNAVAILABLE'
+        : nativeApi && !rawHostReceipt ? 'HOST_ROLE_RAW_OBSERVATION_REQUIRED'
+        : nativeApi && observation.status === 'rejected' ? 'HOST_ROLE_DISPATCH_REJECTED'
+        : observation.status === 'rejected' ? 'HOST_OBSERVATION_STATUS_INVALID'
+        : identity?.status === 'conflict' ? 'HOST_ROLE_MODEL_IDENTITY_CONFLICT'
+        : !hasReturn ? 'HOST_RAW_RESULT_REQUIRED' : !agentId && (nativeApi || !resultHandle) ? 'HOST_AGENT_ID_UNAVAILABLE'
         : continuation && returnedId && returnedId !== agentId ? 'HOST_AGENT_ID_MISMATCH' : null;
     const result = {
       status: reason ? 'blocked' : 'observed', blocked_reason: reason, observed_at: now,
@@ -489,13 +512,16 @@ export function ingestObservedRunStep({ packet, emittedStep, observation, store,
       run_id: approved.run_id, user_approval_id: approved.user_approval_id, input_fingerprint: expectedFingerprint,
       source: structuredClone(approved.source),
       port: approved.backend.identity, role: approved.host_action_scope.role, output_path: approved.host_action_scope.output_path,
-      agent_id: reason ? null : agentId,
-      ...(resultHandle ? { host_task_handle_status: reason ? 'not_observed' : hostHandle ? 'extracted' : 'not_found_in_result_text' } : {}),
+      agent_id: reason && !(nativeApi && correlated && rawHostReceipt) ? null : agentId,
+      ...(resultHandle ? { host_task_handle_status: hostHandle && (!reason || nativeApi && correlated && rawHostReceipt) ? 'extracted' : reason ? 'not_observed' : 'not_found_in_result_text' } : {}),
       tool_call: structuredClone(observation?.tool_call ?? null),
       raw_result_text: raw, raw_result_sha256: raw !== null ? hash(Buffer.from(raw)) : null,
       evidence_tier: approved.intended_evidence_tier, execution_status: 'not_verified',
       correlation_basis: 'operator_recorded_not_platform_attested',
-      observed_model: externalReceipt?.observed_model ?? 'unknown', delivery: 'unverified', context_isolation: 'unknown', resource_availability: 'unknown', p20_e12: p20(),
+      observed_model: identity?.observed_model ?? externalReceipt?.observed_model ?? 'unknown',
+      ...(nativeApi ? { model_identity: identity.status, requested_model: approved.requested_model,
+        ...(rawHostReceipt ? { evidence: structuredClone(observation.evidence) } : {}) } : {}),
+      delivery: 'unverified', context_isolation: 'unknown', resource_availability: 'unknown', p20_e12: p20(),
     };
     result.observation_fingerprint = observationFingerprint(result);
     if (ledger) recordEvidenceCase({ ledger, caseId: 'P21-E12', expected: { host_observation: 'actual correlated tool return; delivery separately verified' }, actual: result, evidence: {
@@ -518,6 +544,51 @@ export function ingestObservedRunStep({ packet, emittedStep, observation, store,
     status: 'blocked', tier: 'host_observation', remaining_owner: 'approved-host-and-delivery-observation', resource_availability: 'unknown', p20_e12: p20(),
   } });
   return Object.freeze(result);
+}
+
+export function stopsNativeRoleAcceptance(observation) {
+  return observation?.model_identity !== undefined
+    && ['HOST_ROLE_DISPATCH_REJECTED', 'HOST_ROLE_MODEL_IDENTITY_CONFLICT'].includes(observation.blocked_reason);
+}
+
+/** Keep role material inside its assigned run directories or the user-approved read scope. */
+export function assertHostApiMaterialScope(authorization, binding, material) {
+  if (!authorization) return;
+  const paths = new Set();
+  function visit(value) {
+    if (typeof value === 'string' && isAbsolute(value) && !/[\r\n]/.test(value)) paths.add(value);
+    else if (value && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value)) {
+        if (key !== 'python') visit(child);
+      }
+    }
+  }
+  visit(material);
+  const setup = binding.configured_setup;
+  const figures = setup.results_resources?.figures_dir;
+  const roots = Object.values(setup.paths);
+  if (figures) roots.push(resolve(setup.knowledge_registry.vault_root, figures));
+  for (const path of paths) {
+    if (hostApiPathsCovered(authorization.read_paths, [path])) continue;
+    const assigned = roots.some(root => contained(root, path) && containedPhysicalPath(root, path));
+    if (!assigned) fail('HOST_ROLE_API_MATERIAL_SCOPE_INVALID');
+  }
+}
+
+function containedPhysicalPath(root, path) {
+  try {
+    if (realpathSync(root) !== root) return false;
+    return contained(root, realpathSync(path));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    const parent = resolve(path, '..');
+    if (path === root) return true;
+    return parent !== path && contained(root, parent) && containedPhysicalPath(root, parent);
+  }
+}
+
+function parseHostJson(raw) {
+  try { return JSON.parse(raw); } catch { return null; }
 }
 
 /** Drives a declared finite sequence through Plan 04 controls, never a duplicate scheduler. */

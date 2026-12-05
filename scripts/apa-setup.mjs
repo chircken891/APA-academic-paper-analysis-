@@ -4,15 +4,16 @@ import crypto from 'node:crypto';
 import { APA_EXTERNAL_API_OPTION, loadApaConfig, inspectApaConfig, applyApaConfigOperation, exportApaConfig, loadHostProfile, loadIssueLedger } from './lib/apa-config.mjs';
 import { loadExternalApiCapabilities } from './lib/apa-api-capabilities.mjs';
 import { checkPageGate } from './lib/apa-setup-issues.mjs';
+import { hostRoleModelIdentifier } from './lib/apa-host-role-model.mjs';
 
 function options(argv) {
   let [command, ...rest] = argv;
-  if (!['inspect', 'page', 'apply', 'export'].includes(command)) throw new Error('Usage: apa-setup inspect|page|apply|export [--repo-root path] [--file path] [--output path] [--overwrite] [--host-profile path] [--ledger path] [--external-api opencode-go --external-api-capabilities path]');
+  if (!['inspect', 'page', 'apply', 'export'].includes(command)) throw new Error('Usage: apa-setup inspect|page|apply|export [--repo-root path] [--file path] [--output path] [--overwrite] [--host-profile path] [--ledger path] [--host-api provider] [--external-api opencode-go --external-api-capabilities path]');
   const result = { command, repoRoot: process.cwd(), overwrite: rest.includes('--overwrite') };
   if (rest.filter(item => item === '--overwrite').length > 1) throw new Error('APA_SETUP_ARGUMENT_INVALID');
   rest = rest.filter(item => item !== '--overwrite');
   for (let index = 0; index < rest.length; index += 2) {
-    const key = { '--repo-root': 'repoRoot', '--file': 'file', '--output': 'output', '--capability': 'capability', '--host-profile': 'hostProfile', '--ledger': 'ledger', '--external-api': 'externalApi', '--external-api-capabilities': 'externalApiCapabilities' }[rest[index]];
+    const key = { '--repo-root': 'repoRoot', '--file': 'file', '--output': 'output', '--capability': 'capability', '--host-profile': 'hostProfile', '--ledger': 'ledger', '--host-api': 'hostApiProvider', '--external-api': 'externalApi', '--external-api-capabilities': 'externalApiCapabilities' }[rest[index]];
     if (!key || !rest[index + 1] || rest[index + 1].startsWith('--') || result[key] && key !== 'repoRoot') throw new Error('APA_SETUP_ARGUMENT_INVALID');
     result[key] = rest[index + 1];
   }
@@ -21,6 +22,7 @@ function options(argv) {
   if (result.overwrite && (command !== 'export' || !result.output)) throw new Error('APA_SETUP_ARGUMENT_INVALID');
   if (result.hostProfile && !['inspect', 'page'].includes(command)) throw new Error('APA_SETUP_ARGUMENT_INVALID');
   if (result.ledger && (command !== 'page' || !result.hostProfile)) throw new Error('APA_SETUP_ARGUMENT_INVALID');
+  if (result.hostApiProvider && (command !== 'page' || !hostRoleModelIdentifier(result.hostApiProvider))) throw new Error('APA_SETUP_ARGUMENT_INVALID');
   if (result.externalApi && (command !== 'page' || result.externalApi !== APA_EXTERNAL_API_OPTION.provider)) throw new Error('APA_SETUP_ARGUMENT_INVALID');
   if (result.externalApiCapabilities && !result.externalApi) throw new Error('APA_SETUP_ARGUMENT_INVALID');
   if (result.capability && (command !== 'inspect' || !['query', 'reading'].includes(result.capability))) throw new Error('APA_SETUP_ARGUMENT_INVALID');
@@ -64,7 +66,7 @@ try {
     const { renderApaSetupPage } = await import('./setup/apa-setup-page.mjs');
     const queryInspection = inspectApaConfig({ repoRoot: args.repoRoot, capability: 'query' });
     const externalApiCapabilities = args.externalApiCapabilities ? loadExternalApiCapabilities(path.resolve(args.externalApiCapabilities)) : undefined;
-    const html = renderApaSetupPage({ snapshot, inspection, queryInspection, hostProfile, repoRoot: args.repoRoot, externalApiCapabilities });
+    const html = renderApaSetupPage({ snapshot, inspection, queryInspection, hostProfile, repoRoot: args.repoRoot, externalApiCapabilities, hostApiProvider: args.hostApiProvider });
     fs.mkdirSync(path.dirname(output), { recursive: true });
     fs.writeFileSync(output, html);
     result = { output, fingerprint: snapshot.fingerprint };

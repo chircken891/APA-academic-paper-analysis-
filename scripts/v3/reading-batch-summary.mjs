@@ -59,24 +59,33 @@ export function assertBatchRunOptions(marker, options, { manifest, configuration
   const received = { authorizationId: options.authorizationId, maxCalls: options.maxCalls,
     maxTotalCalls: options.maxTotalCalls, includeRepairs: options.includeRepairs === true,
     sessionContext: { model: session?.model, ...(effort === undefined ? {} : { reasoning_effort: effort }) },
+    ...(options.hostApiAuthorization === undefined ? {} : { hostApiAuthorization: options.hostApiAuthorization }),
     ...(options.enrichmentPolicy === undefined ? {} : { enrichmentPolicy: options.enrichmentPolicy }) };
   // Existing batch records without this field were created under 2.2.
-  const { instructionProfile: frozenProfile = 'configured-reading-2.2', ...frozenOptions } = marker.options ?? {};
+  const { instructionProfile: frozenProfile = 'configured-reading-2.2', sourceLanguage, ...frozenOptions } = marker.options ?? {};
   const { instructionProfile = frozenProfile } = options;
   if (marker.vault_root !== options.repoRoot || marker.snapshot_fingerprint !== manifest?.fingerprint
     || marker.configuration_fingerprint !== configurationFingerprint || instructionProfile !== frozenProfile
+    || sourceLanguage !== undefined && sourceLanguage !== options.sourceLanguage
     || !isDeepStrictEqual(received, frozenOptions)
     || !isDeepStrictEqual(sourceIdentity(options.scientificInput?.sources), sourceIdentity(marker.sources))
     || marker.paper_id && marker.paper_id !== options.scientificInput?.identity?.paper_id) fail('READING_BATCH_RUN_OPTIONS_CHANGED');
   return frozenProfile;
 }
 
-export function projectBatchCheckpoint({ runId, stage, status, action, kind, code, task, budget, checkpoint } = {}) {
+export function projectBatchCheckpoint({ runId, stage, status, action, kind, code, task, actionId, boundaryId, pauseId, budget, checkpoint } = {}) {
+  const shortActionId = text(actionId);
+  const shortBoundaryId = text(boundaryId);
+  const shortPauseId = text(pauseId);
   return {
     schema_version: PROFILE, run_id: text(runId), stage: text(stage), status: text(status),
     next_action: text(action), task: text(task),
+    ...(shortActionId ? { action_id: shortActionId } : {}),
     pending_decision: ['await-user', 'provide-input', 'reconcile'].includes(action)
-      ? { action, kind: text(kind), code: text(code) } : null,
+      ? { action, kind: text(kind), code: text(code),
+        ...(shortActionId ? { action_id: shortActionId } : {}),
+        ...(shortBoundaryId ? { boundary_id: shortBoundaryId } : {}),
+        ...(shortPauseId ? { pause_id: shortPauseId } : {}) } : null,
     budget: {
       initial_dispatches: count(budget?.initial_dispatches), continuations: count(budget?.continuations),
       total_used: count(budget?.total_used), reserved: count(budget?.reserved), occupied: count(budget?.occupied),
@@ -95,6 +104,24 @@ export async function writeBatchCheckpoint(runRoot, values) {
   await replaceBatchJson(join(runRoot, SUMMARY_FILE), bytes);
 }
 
+// Called by session producers while holding the run consumer lock. Observations
+// update progress without replacing the last action unless they resolve it.
+export async function updateBatchCheckpoint(runRoot, values, { clearDecisionKind, clearActionId } = {}) {
+  const previous = await readBatchCheckpoint(runRoot, values.runId);
+  const decision = previous?.pending_decision;
+  const resolved = clearDecisionKind !== undefined && clearDecisionKind === decision?.kind
+    || clearActionId !== undefined && text(clearActionId) === previous?.action_id;
+  await writeBatchCheckpoint(runRoot, {
+    ...values,
+    ...(previous && !resolved ? {
+      action: previous.next_action, actionId: previous.action_id,
+      kind: decision?.kind, code: decision?.code, boundaryId: decision?.boundary_id, pauseId: decision?.pause_id,
+      status: previous.pending_decision ? previous.status : values.status,
+      task: previous.next_action ? previous.task : values.task,
+    } : {}),
+  });
+}
+
 export async function replaceBatchJson(path, bytes) {
   const temporary = path + '.writing-' + randomUUID();
   await writeFile(temporary, bytes, { flag: 'wx' });
@@ -107,6 +134,7 @@ export async function readBatchCheckpoint(runRoot, runId) {
   if (!row) return null;
   if (row.schema_version !== PROFILE || row.run_id !== runId) fail('READING_BATCH_SUMMARY_INVALID');
   return projectBatchCheckpoint({ runId, stage: row.stage, status: row.status, action: row.next_action,
-    kind: row.pending_decision?.kind, code: row.pending_decision?.code, task: row.task,
+    kind: row.pending_decision?.kind, code: row.pending_decision?.code, task: row.task, actionId: row.action_id,
+    boundaryId: row.pending_decision?.boundary_id, pauseId: row.pending_decision?.pause_id,
     budget: row.budget, checkpoint: row.checkpoint });
 }

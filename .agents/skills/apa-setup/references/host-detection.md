@@ -21,7 +21,7 @@
   找不到能独立派发的工具时，`dispatch` 填 `null`。
 - 从本会话的工具定义提取全部必填参数，记录在档案顶层 `tool_requirements.dispatch`。调查续接能力时，同样填写 `tool_requirements.continuation`。两项各含 `tool`、`required_arguments` 和指向工具定义的 `reference`。工具没有必填参数时可以登记空列表，查不到签名时省略该项。
 - 对允许用模型标识选择档位的宿主，把工具实际接受的完整标识列入模型选项。例如 OpenCode 可列出 `provider/model#high`，该条目的 `reasoning_efforts` 为空，主会话的已知变体使用同一写法。
-- **可用模型**（`models`）：只列派发工具实际能接受的模型。`model_argument` 为 `null` 时，派发工具不接受任何模型选择，`models` 填空数组，所有角色只能“跟随主会话”；主会话用的是什么模型，写在 `session` 里。来源按可靠程度依次为：工具定义里的枚举值（`tool-schema`）、用户为本宿主配置的文件（`host-config`，如宿主配置或模型目录文件；只读取，不复制密钥、令牌或认证内容）、宿主官方文档（`host-docs`）。每个模型写出派发工具对它可用的推理强度档位，不支持推理强度时写空数组。档位只能取 `none minimal low medium high xhigh max ultra` 中的值；宿主用别的叫法时，在 `notes` 里写明对应关系，对应不上的不填。无法列举时 `models` 填空数组，来源写 `unavailable`。
+- **可用模型**（`models`）：只列派发工具实际能接受的模型。`model_argument` 为 `null` 时，派发工具不接受任何模型选择，`models` 填空数组，普通原生角色可选“跟随主会话”。如果宿主能按名称派发已登记模型的子代理，把该选择单独记入 `role_model_routes`；主会话用的是什么模型，写在 `session` 里。来源按可靠程度依次为：工具定义里的枚举值（`tool-schema`）、用户为本宿主配置的文件（`host-config`，如宿主配置或模型目录文件；只读取，不复制密钥、令牌或认证内容）、宿主官方文档（`host-docs`）。每个模型写出派发工具对它可用的推理强度档位，不支持推理强度时写空数组。档位只能取 `none minimal low medium high xhigh max ultra` 中的值；宿主用别的叫法时，在 `notes` 里写明对应关系，对应不上的不填。无法列举时 `models` 填空数组，来源写 `unavailable`。
 
 重复自检时，先读取当前项目已保存配置、归属明确的旧宿主档案，以及 `config/backups/<owner>/` 中的自有适配说明和入口；旧档案按其已知路径读取，不按时间最新一份直接认定归属。核对当前工具定义、宿主版本、实际生效设置与入口是否变化。有效的自有补丁继续复用，将仍有效的 `capabilities`、`achievement` 和 `adapters` 声明及来源纳入本次档案；仅针对变化、缺失或失效项补充调查，必要时新建独立补丁。不得因再次自检而丢弃已有成果、重复安装或从头重建全部适配。旧档案缺少达成方式时补充该项证据，不将其他有效项一并重做。
 
@@ -115,4 +115,36 @@
 ```
 
 `effective_target_verified` 只表示是否已核实覆盖指向启用的后端，不表示实际压缩已发生。自检不修改宿主设置，也不启动宿主或模型；真实试验及应用阈值须另获明确授权，并保留压缩事件、计量口径和压缩后关键信息的验证结果。
+
+## OpenCode V2 命名子代理
+
+如果当前 OpenCode 的 `subagent` 工具已支持直接传入模型，且服务目录能核对用户所选的模型和档位，可直接登记该工具的实际模型参数。使用已登记的角色名称选择模型时，需要同时核对落盘设置和新会话的实际派发能力。以下示例使用占位的服务与模型。[OpenCode 角色配置](https://opencode.ai/docs/agents/) · [OpenCode 子代理工具](https://opencode.ai/docs/tools/#subagent)
+
+```powershell
+node scripts/setup/apa-host-settings.mjs plan --host opencode --capability role_model --scope project --repo-root "<项目目录>" --agent-id apa-evidence --host-model "provider-id/model-id#high"
+```
+
+确认后，以同样的选项将 `plan` 改为 `apply`，并传入 `--confirm --plan-fingerprint <预览指纹>`。回读的 `registration_evidence` 给出文件、`agents.apa-evidence.model`、已登记的模型串和该配置项指纹。`host_session_load: not_run` 表示文件写入已经核对，宿主加载仍待观察。若配置已经存在，也可重新用 `plan` 读取该配置项的实际证据。
+
+新会话中，检查当前宿主的有效角色目录或设置及派发权限，确认 `apa-evidence` 可供当前 `subagent` 工具选择。将工具定义中实际可用的名称和必填字段写入 `dispatch` 与 `tool_requirements.dispatch`。例如，若所见工具要求 `agent`、`description`、`prompt`，`dispatch` 用 `description` 传任务名、`prompt` 传指令。普通角色可沿用 `fixed_arguments.agent: general`，已有模型登记的角色通过映射选择 `apa-evidence`。按实际原始回执格式登记 `dispatch.result_handle` 以提取 `sessionID`。没有枚举接口时，可用新会话实际生效的角色登记、工具参数和权限作为静态依据。尚未看到生效证据时，先保留在配置阶段。
+
+两份证据齐备后，手工将当前回读的 `reference` 和 `revision` 及当前会话核对结果登记到对应 `role_model_routes` 项。示例只表示字段关系：
+
+```json
+{
+  "provider": "provider-id",
+  "model": "model-id",
+  "reasoning_effort": "high",
+  "proof": {
+    "source": "registered-mapping",
+    "reference": "opencode.jsonc#agents.apa-evidence.model / 当前会话 subagent.agent",
+    "revision": "sha256:<registration_evidence 的实际摘要>",
+    "selector_argument": "agent"
+  },
+  "service": { "reference": "当前宿主已连接的服务目录", "credential": "host-login" },
+  "arguments": { "agent": "apa-evidence" }
+}
+```
+
+新建或恢复运行前重新核对实际角色配置项指纹和当前会话的工具声明。映射只表明首个获批角色可以按此参数派发。若宿主提供可核对的执行模型元数据，用 `result_model.source: host-execution-metadata` 及 `reference`、`path`、`value` 声明身份来源。仅返回 `sessionID` 时可以登记子代理句柄，模型身份仍为 `unknown`。
 

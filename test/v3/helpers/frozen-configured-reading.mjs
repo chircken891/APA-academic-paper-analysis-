@@ -9,6 +9,15 @@ const frozenProfile = 'configured-reading-2.2';
 const currentProfile = 'configured-reading-2.4';
 const template = 'Templates/apa-v3/研究导图模板.canvas';
 
+/** Keep the boundary contract at its original version in a synthetic frozen checkout. */
+export async function freezeLegacyCompaction(destination) {
+  const file = join(destination, 'scripts/v3/configured-reading.mjs');
+  const current = await readFile(file, 'utf8');
+  const historical = current.replace('compactionPolicy: COMPACTION_POLICY,', "compactionPolicy: 'boundary-reminders-2.0',");
+  assert.notEqual(historical, current, `Expected the default compaction policy at ${file}`);
+  await writeFile(file, historical);
+}
+
 /** Build a synthetic pre-cutover checkout inside an existing test fixture. */
 export async function copyFrozenReading22(destination) {
   for (const path of ['scripts', 'Schema', 'prompts', 'docs/apa-v3', 'package.json']) {
@@ -42,6 +51,7 @@ export async function enableFrozenReading22(destination) {
       'sources: prepared.scientificInput.sources,');
   assert.ok(legacyBatch.includes('sourceAccess: null') && !legacyBatch.includes('source_access: READ_ONLY_SOURCE_ACCESS'));
   await writeFile(batchFile, legacyBatch);
+  await freezeLegacyCompaction(destination);
   return destination;
 }
 
@@ -62,6 +72,7 @@ export async function copyFrozenReading23(destination) {
   const historical = current.replace(/(\[METHODS_FIRST_READING_PROFILE\]: Object\.freeze\(\{\s+allowCreation: )(?:false|true),/, '$1true,');
   assert.match(historical, /\[METHODS_FIRST_READING_PROFILE\]: Object\.freeze\(\{\s+allowCreation: true,/);
   await writeFile(file, historical);
+  await freezeLegacyCompaction(destination);
   return destination;
 }
 

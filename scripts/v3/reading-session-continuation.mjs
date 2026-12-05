@@ -2,6 +2,8 @@ import { configuredReadingProfile } from '../lib/reading-profiles.mjs';
 import { assertBatchRunOptions, readBatchRun } from './reading-batch-summary.mjs';
 import { READ_ONLY_SOURCE_ACCESS } from './reading-source-policy.mjs';
 import { SOURCE_ONLY_LANGUAGE_HANDOFF } from './reading-language-handoff.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { validateApaRoleModelPolicy } from '../apa-model-policy.mjs';
 
 const verifiedContinuations = new WeakMap();
 const fail = code => { throw Object.assign(new Error(code), { code }); };
@@ -26,6 +28,10 @@ export async function resolveReadingSessionContinuation({ options, inspection, r
   if (batchRun?.source_access !== undefined && (batchRun.source_access !== READ_ONLY_SOURCE_ACCESS
     || !Array.isArray(batchRun.source_locations))) fail('READING_BATCH_RUN_RECORD_INVALID');
   if (batchRun?.language_handoff !== undefined && batchRun.language_handoff !== SOURCE_ONLY_LANGUAGE_HANDOFF) fail('READING_BATCH_RUN_RECORD_INVALID');
+  if (batchRun?.role_model_policy !== undefined && (!validateApaRoleModelPolicy(batchRun.role_model_policy)
+    || !batchRun.role_model_policy.roles || !isDeepStrictEqual(batchRun.role_model_policy.main_session, batchRun.options.sessionContext))) {
+    fail('READING_BATCH_RUN_RECORD_INVALID');
+  }
   verifiedContinuations.set(context, { runId: options.runId, repoRoot: options.repoRoot, instructionProfile, batchRun,
     languageHandoff: batchRun?.language_handoff ?? languageHandoff });
   return { options: { ...options, instructionProfile }, batchRun, context };
@@ -33,6 +39,10 @@ export async function resolveReadingSessionContinuation({ options, inspection, r
 
 export function readingSessionFrozenLanguageHandoff(context) {
   return verifiedContinuations.get(context)?.languageHandoff;
+}
+
+export function readingSessionFrozenRolePolicy(context) {
+  return verifiedContinuations.get(context)?.batchRun?.role_model_policy;
 }
 
 export function readingSessionSourcePreparation(context) {

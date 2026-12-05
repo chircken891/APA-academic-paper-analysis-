@@ -76,7 +76,15 @@ test('same-tool continuation uses the observed agent and task label from the ori
   const options = { hostName: report.host, handle: 'child', message: 'continue', originalDispatchArguments: original,
     originalParentSessionId: 'parent', currentParentSessionId: 'parent' };
   assert.deepEqual(resolveHostContinuation(report, options).arguments, { sessionID: 'child', prompt: 'continue', agent: 'general', description: 'methods' });
-  assert.equal(resolveHostContinuation(report, { ...options, currentParentSessionId: 'other' }).status, 'blocked');
+  assert.deepEqual(resolveHostContinuation(report, { ...options, currentParentSessionId: 'other' }), {
+    status: 'blocked', code: 'HOST_CONTINUATION_PARENT_SESSION_MISMATCH', original_parent_session_id: 'parent',
+  });
+  assert.deepEqual(resolveHostContinuation(report, { ...options, currentParentSessionId: undefined }), {
+    status: 'blocked', code: 'HOST_CONTINUATION_PARENT_SESSION_UNKNOWN', original_parent_session_id: 'parent',
+  });
+  assert.deepEqual(resolveHostContinuation(report, { ...options, originalParentSessionId: undefined }), {
+    status: 'blocked', code: 'HOST_CONTINUATION_PARENT_SESSION_UNKNOWN',
+  });
   delete report.capabilities.task_continuation.continuation.from_dispatch_arguments;
   assert.deepEqual(resolveHostContinuation(report, options).missing_arguments, ['agent', 'description']);
 });

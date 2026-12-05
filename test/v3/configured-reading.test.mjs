@@ -88,6 +88,7 @@ for (const { instructionProfile, expectedVersion, handoffProfile } of [
   const prepared = prepareCurrentConfiguredReading({ ...options, authorizationId: 'synthetic' });
   const binding = prepared.runControl.reading_first_binding, setup = binding.configured_setup;
   assert.equal(setup.instruction_profile, 'configured-reading-' + expectedVersion);
+  assert.deepEqual(binding.compaction_policy, { profile: 'boundary-reminders-3.0' });
   assert.equal(binding.handoff_profile, handoffProfile);
   assert.equal(setup.frozen_support.science_index.metadata.profile, handoffProfile);
   assert.equal(binding.presentation_profile, 'reading-editor-1.5');
@@ -165,7 +166,7 @@ test('new configured writing refuses a missing instruction path', async t => {
   }), /READING_FIRST_INSTRUCTION_PATH_REQUIRED/);
 });
 
-test('new configured runs freeze the stage reminder profile without locking dispatch', async t => {
+test('a frozen 2.2 run retains the legacy stage reminder profile and dispatch policy', async t => {
   const { root } = await configuredRepo(t);
   let prepared;
   const runId = 'run_' + 'c'.repeat(32);

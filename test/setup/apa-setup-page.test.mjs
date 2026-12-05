@@ -807,6 +807,110 @@ test('a maintenance page retains saved API choices and their references without 
   } } });
 });
 
+test('host API role settings are opt-in and migration previews only selected roles', async t => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'apa-host-role-page-'));
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  const profile = {
+    ...hostProfile, models: [], sources: { ...hostProfile.sources, models: 'unavailable' },
+    dispatch: { ...hostProfile.dispatch, result_handle: { source: 'text', pattern: 'task=(\\S+)' } },
+    tool_requirements: { dispatch: { tool: 'Agent', required_arguments: ['prompt', 'model'], reference: 'tool-schema:Agent' } },
+    role_model_routes: [{
+      provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'max',
+      proof: { source: 'registered-mapping', reference: 'host-config:models', revision: 'test-v1' },
+      service: { reference: 'service-catalog:go', credential: 'host-login' },
+      arguments: { model: 'opencode-go/deepseek-v4.1-flash:max' }
+    }]
+  };
+  const profileFile = path.join(repoRoot, 'host-profile.json');
+  fs.writeFileSync(profileFile, JSON.stringify(profile));
+  const pageData = (...options) => {
+    const result = spawnSync(process.execPath, [path.resolve('scripts/apa-setup.mjs'), 'page', '--repo-root', repoRoot, '--host-profile', profileFile, ...options], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const html = fs.readFileSync(JSON.parse(result.stdout).output, 'utf8');
+    return JSON.parse(html.match(/<script id="apa-setup-data" type="application\/json">([^<]+)/)[1]);
+  };
+  const ordinary = pageData();
+  assert.equal(ordinary.setupDefaults.hostApi, undefined);
+  assert.equal(ordinary.hostProfile.role_model_routes, undefined);
+  const explicit = pageData('--host-api', 'opencode-go');
+  assert.equal(explicit.setupDefaults.hostApi.candidates.length, 1);
+  assert.equal(explicit.setupDefaults.hostApi.candidates[0].status, 'conditional', explicit.setupDefaults.hostApi.candidates[0].reason);
+  const fresh = mountFake({}, explicit.hostProfile, explicit.setupDefaults, repoRoot, explicit.snapshot);
+  fresh.choose('models.roles.translation', { mode: 'host-api' });
+  const freshChoice = fresh.named('models.roles.translation-host-api-choice');
+  freshChoice.value = freshChoice.children[1].value;
+  assert.match((await fresh.preview()).message, /采用本次检测/);
+  const hostChoice = fresh.named('host');
+  hostChoice.parent.parent.children[0].children[0].children[0].checked = true;
+  hostChoice.value = 'detected';
+  assert.deepEqual((await fresh.preview()).set.host, { name: profile.host, dispatch: profile.dispatch });
+  assert.equal(fs.existsSync(path.join(repoRoot, 'config', 'apa.local.json')), false);
+
+  const legacy = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'max', credential_env: 'APA_SYNTHETIC_GO_REF' };
+  const initial = applyApaConfigOperation({ repoRoot, operation: createOperation(loadApaConfig({ repoRoot }), { set: {
+    host: { name: profile.host, dispatch: profile.dispatch }, 'models.science': legacy, 'models.roles.translation': legacy
+  } }) });
+  const initialBytes = fs.readFileSync(initial.path);
+  const maintenance = pageData();
+  const page = mountFake(initial.config, maintenance.hostProfile, maintenance.setupDefaults, repoRoot, initial);
+  assert.ok(page.text().some(value => value.includes('旧 API 执行器') && value.includes('翻译') && value.includes('结果与图表')));
+  assert.equal(page.named('models.query-host-api-choice'), undefined);
+  const prefix = 'models.roles.translation';
+  const choose = () => {
+    const choice = page.named(`${prefix}-host-api-choice`);
+    assert.equal(choice.children.length, 2);
+    assert.equal(choice.children[1].textContent, 'opencode-go / deepseek-v4.1-flash · max');
+    choice.value = choice.children[1].value;
+    choice.dispatchEvent(new Event('change'));
+  };
+  page.choose(prefix, { mode: 'host-api' });
+  choose();
+  const migration = await page.preview();
+  const expected = { mode: 'host-api', provider: legacy.provider, model: legacy.model, reasoning_effort: legacy.reasoning_effort };
+  assert.deepEqual(migration.set[prefix], expected);
+  assert.equal(migration.set['models.science'], undefined);
+  assert.equal(JSON.stringify(migration.set).includes('APA_SYNTHETIC_GO_REF'), false);
+  assert.deepEqual(fs.readFileSync(initial.path), initialBytes);
+  page.choose('group-analysis', { mode: 'host-api' });
+  const groupChoice = page.named('group-analysis-host-api-choice');
+  groupChoice.value = groupChoice.children[1].value;
+  groupChoice.dispatchEvent(new Event('change'));
+  assert.deepEqual((await page.preview()).set['models.science'], expected);
+  const cancelGroup = groupChoice.parent.parent.children[0].children[0].children[0];
+  cancelGroup.checked = false;
+  cancelGroup.dispatchEvent(new Event('change'));
+  assert.equal((await page.preview()).set['models.science'], undefined);
+  assert.deepEqual(fs.readFileSync(initial.path), initialBytes);
+  const saved = applyApaConfigOperation({ repoRoot, operation: migration.payload });
+  assert.deepEqual(saved.config.models.science, legacy);
+  assert.deepEqual(saved.config.models.roles.translation, expected);
+});
+
+test('host API page explains absent mappings, required arguments and inherited main models', () => {
+  const provider = 'api-test';
+  const profile = {
+    ...hostProfile,
+    dispatch: { ...hostProfile.dispatch, result_handle: { source: 'text', pattern: 'task=(\\S+)' } },
+    tool_requirements: { dispatch: { tool: 'Agent', required_arguments: ['prompt', 'provider', 'model'], reference: 'tool-schema:Agent' } },
+    role_model_routes: [{ provider, model: 'chat',
+      proof: { source: 'tool-enumeration', reference: 'tool-schema:Agent', revision: 'test-v1' },
+      service: { reference: 'service-catalog:test', credential: 'host-login' }, arguments: { model: 'chat' }
+    }]
+  };
+  const cases = [
+    [profile, /必填.*provider/],
+    [{ ...profile, role_model_routes: [] }, /缺少.*映射/],
+    [{ ...profile, role_model_routes: [], dispatch: { ...profile.dispatch, model_argument: null } }, /沿用主会话/]
+  ];
+  for (const [detected, expected] of cases) {
+    const html = renderApaSetupPage({ snapshot, hostProfile: detected, hostApiProvider: provider });
+    const data = JSON.parse(html.match(/<script id="apa-setup-data" type="application\/json">([^<]+)/)[1]);
+    const page = mountFake(config, data.hostProfile, data.setupDefaults);
+    assert.ok(page.text().some(value => expected.test(value)), JSON.stringify(data.setupDefaults.hostApi));
+    assert.equal(page.named('models.roles.translation-host-api-choice'), undefined);
+  }
+});
+
 test('page accepts legacy profile and shows outstanding limits', t => {
   const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'apa-page-gate-'));
   t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));

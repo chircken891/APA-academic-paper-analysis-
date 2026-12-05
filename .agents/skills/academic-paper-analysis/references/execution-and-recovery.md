@@ -14,7 +14,7 @@
 
 | 动作 | 主代理操作 |
 | --- | --- |
-| dispatch | 会话已保存派发意图。原生动作按 `host_action` 和 `arguments` 调用宿主工具并保存真实回执。返回 `apa.opencode-go.execute` 时，使用已登记的 `action_id` 执行 `execute-external`，由执行器登记回执并接收产物。 |
+| dispatch | 按冻结工具与参数创建宿主原生角色，登记真实句柄；旧执行器动作 `apa.opencode-go.execute` 使用原运行根及动作 ID 调用 `execute-external`。 |
 | wait | 等待已经存在的真实宿主任务，保留原句柄。 |
 | reconcile | 核对未知结果、冲突事件或控制记录容量，保留原状态，不自动重派。 |
 | provide-input | 补齐明确缺少的已授权输入，不扩大论文来源。 |
@@ -31,7 +31,7 @@
 
 使用 `resumeReadingSession({runRoot})`；先核对原进程和真实任务，进程仍活着时沿原进程继续。科学阶段以持久科学状态为准，交接复用原 request_preparing/checkpoint_pending/transferred 过程，阅读阶段以通过 owned 收据校验的检查点为准。定位文件仅帮助查找。
 
-重复事件复用原处理结果，冲突事件保留原证据并核对。原生动作意图已存而回传未知时，沿原宿主句柄和回执核对。OpenCode Go 动作以原运行根和 `action_id` 再调用 `execute-external`，由执行器读回检查点和原回执，已发送但结果未知的请求保持待核对。检查点提交成功、定位指针滞后时按预登记控制槽与有效收据恢复，不能按文件时间挑选或遇到损坏就静默回退。见[命令行会话与回执](../../../../docs/apa-v3/reading-session.md#命令行会话与回执)。
+重复事件复用原处理结果，冲突事件保留原证据并核对。已有宿主派发意图而回传未知时，沿原宿主句柄和真实回传核对。需要同一父会话续接时，回到登记的父会话。直接执行动作使用同一运行根和 `action_id` 再调用 `execute-external`。已发送而结果未知的请求保持待核对。检查点提交成功、定位指针滞后时按预登记控制槽与有效收据恢复。见[命令行会话与回执](../../../../docs/apa-v3/reading-session.md#命令行会话与回执)。
 
 保留原来源、模型、服务、请求和调用计数。运行不设时间限制，只受调用次数限制；旧绑定中的 `deadline` 仅作历史记录、不再执行，曾因“过期”关闭的旧运行可在剩余额度内继续。额度耗尽后续接须另行批准新的调用额度。`max_calls` 是任务数量上限，补缺任务不计入阅读任务数量；`max_total_calls` 计入全部首次派发及原句柄续接的实际执行，并为后续步骤预留额度，`host_update`、查询和等待不计入。保留 `prior_calls=6` 科学任务基线，科学续接次数另账传递。有限控制槽耗尽前返回 `CONTROL_CHECKPOINT_CAPACITY`，这表示本地控制记录需要处理，不改变模型预算。历史运行已提交，不再续接；非现行版本的绑定会以 `READING_BINDING_RETIRED` 拒绝。
 
@@ -57,7 +57,9 @@ Controller 仅负责派发、等待、状态与产物登记和确定性校验。
 
 ### Stage compaction reminders
 
-新配置化运行冻结 `boundary-reminders-2.0`。Evidence 完成、Methods/Results 完成、Writer 前和整体审查前分别返回 `await-user`、`kind:'compaction-reminder'`、`boundary_id`、提醒消息及压缩提示词。宿主展示消息和提示词后结束本轮。收到对应用户回复后，持久会话再次调用 `nextReadingAction`。若通过 CLI 跨进程恢复，将原提醒的 ID 传给 `next` 或 `resume`，例如 `node scripts/v3/reading-session-cli.mjs resume --run-root "<运行目录>" --export-dir "<动作导出目录>" --runtime-input "<runtime-evidence.json>" --ack-compaction-boundary before-writer`。该确认只消费指定边界，省略时新进程仍会提醒。旧快照须按精确批准重绑后才能使用新参数。宿主自动压缩继续沿用 `apa-setup` 中用户确认的阈值。
+新建单篇及新准备的批次冻结 `boundary-reminders-3.0`。Evidence 完成、Methods／Results 完成、Writer 前及首次整体审查前，宿主展示返回的提醒与可复制提示词，然后结束本轮。用户在原会话回复“继续”后，Controller 将真实回复与提示中的 `run_id`、`boundary_id`、`pause_id` 一同交给持久 API 或 CLI。重启后可用 `inspect-pause --run-root <运行目录>` 读取当前暂停和阻塞原因。预检失败或待核对的宿主动作按原入口处理。
+
+普通宿主以 `mode:'relayed'` 转达，附可得的宿主会话标识和消息引用，身份记为未经独立核验。宿主有可回查的 Codex 消息记录时，用 `mode:'host-record'` 指向原记录、提醒行及用户回复行。字段和命令见[会话合同](../../../../docs/apa-v3/reading-session.md#命令行会话与回执)。旧单篇及早已准备的批次按冻结的 2.0 快照继续，支持 `explicit-boundary-ack-1.0` 的旧 CLI 在收到回复后使用 `--ack-compaction-boundary <边界>`。
 
 提示词包含可用的运行与论文身份、原预算、来源及产物引用、检查点和绑定路径等续接元数据，并要求压缩时保留已完成阶段、下一步、科学结论和证据、关键限制、待决事项及真实任务句柄；完整角色模型策略按需从绑定路径回读。未知字段标明未知，不塞入原文及角色全文。四阶段重点分别为：Evidence 后保留已提取设计和证据；Methods/Results 后保留关键方法、结果、数值和限制；Writer 前保留综合主线、分歧及 Writer、翻译、呈现的下一步；整体审查前保留候选路径、呈现版本、审查范围和最多一次局部复核。提示词由已有状态生成，不增加模型调用。等待不消耗调用，也不使任何额度失效。
 

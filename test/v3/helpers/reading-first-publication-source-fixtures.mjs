@@ -224,6 +224,12 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     ...(options.instructionFiles ? { instruction_path: 'instructions/' + key + '.txt' } : {}),
     ...(translationLanguage && key.startsWith(translationLanguage === 'en' ? 'en' : 'zh') ? { source_view_path: 'translation/' + key + '/source.json', translation_context_path: 'translation/' + key + '/context.json', progress_path: 'translation/' + key + '/progress.json' } : {}),
   }]));
+  if (options.controlOptions?.enrichmentPolicy) {
+    const key = 'enrich-late-results';
+    tasks[key] = { task_id: key, task_name: 'publication_enrich_late_results', owner_actor_id: key, role: 'results',
+      artifact_id: key, artifact_path: 'accepted/' + key + '.json', native_path: 'native/' + key + '.json',
+      source_root: 'sources/' + key, revision: '1' };
+  }
   const supplementPdf = options.clippingsRoot && options.supplementPdf ? {
     id: 'supplement-pdf', path: join(options.clippingsRoot, '补充材料 (附录).pdf'), bytes: Buffer.from('%PDF-1.7 synthetic supplement'),
   } : undefined;
@@ -252,7 +258,7 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     ...(methodsFirst ? {
       sourceLanguage, writingMode: 'source-translation', maxTotalCalls: 20, presentationProfile: 'reading-editor-1.5',
       handoffProfile: contentComplete ? 'science-index-1.1' : 'science-index-1.0',
-      configuredSetup: { ...buildConfiguredReadingInstructions({}, { instructionProfile: options.instructionProfile ?? 'configured-reading-2.3' }), paths: { runRoot: root },
+      configuredSetup: { ...buildConfiguredReadingInstructions({}, { instructionProfile: options.instructionProfile ?? 'configured-reading-2.3', sourceOnly: options.sourceOnly }), paths: { runRoot: root },
         ...(options.currentRegistryRoot ? { knowledge_registry: { policy: 'current-shared-nodes-1.0', vault_root: options.currentRegistryRoot } } : {}) },
     } : {}),
   });
@@ -310,20 +316,23 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     comparisons: [{ objects: ['Participants with the outcome'], conditions: ['Independent cohort; fixed threshold of 6'],
       observations: [{ statement: '8 of 10 participants screened positive.', direction: 'Positive classification in 8 of 10.', attribution: 'author_report', sources: [cutoffLocator] }] }],
     explanations: [{ statement: 'The fixed threshold separates validation and evaluation.', attribution: 'author_interpretation', sources: [cutoffLocator] }] };
-  for (const role of input.role_artifacts) await commitOwnedArtifact({ artifactRoot: root, dispatchContext: broker.dispatchContext,
-    capability: broker.issueCapability({ runId, actorId: role, role, artifactPath: 'science/' + role + '.json', revision: '1' }),
-    artifact: { artifact_id: role, content: JSON.stringify({ context: 'Registered synthetic scientific output for ' + role,
+  for (const role of input.role_artifacts) {
+    const value = { context: 'Registered synthetic scientific output for ' + role,
       ...(contentComplete && ['results', 'interpretation', 'integration'].includes(role) ? { result_modules: [{ ...resultModule,
         ...(role === 'integration' ? { section_ids: ['findings'], upstream_refs: ['results', 'interpretation'].map(role => ({ role, module_id: resultModule.id })) } : {}) }] } : {}),
       ...(role === 'integration' ? { presentation: originalLanguage ? originalLanguageFixture(presentation, originalLanguage) : presentation,
-        ...ownedRegistration, ...(methodsFirst ? { method_steps: commentary ? [] : cutoffSteps } : {}) } : {}) }) }, expectedRevision: '1' });
+        ...ownedRegistration, ...(methodsFirst ? { method_steps: commentary ? [] : cutoffSteps } : {}) } : {}) };
+    await commitOwnedArtifact({ artifactRoot: root, dispatchContext: broker.dispatchContext,
+      capability: broker.issueCapability({ runId, actorId: role, role, artifactPath: 'science/' + role + '.json', revision: '1' }),
+      artifact: { artifact_id: role, content: JSON.stringify(options.transformScience ? options.transformScience(role, value) : value) }, expectedRevision: '1' });
+  }
   const scientificInput = { ...input, profile: 'reading-first-1.0' };
   const handoff = await buildReadingFirstHandoff({ run: { run_id: runId }, dispatchContext: broker.dispatchContext, artifactRoot: root, scientificInput });
   const runControl = { runId, artifactRoot: root, dispatchContext: broker.dispatchContext };
   const created = createReadingFirstRequests({ handoff, runControl, ...(binding.configured_setup ? {executionLedger:[]} : {}) });
   assert.equal(created.ok, true, JSON.stringify(created.errors));
   const controller = created.controller;
-  const complete = async (request, value) => {
+  const complete = async (request, value, activeController = controller) => {
     await mkdir(join(root, 'native'), { recursive: true });
     await writeFile(join(root, request.task.native_path), JSON.stringify(value));
     const step = request.emittedStep;
@@ -335,10 +344,10 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     if (binding.configured_setup) {
       const evidencePath=join(root,'native','evidence-'+request.task.task_id+'.txt'); await writeFile(evidencePath,raw);
       observation.evidence={kind:'raw',capture:'direct',sha256:sha(Buffer.from(raw)).slice(7),source_reference:evidencePath};
-      recordReadingFirstRequestEvent({controller,request,eventKey:'intent',payload:{action_id:step.action_id}});
-      recordReadingFirstRequestEvent({controller,request,eventKey:'host_observation',payload:observation});
+      recordReadingFirstRequestEvent({controller:activeController,request,eventKey:'intent',payload:{action_id:step.action_id}});
+      recordReadingFirstRequestEvent({controller:activeController,request,eventKey:'host_observation',payload:observation});
     }
-    return acceptReadingFirstResult({ controller, request, observation, capability: () => broker.issueCapability({ runId, actorId: request.task.owner_actor_id, role: request.task.role, artifactPath: request.task.artifact_path, revision: request.task.revision }) });
+    return acceptReadingFirstResult({ controller: activeController, request, observation, capability: () => broker.issueCapability({ runId, actorId: request.task.owner_actor_id, role: request.task.role, artifactPath: request.task.artifact_path, revision: request.task.revision }) });
   };
   let views = languages.map(language => ({ language,
     sections: modules.flatMap((id, index) => {
@@ -360,8 +369,10 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
       knowledge: (options.knowledgePlacementIds ?? ['method']).map(id => ({ id, section_id: 'methods', after_paragraph: 0 })) },
   }));
   if (originalLanguage) views = originalLanguageFixtureViews(views,presentation,originalLanguage);
+  if (options.transformViews) views = options.transformViews(views);
   for (const request of created.requests) await complete(request, views.find(view => view.language === request.language));
-  for (const request of createReadingFirstDraftRequests({ controller })) {
+  const remainingDraftRequests = createReadingFirstDraftRequests({ controller });
+  for (const request of remainingDraftRequests) {
     const view = views.find(view => view.language === request.language);
     await complete(request, request.task.role === 'translation' && options.transformTranslation ? options.transformTranslation(view) : view);
   }
@@ -423,6 +434,6 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     ] : []),
   ];
   return { root, artifactRoot: root, runId, paperId, input: scientificInput, broker, binding, handoff, runControl, controller, created,
-    candidate, presentation: candidate, presentationCatalog: presentation, renderOptions, views, editor, review, reviewRequest,
+    candidate, presentation: candidate, presentationCatalog: presentation, renderOptions, views, editor, review, reviewRequest, remainingDraftRequests,
     reviewReceipt: acceptedReview?.receipt, resources, source, figure, complete, readNative: request => readFile(join(root, request.task.native_path)) };
 }

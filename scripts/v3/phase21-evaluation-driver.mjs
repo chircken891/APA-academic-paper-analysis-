@@ -167,7 +167,7 @@ export function validateEvaluationApprovalPacket(packet, { modelFreeParser = fal
       const profile = resolveApaRoleModel(scope.role, policy.main_session, policy);
       if (packet.requested_model !== profile.model || external !== Boolean(profile.external_api)
         || (external ? scope.arguments?.model !== profile.model || scope.arguments?.reasoning_effort !== profile.reasoning_effort
-        : dispatched ? !hostDispatchArgumentsMatch(scope.dispatch, scope.arguments, profile) : scope.action === 'collaboration.spawn_agent'
+        : dispatched ? !hostDispatchArgumentsMatch(scope.dispatch, scope.arguments, profile, packet.backend?.configuration?.host_api_authorization) : scope.action === 'collaboration.spawn_agent'
         && (scope.arguments?.model !== profile.model || scope.arguments?.reasoning_effort !== profile.reasoning_effort))) errors.push('ROLE_MODEL_POLICY_MISMATCH');
     }
   } else if (!FORMAL_APA_MODELS.includes(packet?.requested_model) && !(modelFreeParser && packet?.requested_model === null

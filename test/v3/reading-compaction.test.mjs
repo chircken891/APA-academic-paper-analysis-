@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { COMPACTION_POLICY, COMPACTION_BOUNDARIES, compactionEnabled, compactionReminder, createCompactionPolicy } from '../../scripts/v3/reading-compaction.mjs';
 
-test('the policy freezes only its profile', () => {
-  assert.deepEqual(createCompactionPolicy(), { profile: COMPACTION_POLICY });
+test('new runs freeze version 3 and version 2 remains readable', () => {
+  assert.equal(COMPACTION_POLICY, 'boundary-reminders-3.0');
+  assert.deepEqual(createCompactionPolicy(), { profile: 'boundary-reminders-3.0' });
   assert.equal(compactionEnabled({ compaction_policy: createCompactionPolicy() }), true);
+  assert.equal(compactionEnabled({ compaction_policy: { profile: 'boundary-reminders-2.0' } }), true);
   assert.equal(compactionEnabled({}), false);
 });
 

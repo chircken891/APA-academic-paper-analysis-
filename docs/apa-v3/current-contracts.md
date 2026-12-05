@@ -24,7 +24,7 @@ Controller 使用 [reading-session](reading-session.md) 的 `createReadingSessio
 | Reading Editor（可选） | 消费真实原文稿与译稿，整理重点、层级和导航 |
 | Independent Verifier | 完整候选一次整体审查，至多一次实质问题局部复核 |
 
-模型选择按本库答案解析，执行和恢复按各角色的冻结路由进行。原生动作按返回的 `host_action` 和 `arguments` 调用宿主工具，登记真实回执。没有保存宿主声明时，原生 Codex 兼容路径使用 `fork_turns:'none'`。OpenCode Go 动作返回 `host_action:'apa.opencode-go.execute'`，由会话 CLI 的 `execute-external` 按已登记的 `action_id` 执行并接收产物。恢复时原生任务沿原宿主句柄和回执核对，Go 任务沿原运行根和动作 ID 恢复。请求身份、实际可观察身份与独立性分开记录。角色只写预登记输出，临时文件不进入阅读目录。[命令与回执](reading-session.md#命令行会话与回执)
+阅读按各角色的冻结路由执行。宿主原生角色（含 `host-api`）使用动作给出的 `host_action` 和 `arguments` 直接创建子代理，登记实际宿主句柄与回执，并从该角色的预登记路径接收产物。恢复时核对原动作、句柄及适用的父会话。未保存宿主声明的 Codex 原生兼容路径使用 `fork_turns: none`。返回 `apa.opencode-go.execute` 的动作在原运行根用已登记的 `action_id` 调用 `execute-external`。[会话命令](reading-session.md#命令行会话与回执)
 
 ## 科学讲解
 

@@ -34,7 +34,10 @@ export function resolveHostContinuation(profile, { hostName, handle, message, or
   if (!named(message)) return result('blocked', 'HOST_CONTINUATION_MESSAGE_REQUIRED');
   if (contract.requires_same_parent_session === true) {
     const code = continuationParentSessionCode(originalParentSessionId, currentParentSessionId);
-    if (code) return result('blocked', code);
+    if (code) return {
+      ...result('blocked', code),
+      ...(named(originalParentSessionId) ? { original_parent_session_id: originalParentSessionId } : {}),
+    };
   }
 
   const args = { [contract.handle_argument]: handle, [contract.instruction_argument]: message };

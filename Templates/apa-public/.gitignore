@@ -10,6 +10,10 @@
 .claude/worktrees/
 .claude/settings.json
 
+# OpenCode project settings
+/opencode.json
+/opencode.jsonc
+
 # Claudian sessions (transient)
 .claudian/sessions/
 .claudian/claudian-settings.json

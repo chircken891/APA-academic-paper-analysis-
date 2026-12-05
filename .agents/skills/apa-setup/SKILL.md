@@ -9,7 +9,7 @@ description: Use for APA configuration requests such as 完善配置、为我配
 
 配置页上的模型、推理强度和子代理派发方式不预设固定值，选项来自你对自身环境的检测。MinerU、全局 MinerU 启动器、Better Embedded Canvas 和五项写作指导默认勾选，用户可取消。先遵守第 0 步的目录和选择边界，再完成第 1 步的检测。
 
-用户同时提供具体 API（服务或端点及可用凭据引用）并明确要求用它配置 APA 阅读角色时，按[外部 API 角色接入指引](references/external-api-role-models.md)办理。维护已获准保存的同一服务配置也可直接查阅该指引。普通配置沿用下列步骤，无需探测外部 API。
+用户明确提供具体服务用于阅读角色，或要求通过该服务配置子代理时，按[外部 API 角色接入指引](references/external-api-role-models.md)办理。维护已获准保存的同一服务配置也可直接查阅该指引。普通配置沿用下列步骤，无需探测外部 API。
 
 ## 0. 用户选择目录与配置
 

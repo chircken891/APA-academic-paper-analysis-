@@ -4,7 +4,7 @@ import { lstat, mkdir, readFile, realpath, rename, writeFile, link, unlink } fro
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createConfiguredScienceRequest, getConfiguredReadingDispatchArguments, validateConfiguredReadingDispatch } from './configured-reading.mjs';
 import { createOwnedArtifactBroker, commitOwnedArtifact, readOwnedArtifact, repairOwnedArtifactReceipt } from './owned-artifact-store.mjs';
-import { ingestObservedRunStep } from './phase21-runner.mjs';
+import { ingestObservedRunStep, stopsNativeRoleAcceptance } from './phase21-runner.mjs';
 import { fingerprintReadingFirst, assertReadingBindingCurrent, buildReadingFirstHandoff, createReadingFirstRequests, snapshotReadingFirstRuntime, restoreReadingFirstRuntime } from './reading-first-runtime.mjs';
 import { compactionEnabled, compactionReminder } from './reading-compaction.mjs';
 import { normalizeHostReceipt, validateHostReceiptEvidence } from './reading-host-evidence.mjs';
@@ -411,7 +411,12 @@ export function getScienceState(controller) {
     reserved_calls: scienceCalls(data) - (migrationOf(data)?.artifacts.length ?? 0), observed_calls: roles.reduce((total, role) => total + (data.entries[role].observation?.status === 'observed' ? 1 : 0) + (data.entries[role].correction?.observation?.status === 'observed' ? 1 : 0), 0),
     accepted_results: roles.filter(role => activeEntry(data, role).receipt).length,
     next_actions: data.handoff?.status === 'transferred' ? [{action:'continue_downstream'}] : roles.every(role => activeEntry(data, role).receipt) ? [{action: scienceCalls(data) > data.prepared.runControl.reading_first_binding.prior_calls ? 'prepare_adopted_reading' : data.handoff ? 'continue_handoff' : 'create_handoff'}] : roles.flatMap(role => { const e = activeEntry(data, role); return e.receipt ? [] : e.observation?.status === 'observed' ? (e.content_base64 ? [{role,action:'accept_result'}] : [{role,action:'wait_or_query_host'},{role,action:'accept_result_if_complete'}]) : e.intent ? [{role,action:'reconcile_host'}] : e.request ? [{role,action:'record_dispatch_intent'}] : dependencies[role].every(dep => activeEntry(data, dep).receipt) ? [{role,action:'prepare_request'}] : []; }),
-    roles: Object.fromEntries(roles.map(role => { const e = activeEntry(data, role); return [role, { status: e.receipt ? 'accepted' : e.observation?.status === 'observed' ? 'observed' : e.intent ? 'outcome_unknown' : e.request ? 'prepared' : 'waiting', action_id: e.request?.emittedStep.action_id ?? null, agent_id: e.observation?.agent_id ?? null, receipt: e.receipt ?? null }]; })),
+    roles: Object.fromEntries(roles.map(role => {
+      const e = activeEntry(data, role), stopped = stopsNativeRoleAcceptance(e.observation);
+      return [role, { status: e.receipt ? 'accepted' : stopped ? 'blocked' : e.observation?.status === 'observed' ? 'observed' : e.intent ? 'outcome_unknown' : e.request ? 'prepared' : 'waiting',
+        action_id: e.request?.emittedStep.action_id ?? null, agent_id: e.observation?.agent_id ?? null, receipt: e.receipt ?? null,
+        ...(stopped ? { code: e.observation.blocked_reason, model_identity: e.observation.model_identity, observed_model: e.observation.observed_model } : {}) }];
+    })),
     handoff: data.handoff ? { status: data.handoff.status, checkpoint_receipt: data.handoff.checkpointReceipt ?? null } : null });
 }
 function scienceCompactionBoundary(state) {
@@ -530,8 +535,8 @@ export async function recordScienceHostObservation({ controller, role, observati
       if (entry.receipt) fail('SCIENCE_OBSERVATION_UNAVAILABLE');
       const update = copy(observation); (entry.host_updates ??= []).push(update); await save(state); return update;
     }
-    if (entry.observation?.status === 'observed' && same(entry.raw_observation, observation)) return copy(entry.observation);
-    if (entry.observation?.status === 'observed' || entry.instruction_hash_recovery) fail('SCIENCE_HOST_EVENT_CONFLICT');
+    if ((entry.observation?.status === 'observed' || stopsNativeRoleAcceptance(entry.observation)) && same(entry.raw_observation, observation)) return copy(entry.observation);
+    if (entry.observation?.status === 'observed' || stopsNativeRoleAcceptance(entry.observation) || entry.instruction_hash_recovery) fail('SCIENCE_HOST_EVENT_CONFLICT');
     if (entry.receipt) fail('SCIENCE_OBSERVATION_UNAVAILABLE');
     const request = entry.request;
     if (observation.status === 'outcome_unknown') {
@@ -547,11 +552,12 @@ export async function recordScienceHostObservation({ controller, role, observati
       return copy(checked);
     }
     if (entry.observation?.agent_id && checked.agent_id && entry.observation.agent_id !== checked.agent_id) fail('SCIENCE_HOST_HANDLE_MISMATCH');
-    if (checked.status === 'observed') recordExecutionReceipt(state.data.executionLedger,request.emittedStep.action_id,observation,{strict:true});
+    const stopped = stopsNativeRoleAcceptance(checked);
+    if (checked.status === 'observed' || stopped) recordExecutionReceipt(state.data.executionLedger,request.emittedStep.action_id,observation,{strict:true});
     entry.raw_observation = copy(observation); entry.observation = copy(checked);
     (entry.observations ??= []).push({ raw: copy(observation), validated: copy(checked) });
     await save(state);
-    if (checked.status !== 'observed') fail('SCIENCE_OBSERVATION_INVALID');
+    if (checked.status !== 'observed' && !stopped) fail('SCIENCE_OBSERVATION_INVALID');
     return copy(checked);
   });
 }
@@ -560,6 +566,7 @@ export async function acceptScienceResult({ controller, role, instructionHashRec
   return serial(state, async () => {
     await validateCurrent(state);
     const entry = activeEntry(state.data, role), task = activeTask(state.data, role), root = state.data.prepared.paths.runRoot;
+    if (stopsNativeRoleAcceptance(entry?.observation)) fail(entry.observation.blocked_reason);
     if (!entry?.intent || entry.observation?.status !== 'observed' && !entry.instruction_hash_recovery && instructionHashRecovery === undefined) fail('SCIENCE_RESULT_UNAVAILABLE');
     if (entry.instruction_hash_recovery && instructionHashRecovery !== undefined && !same(entry.instruction_hash_recovery, instructionHashRecovery)) fail('SCIENCE_INSTRUCTION_HASH_RECOVERY_CONFLICT');
     // Keep the rejected spawn observation intact. The separate proof can recover only its owned result.

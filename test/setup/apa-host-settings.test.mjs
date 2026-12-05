@@ -19,8 +19,101 @@ const run = (args) => {
 };
 const claudeArgs = (command, dir, tokens = '200000', extra = []) => [command, '--host', 'claude-code', '--capability', 'threshold_compaction', '--scope', 'project', '--tokens', tokens, '--settings-file', dir.file('json'), ...extra];
 const codexArgs = (command, dir, tokens = '200000', extra = []) => [command, '--host', 'codex', '--capability', 'threshold_compaction', '--scope', 'user', '--tokens', tokens, '--settings-file', dir.file('toml'), ...extra];
+const openCodeArgs = (command, dir, extra = []) => [command, '--host', 'opencode', '--capability', 'role_model', '--scope', 'project', '--agent-id', 'apa-evidence', '--host-model', 'fixture-service/reader#high', '--repo-root', dir.root, ...extra];
 // The script keeps no backup: nothing but the settings file may appear beside it.
 const backupFiles = dir => fs.readdirSync(dir.root).filter(name => !name.startsWith('settings.'));
+
+test('OpenCode role settings preview, exact confirmation and readback preserve comments and sections', t => {
+  const dir = temporary(t);
+  const target = path.join(dir.root, 'opencode.jsonc');
+  const original = [
+    '{',
+    '  // Primary session',
+    '  "model": "fixture-service/primary",',
+    '  "provider": { "fixture": { "options": { "apiKey": "fixture-secret" } } },',
+    '  "agents": {',
+    '    /* keep separate */',
+    '    "apa-evidence": { "mode": "subagent", "model": "fixture-service/reader#low" }, // prior role',
+    '    "other": { "mode": "all" },',
+    '  },',
+    '}', '',
+  ].join('\r\n');
+  fs.writeFileSync(target, original);
+  const plan = run(openCodeArgs('plan', dir));
+  assert.equal(plan.status, 0, plan.stderr);
+  assert.equal(plan.out.target, target);
+  assert.equal(plan.out.key, 'agents.apa-evidence.model');
+  assert.equal(plan.out.before.model, 'fixture-service/reader#low');
+  assert.equal(plan.out.after.model, 'fixture-service/reader#high');
+  assert.equal(plan.out.effective, 'new-session');
+  assert.equal(plan.out.registration_evidence.host_model, 'fixture-service/reader#low');
+  assert.equal(plan.out.registration_evidence.host_session_load, 'not_run');
+  assert.doesNotMatch(plan.stdout, /fixture-secret/);
+  assert.equal(fs.readFileSync(target, 'utf8'), original);
+  assert.equal(run(openCodeArgs('apply', dir)).err.error.code, 'APA_HOST_SETTINGS_CONFIRM_REQUIRED');
+  assert.equal(run(openCodeArgs('apply', dir, ['--confirm'])).err.error.code, 'APA_HOST_SETTINGS_PLAN_MISMATCH');
+  const applied = run(openCodeArgs('apply', dir, ['--confirm', '--plan-fingerprint', plan.out.plan_fingerprint]));
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(applied.out.verified, true);
+  assert.deepEqual(applied.out.registration_evidence, {
+    status: 'configured-on-disk', host_session_load: 'not_run', target, key: 'agents.apa-evidence.model', agent_id: 'apa-evidence',
+    host_model: 'fixture-service/reader#high', reference: 'opencode.jsonc#agents.apa-evidence.model', revision: applied.out.registration_evidence.revision,
+  });
+  assert.match(applied.out.registration_evidence.revision, /^sha256:[a-f0-9]{64}$/);
+  assert.notEqual(applied.out.registration_evidence.revision, plan.out.registration_evidence.revision);
+  const recheck = run(openCodeArgs('plan', dir));
+  assert.deepEqual(recheck.out.registration_evidence, applied.out.registration_evidence);
+  assert.doesNotMatch(applied.stdout, /fixture-secret/);
+  assert.equal(fs.readFileSync(target, 'utf8'), original.replace('reader#low', 'reader#high'));
+  assert.deepEqual(fs.readdirSync(dir.root), ['opencode.jsonc']);
+});
+
+test('OpenCode role settings add a named subagent without taking over existing roles', t => {
+  const dir = temporary(t);
+  const target = path.join(dir.root, 'opencode.jsonc');
+  fs.writeFileSync(target, '{\n  "agents": {\n    // reserved role names\n  },\n  "model": "fixture/primary",\n}\n');
+  const plan = run(openCodeArgs('plan', dir));
+  assert.equal(plan.status, 0, plan.stderr);
+  assert.equal(plan.out.change, 'add-key');
+  assert.equal(plan.out.registration_evidence, null);
+  const applied = run(openCodeArgs('apply', dir, ['--confirm', '--plan-fingerprint', plan.out.plan_fingerprint]));
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(applied.out.verified, true);
+  assert.match(fs.readFileSync(target, 'utf8'), /\/\/ reserved role names\n    "apa-evidence"/);
+  assert.match(fs.readFileSync(target, 'utf8'), /"model": "fixture\/primary"/);
+});
+
+test('OpenCode role settings refuse stale, ambiguous, malformed and unsupported edits', t => {
+  const dir = temporary(t);
+  const target = path.join(dir.root, 'opencode.json');
+  fs.writeFileSync(target, '{"model":"fixture/primary"}');
+  const plan = run(openCodeArgs('plan', dir));
+  assert.equal(plan.status, 0, plan.stderr);
+  const changed = '{"model":"fixture/manual-change"}';
+  fs.writeFileSync(target, changed);
+  assert.equal(run(openCodeArgs('apply', dir, ['--confirm', '--plan-fingerprint', plan.out.plan_fingerprint])).err.error.code, 'APA_HOST_SETTINGS_PLAN_MISMATCH');
+  assert.equal(fs.readFileSync(target, 'utf8'), changed);
+  for (const [invalid, code] of [
+    ['{"agents": [], "model": "fixture/primary"}', 'APA_HOST_SETTINGS_ROLE_UNSUPPORTED'],
+    ['{"agents": {"apa-evidence": {"mode":"primary"}}}', 'APA_HOST_SETTINGS_ROLE_UNSUPPORTED'],
+    ['{"agents": {"apa-evidence": {"mode":"subagent","hidden":true}}}', 'APA_HOST_SETTINGS_ROLE_UNSUPPORTED'],
+    ['{"agent": {"apa-evidence": {"mode":"subagent"}}}', 'APA_HOST_SETTINGS_FORMAT_UNSUPPORTED'],
+    ['{"agents": {}, "agents": {}}', 'APA_HOST_SETTINGS_DUPLICATE_KEY'],
+    ['{"model":"fixture/primary",}', 'APA_HOST_SETTINGS_FORMAT_UNSUPPORTED'],
+  ]) {
+    fs.writeFileSync(target, invalid);
+    assert.equal(run(openCodeArgs('plan', dir)).err.error.code, code);
+    assert.equal(fs.readFileSync(target, 'utf8'), invalid);
+  }
+  const invalidUtf8 = Buffer.concat([Buffer.from('{"description":"'), Buffer.from([0x80]), Buffer.from('"}')]);
+  fs.writeFileSync(target, invalidUtf8);
+  assert.equal(run(openCodeArgs('plan', dir)).err.error.code, 'APA_HOST_SETTINGS_FORMAT_UNSUPPORTED');
+  assert.deepEqual(fs.readFileSync(target), invalidUtf8);
+  fs.writeFileSync(path.join(dir.root, 'opencode.jsonc'), '{}');
+  assert.equal(run(openCodeArgs('plan', dir)).err.error.code, 'APA_HOST_SETTINGS_TARGET_AMBIGUOUS');
+  assert.equal(run(openCodeArgs('plan', dir, ['--settings-file', dir.file('toml')])).err.error.code, 'APA_HOST_SETTINGS_FORMAT_UNSUPPORTED');
+  assert.equal(run(openCodeArgs('plan', dir, ['--host-model', 'fixture-service/oc_sk_example'])).err.error.code, 'APA_HOST_SETTINGS_ROLE_INVALID');
+});
 
 test('plan previews without writing', t => {
   const dir = temporary(t);

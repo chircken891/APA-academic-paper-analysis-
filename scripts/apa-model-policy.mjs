@@ -1,3 +1,6 @@
+import { isAbsolute } from 'node:path';
+import { buildHostRoleModelDispatchArguments, hostRoleModelIdentifier, validFrozenHostRoleModelRoute } from './lib/apa-host-role-model.mjs';
+
 // Project policy, not an observation of any particular run's model.
 export const DEFAULT_APA_MODEL = 'gpt-6.1-sol';
 export const DEFAULT_APA_REASONING_EFFORT = 'medium';
@@ -50,7 +53,21 @@ export function openCodeGoRoleCapability(value) {
 const validConfiguredModelPair = value => !!(value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).every(key => key === 'model' || key === 'reasoning_effort') && typeof value.model === 'string' && value.model.trim()
   && (!Object.hasOwn(value, 'reasoning_effort') || ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(value.reasoning_effort)));
-const validRoleModel = value => validConfiguredModelPair(value) || !!openCodeGoRoleCapability(value);
+const validRoleModel = value => {
+  if (validConfiguredModelPair(value) || !!openCodeGoRoleCapability(value)) return true;
+  if (!record(value)) return false;
+  if (Object.hasOwn(value, 'inactive_host_api')) {
+    const { inactive_host_api, ...model } = value;
+    return Object.keys(model).every(key => ['model', 'reasoning_effort'].includes(key))
+      && hostRoleModelIdentifier(model.model)
+      && (model.reasoning_effort === undefined || typeof model.reasoning_effort === 'string' && openCodeGoEffortId.test(model.reasoning_effort))
+      && record(inactive_host_api) && Object.keys(inactive_host_api).length === 1
+      && hostRoleModelIdentifier(inactive_host_api.provider);
+  }
+  if (!validFrozenHostRoleModelRoute(value.host_api)) return false;
+  return Object.keys(value).every(key => ['model', 'reasoning_effort', 'host_api'].includes(key))
+    && value.model === value.host_api.model && value.reasoning_effort === value.host_api.reasoning_effort;
+};
 
 export const validExternalApiBudget = value => value && typeof value === 'object'
   && Object.keys(value).sort().join() === 'authorization_id,max_requests,max_tasks,max_tokens,roles'
@@ -60,6 +77,31 @@ export const validExternalApiBudget = value => value && typeof value === 'object
   && Number.isSafeInteger(value.max_tasks) && value.max_tasks >= value.roles.length
   && Number.isSafeInteger(value.max_requests) && value.max_requests > 0 && value.max_requests <= 12
   && Number.isSafeInteger(value.max_tokens) && value.max_tokens > 0 && value.max_tokens <= 16384;
+
+export const validHostApiAuthorization = value => record(value)
+  && Object.keys(value).every(key => ['authorization_id', 'roles', 'read_paths', 'max_requests', 'max_tokens'].includes(key))
+  && typeof value.authorization_id === 'string' && Boolean(value.authorization_id.trim())
+  && Array.isArray(value.roles) && value.roles.length > 0 && new Set(value.roles).size === value.roles.length
+  && value.roles.every(role => APA_CONFIGURED_ROLES.includes(role))
+  && Array.isArray(value.read_paths) && value.read_paths.length > 0 && new Set(value.read_paths).size === value.read_paths.length
+  && value.read_paths.every(path => typeof path === 'string' && isAbsolute(path) && !path.includes('\0'))
+  && ['max_requests', 'max_tokens'].every(key => !Object.hasOwn(value, key) || Number.isSafeInteger(value[key]) && value[key] > 0);
+
+export function hostApiDispatchLimits(authorization) {
+  const { max_requests, max_tokens } = authorization ?? {};
+  return max_requests === undefined && max_tokens === undefined ? undefined
+    : { ...(max_requests === undefined ? {} : { max_requests }), ...(max_tokens === undefined ? {} : { max_tokens }) };
+}
+
+export function configuredHostApiAuthorization(binding, role, model, host = binding.host) {
+  if (!model.host_api) return undefined;
+  const approval = binding.configured_setup?.host_api_authorization;
+  if (!validHostApiAuthorization(approval) || !approval.roles.includes(role)
+    || host?.name !== model.host_api.host || host.dispatch.tool !== model.host_api.tool) {
+    throw new Error('HOST_ROLE_API_AUTHORIZATION_INVALID');
+  }
+  return approval;
+}
 
 /** The Codex collaboration call shape; runs without a saved host keep their original arguments. */
 export const CODEX_HOST_DISPATCH = Object.freeze({ tool: 'collaboration.spawn_agent', model_argument: 'model', effort_argument: 'reasoning_effort',
@@ -131,8 +173,10 @@ export function extractHostTaskHandle(rawResultText, dispatch) {
  * Arguments for one fresh role call on the saved host; an effort the host cannot carry is refused, never dropped.
  * Without a model argument the child inherits the main session, so only follow-main roles reach here (checked at setup and run start).
  */
-export function buildHostDispatchArguments(dispatch, { taskName, message, model }) {
+export function buildHostDispatchArguments(dispatch, { taskName, message, model, hostApiAuthorization }) {
   if (model?.external_api) throw new Error('APA_EXTERNAL_API_ROUTE_REQUIRED');
+  if (model?.host_api) return buildHostRoleModelDispatchArguments(dispatch, { taskName, message, route: model.host_api,
+    limits: hostApiDispatchLimits(hostApiAuthorization) });
   if (!validHostDispatch(dispatch)) {
     const conflicts = dispatch?.fixed_arguments && conflictingHostFixedArguments(dispatch);
     throw new Error(conflicts?.length ? `APA_HOST_DISPATCH_INVALID: fixed_arguments conflict: ${conflicts.join(', ')}` : 'APA_HOST_DISPATCH_INVALID');
@@ -153,10 +197,10 @@ export function hostDispatchCall(host, { taskName, message, model }) {
   return { tool: dispatch.tool, arguments: buildHostDispatchArguments(dispatch, { taskName, message, model }) };
 }
 
-export function hostDispatchArgumentsMatch(dispatch, args, model) {
+export function hostDispatchArgumentsMatch(dispatch, args, model, hostApiAuthorization) {
   if (!validHostDispatch(dispatch) || !args || typeof args !== 'object' || Array.isArray(args)) return false;
   let expected;
-  try { expected = buildHostDispatchArguments(dispatch, { taskName: dispatch.task_name_argument ? args[dispatch.task_name_argument] : undefined, message: args[dispatch.instruction_argument], model }); } catch { return false; }
+  try { expected = buildHostDispatchArguments(dispatch, { taskName: dispatch.task_name_argument ? args[dispatch.task_name_argument] : undefined, message: args[dispatch.instruction_argument], model, hostApiAuthorization }); } catch { return false; }
   const keys = Object.keys(expected);
   return keys.length === Object.keys(args).length && keys.every(key => Object.hasOwn(args, key) && JSON.stringify(args[key]) === JSON.stringify(expected[key]));
 }
@@ -164,6 +208,7 @@ export function hostDispatchArgumentsMatch(dispatch, args, model) {
 export function resolveApaRoleModel(role, mainSession, policy) {
   if (policy?.version === APA_CONFIGURED_MODEL_POLICY_VERSION) {
     if (!validateApaRoleModelPolicy(policy) || !policy.roles[role]) throw new Error('APA_CONFIGURED_ROLE_MODEL_INVALID');
+    if (policy.roles[role].inactive_host_api) throw new Error('APA_HOST_ROLE_MODEL_INACTIVE_ROUTE');
     return structuredClone(policy.roles[role]);
   }
   if (APA_MAIN_SESSION_ROLES.includes(role)) {
@@ -194,6 +239,14 @@ export function createConfiguredApaRoleModelPolicy(mainSession, roles) {
       }
       Object.freeze(role.external_api);
     }
+    if (role.host_api) {
+      const freezeRoute = value => {
+        for (const child of Object.values(value)) if (child && typeof child === 'object') freezeRoute(child);
+        return Object.freeze(value);
+      };
+      freezeRoute(role.host_api);
+    }
+    if (role.inactive_host_api) Object.freeze(role.inactive_host_api);
     Object.freeze(role);
   }
   return Object.freeze({ ...policy, main_session: Object.freeze(policy.main_session), roles: Object.freeze(policy.roles) });

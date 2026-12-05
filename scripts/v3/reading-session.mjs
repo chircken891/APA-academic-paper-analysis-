@@ -4,11 +4,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspectApaConfig, checkHostProfile, evaluateReadingPreflight, resolveApaConfig } from '../lib/apa-config.mjs';
+import { isActiveReadingRole } from '../lib/reading-preflight.mjs';
 import { CODEX_HOST_DISPATCH, createConfiguredApaRoleModelPolicy, validateApaRoleModelPolicy, validHostDispatch, OPENCODE_GO_BACKEND, validExternalApiBudget } from '../apa-model-policy.mjs';
 import { prepareConfiguredReading, configuredScienceVisualAssignment, getConfiguredReadingDispatchArguments, materializeConfiguredReadingCandidate, DEFAULT_CONFIGURED_INSTRUCTION_PROFILE } from './configured-reading.mjs';
 import { continuationParentSessionCode, resolveHostContinuation } from '../lib/apa-host-capabilities.mjs';
 import { buildReadingActionSummary } from './reading-action-summary.mjs';
-import { readBatchRun, writeBatchCheckpoint } from './reading-batch-summary.mjs';
+import { readBatchRun, updateBatchCheckpoint, writeBatchCheckpoint } from './reading-batch-summary.mjs';
 import { readCommittedReadingFirstKnowledgeRegistry } from './reading-first-knowledge-registry.mjs';
 import { assertReadingFirstRegisteredSourcesCurrent } from './reading-first-publication.mjs';
 import { readingFirstUsedMethodSources } from './reading-first-runtime.mjs';
@@ -19,8 +20,9 @@ import { getScienceBudgetSummary, getSciencePendingContinuations, getScienceCont
 import { assertReadingBindingCurrent, getReadingBudgetSummary, getReadingPendingContinuations, reserveReadingContinuation, markReadingContinuationDispatched, recordReadingContinuationReceipt } from './reading-first-runtime.mjs';
 import { buildReadingSessionTasks } from './reading-session-tasks.mjs';
 import { resolveReadingSessionContinuation } from './reading-session-continuation.mjs';
-import { ingestObservedRunStep, isExternalResultsEnrichment } from './phase21-runner.mjs';
+import { ingestObservedRunStep, isExternalResultsEnrichment, stopsNativeRoleAcceptance } from './phase21-runner.mjs';
 import { compactionEnabled } from './reading-compaction.mjs';
+import { confirmCompactionReply, createCompactionPause, currentCompactionPause, durableCompaction, showCompactionPause, validCompactionHistory } from './reading-compaction-state.mjs';
 import { validateHostReceiptEvidence, normalizeHostReceipt } from './reading-host-evidence.mjs';
 import { inspectReadingRuntime, validateRuntimeRepairApproval, validateHistoricalRuntimeRepairApproval, validateRuntimeRebindApproval, describeReadingRuntimeChanges } from './reading-runtime-binding.mjs';
 import { abandonReadingRuntimeSnapshotReference, prepareReadingRuntimeSnapshot, previewReadingRuntimeSnapshot, readReadingRuntimeSnapshotReference, registerReadingRuntimeSnapshotReference, verifyReadingRuntimeSnapshot } from './reading-runtime-snapshot.mjs';
@@ -185,6 +187,8 @@ async function readControllerSessionMetadata(state, pendingCheckpoint) {
     if (value?.schema_version !== 'reading-session-state-2.2' || value.run_id !== runId || !Array.isArray(value.approvals)
       || value.approvals.length < previousApprovals.length || value.approvals.length > previousApprovals.length + 1
       || previousApprovals.some((item, index) => !same(item, value.approvals[index]))) fail('READING_SESSION_METADATA_CONFLICT', { path });
+    if (value.compaction_pauses !== undefined && !durableCompaction(state.prepared.runControl.reading_first_binding)
+      || !validCompactionHistory(latest?.compaction_pauses, value.compaction_pauses, runId)) fail('READING_SESSION_METADATA_CONFLICT', { path });
     if (latest?.host_transfer && (!value.host_transfer || !same(latest.host_transfer, value.host_transfer))) fail('READING_SESSION_METADATA_CONFLICT', { path });
     if (value.host_transfer && !latest?.host_transfer) await verifySavedHostTransfer(state, value.host_transfer);
     const item = value.approvals[previousApprovals.length];
@@ -216,6 +220,7 @@ async function readSessionMetadata(state) {
   state.rendererRepairReady = latest?.renderer_repair_ready === true;
   state.translationStop = clone(latest?.translation_stop ?? null);
   state.hostTransfer = clone(latest?.host_transfer ?? null);
+  state.compactionPauses = clone(latest?.compaction_pauses ?? []);
 }
 
 /** Read owned runtime approvals without resuming a session or changing its active reference. */
@@ -274,7 +279,8 @@ async function refreshSessionResources(state) {
 function sessionMetadata(state, approvals = state.approvals) {
   return { schema_version: 'reading-session-state-2.2', run_id: state.prepared.runControl.run_id, approvals: clone(approvals),
     ...(state.renderOptions !== undefined ? { render_options: clone(state.renderOptions) } : {}), renderer_repair_ready: state.rendererRepairReady === true, ...(state.translationStop ? { translation_stop: clone(state.translationStop) } : {}),
-    ...(state.hostTransfer ? { host_transfer: clone(state.hostTransfer) } : {}) };
+    ...(state.hostTransfer ? { host_transfer: clone(state.hostTransfer) } : {}),
+    ...(state.compactionPauses?.length ? { compaction_pauses: clone(state.compactionPauses) } : {}) };
 }
 
 async function saveSessionMetadata(state, value = sessionMetadata(state)) {
@@ -285,13 +291,36 @@ async function saveSessionMetadata(state, value = sessionMetadata(state)) {
 }
 
 const wrap = state => { const session = Object.freeze({ profile: 'reading-session-1.0' }); sessions.set(session, state); return session; };
-// Each stage boundary pauses once per session process; the user's reply is not recorded.
-function compactionPause(state, reminder) {
+const bindingOf = state => state.prepared.runControl.reading_first_binding;
+const checkpointCapacity = () => ({ action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' });
+const availableSessionSlots = state => state.sessionCheckpoints.length - state.nextSessionCheckpoint;
+const missingCompactionPause = (state, boundaryId) => durableCompaction(bindingOf(state))
+  && !state.compactionPauses?.some(pause => pause.boundary_id === boundaryId);
+
+async function compactionPause(state, reminder, reply, request) {
   if (!reminder) return null;
-  state.remindedBoundaries ??= new Set();
-  if (state.remindedBoundaries.has(reminder.boundary_id)) return null;
-  state.remindedBoundaries.add(reminder.boundary_id);
-  return { action: 'await-user', kind: 'compaction-reminder', ...reminder };
+  const boundaryId = reminder.boundary_id;
+  if (!durableCompaction(bindingOf(state))) {
+    state.remindedBoundaries ??= new Set();
+    if (state.remindedBoundaries.has(boundaryId)) return null;
+    state.remindedBoundaries.add(boundaryId);
+    return { action: 'await-user', kind: 'compaction-reminder', ...reminder };
+  }
+  const history = state.compactionPauses ?? [];
+  const prior = history.find(pause => pause.boundary_id === boundaryId);
+  const actionId = request?.emittedStep.action_id, candidateFingerprint = boundaryId === 'before-review'
+    ? (state.presentation ?? state.reviewedPresentation)?.presentation_fingerprint : undefined;
+  if (prior && (prior.action_id !== actionId || prior.candidate_fingerprint !== candidateFingerprint)) fail('READING_SESSION_COMPACTION_PAUSE_CONFLICT');
+  if (prior?.reply) return null;
+  if (prior && !reply) return showCompactionPause(prior, reminder);
+  if (availableSessionSlots(state) < (prior ? 1 : 2)) return checkpointCapacity();
+  const pause = prior ? { ...prior, reply } : createCompactionPause({ runId: state.prepared.runControl.run_id,
+    boundaryId, hostSessionId: state.evidence.current_host?.session_id, actionId, candidateFingerprint });
+  const updated = prior ? [...history.slice(0, -1), pause] : [...history, pause];
+  if (!validCompactionHistory(history, updated, pause.run_id)) fail('READING_SESSION_COMPACTION_PAUSE_CONFLICT');
+  await saveSessionMetadata(state, { ...sessionMetadata(state), compaction_pauses: updated });
+  state.compactionPauses = updated;
+  return prior ? null : showCompactionPause(pause, reminder);
 }
 function evaluateSessionPreflight(state, additionalVisualRoles = []) {
   const inspection = clone(state.frozenInspection);
@@ -299,9 +328,12 @@ function evaluateSessionPreflight(state, additionalVisualRoles = []) {
   const frozenPolicy = state.hostTransfer?.role_model_policy ?? binding.role_model_policy;
   const host = state.hostTransfer?.host ?? binding.host;
   if (state.hostTransfer) inspection.config.host = clone(host);
-  if (!host || host.dispatch.model_argument !== null) {
+  if (!host || host.dispatch.model_argument !== null || Object.values(frozenPolicy.roles).some(role => role.host_api)) {
     const asChoice = role => {
-      const { external_api, ...model } = frozenPolicy.roles[role];
+      const { external_api, host_api, inactive_host_api, ...model } = frozenPolicy.roles[role];
+      const hostApi = host_api ?? inactive_host_api;
+      if (hostApi) return { mode: 'host-api', provider: hostApi.provider, ...model };
+      if (!external_api && host?.dispatch.model_argument === null && same(model, frozenPolicy.main_session)) return { mode: 'follow-main' };
       return external_api ? { mode: 'external-api', ...model, ...external_api } : { mode: 'explicit', ...model };
     };
     inspection.config.models = { science: asChoice('evidence'), overrides: Object.fromEntries(['methods', 'results', 'interpretation', 'scientific-reading', 'integration'].map(role => [role, asChoice(role)])), roles: Object.fromEntries(['english-writer', 'chinese-writer', 'translation', 'reading-editor', 'independent-verifier'].map(role => [role, asChoice(role)])) };
@@ -315,14 +347,20 @@ function evaluateSessionPreflight(state, additionalVisualRoles = []) {
   if (state.hostProfile) inspection.host_check = checkHostProfile(inspection.config, state.hostProfile);
   const externalVisualRoles = [...additionalVisualRoles], invalidVisualAssignments = [];
   for (const role of ['evidence', 'methods']) {
-    if (!frozenPolicy.roles[role].external_api) continue;
+    const { external_api, host_api } = frozenPolicy.roles[role];
+    if (!external_api && !host_api) continue;
     try {
-      if (configuredScienceVisualAssignment(state.prepared, state.sciencePayloads?.[role]?.external_api_visual_source_ids)) externalVisualRoles.push(role);
+      const payload = state.sciencePayloads?.[role];
+      const sourceIds = host_api ? payload?.visual_source_ids : payload?.external_api_visual_source_ids;
+      if (configuredScienceVisualAssignment(state.prepared, sourceIds)) externalVisualRoles.push(role);
     } catch (error) {
-      invalidVisualAssignments.push({ id: `external_api_visual_sources:${role}`, status: 'blocked', reason: error.message });
+      invalidVisualAssignments.push({ id: `${host_api ? 'host_api' : 'external_api'}_visual_sources:${role}`, status: 'blocked', reason: error.message });
     }
   }
-  const result = evaluateReadingPreflight({ inspection, hostProfile: state.hostProfile, evidence: state.evidence, instructionProfile: binding.configured_setup?.instruction_profile, sourceLanguage: binding.source_language, externalVisualRoles });
+  const result = evaluateReadingPreflight({ inspection, hostProfile: state.hostProfile, evidence: state.evidence,
+    instructionProfile: binding.configured_setup?.instruction_profile, sourceLanguage: binding.source_language, externalVisualRoles,
+    hostApiAuthorization: binding.configured_setup?.host_api_authorization, frozenRoleModels: frozenPolicy.roles,
+    hostApiReadPaths: state.prepared.scientificInput?.sources?.map(source => source.path) });
   if (invalidVisualAssignments.length) {
     result.status = 'blocked';
     result.checks.push(...invalidVisualAssignments);
@@ -480,7 +518,7 @@ async function createSession(options, execution) {
   const { instructionProfile = DEFAULT_CONFIGURED_INSTRUCTION_PROFILE } = options;
   const tasks = buildReadingSessionTasks({ runId, scientificInput, sourceLanguage, instructionProfile, checkpointCount: maxControlCheckpoints, controllerActorId: options.controllerActorId, taskOverrides: options.taskOverrides, scienceTaskOverrides: options.scienceTaskOverrides, includeRepairs: options.includeRepairs === true, presentationMode, enrichmentPolicy: options.enrichmentPolicy }, continuation?.context);
   const sourceMatchMetadata = await readRegisteredSourceMatchMetadata({ vaultRoot: repoRoot });
-  const prepared = prepareConfiguredReading({ repoRoot, runId, scientificInput, sourceMatchMetadata, sourceLanguage, instructionProfile, authorizationId, maxCalls, maxTotalCalls, priorCalls: 6, sessionContext, hostProfile, taskBindings: tasks.taskBindings, controllerActorId: options.controllerActorId, externalApiAuthorization: options.externalApiAuthorization, ...(options.enrichmentPolicy !== undefined ? { enrichmentPolicy: options.enrichmentPolicy, enrichmentSessionProfile: 'reading-session-enrichment-1.0' } : {}) }, execution?.manifest, continuation?.context);
+  const prepared = prepareConfiguredReading({ repoRoot, runId, scientificInput, sourceMatchMetadata, sourceLanguage, instructionProfile, authorizationId, maxCalls, maxTotalCalls, priorCalls: 6, sessionContext, hostProfile, taskBindings: tasks.taskBindings, controllerActorId: options.controllerActorId, externalApiAuthorization: options.externalApiAuthorization, hostApiAuthorization: options.hostApiAuthorization, ...(options.enrichmentPolicy !== undefined ? { enrichmentPolicy: options.enrichmentPolicy, enrichmentSessionProfile: 'reading-session-enrichment-1.0' } : {}) }, execution?.manifest, continuation?.context);
   const configBytes = await readFile(join(repoRoot, 'config', 'apa.local.json'));
   if (createHash('sha256').update(configBytes).digest('hex') !== prepared.configurationFingerprint || !same(JSON.parse(configBytes), inspection.config)) fail('READING_SESSION_CONFIG_CHANGED');
   const actor = prepared.runControl.reading_first_binding.controller_actor_id;
@@ -499,22 +537,22 @@ async function createSession(options, execution) {
 }
 
 /** Rebuild the original controllers from their owned science state and registered checkpoints. */
-export async function resumeReadingSession({ runRoot, readOnly = false } = {}, execution) {
+export async function resumeReadingSession({ runRoot, readOnly = false, inspectPause = false } = {}, execution) {
   execution ??= await readReadingSessionExecution(runRoot);
-  if (!execution) return resumeSession({ runRoot, readOnly });
+  if (!execution) return resumeSession({ runRoot, readOnly, inspectPause });
   if (execution.terminal) fail('READING_SESSION_TERMINATED');
   if (resolve(execution.manifest.repo_root) !== CODE_ROOT) {
     const api = await snapshotApi(execution.manifest);
-    return delegateSession(await api.resumeReadingSession({ runRoot, readOnly }, execution), api, execution);
+    return delegateSession(await api.resumeReadingSession({ runRoot, readOnly, inspectPause }, execution), api, execution);
   }
   const resume = async () => {
     if (await readReadingRuntimeTerminal(execution)) fail('READING_SESSION_TERMINATED');
-    return resumeSession({ runRoot, readOnly }, execution);
+    return resumeSession({ runRoot, readOnly, inspectPause }, execution);
   };
   return execution.consumerHeld ? resume() : withReadingRuntimeConsumer(execution, resume);
 }
 
-async function resumeSession({ runRoot, readOnly }, execution) {
+async function resumeSession({ runRoot, readOnly, inspectPause }, execution) {
   if (!text(runRoot) || !isAbsolute(runRoot)) fail('READING_SESSION_ROOT_INVALID');
   const root = resolve(runRoot), statePath = controlPath(root);
   const envelope = JSON.parse(await readFile(statePath, 'utf8'));
@@ -568,7 +606,11 @@ async function resumeSession({ runRoot, readOnly }, execution) {
   }
   const scienceState = getScienceState(science);
   if (!seal && (scienceState.reserved_calls || scienceState.handoff)) fail('READING_SESSION_PREFLIGHT_INVALID');
-  if (readOnly && scienceState.handoff && scienceState.handoff.status!=='transferred') fail('READING_SESSION_HANDOFF_RECONCILIATION_REQUIRED');
+  if (readOnly && scienceState.handoff && scienceState.handoff.status !== 'transferred') {
+    if (!inspectPause) fail('READING_SESSION_HANDOFF_RECONCILIATION_REQUIRED');
+    state.handoffReconciliationRequired = true;
+    return wrap(state);
+  }
   if (scienceState.handoff) {
     const transferred = await createScienceHandoff({ controller: science, checkpointTask: checkpoints[2] });
     state.visualHandoff = clone(transferred.visual_handoff);
@@ -646,7 +688,9 @@ function actionForScience(state, role) {
 
 const pendingContinuations = state => state.reading ? getReadingPendingContinuations({ controller: state.reading }) : getSciencePendingContinuations({ controller: state.science });
 function initialReadingBoundary(binding, current, request) {
-  if (request.language === binding.source_language && !request.task.task_id.endsWith('-r2')) return 'before-writer';
+  if (request.language === binding.source_language && (durableCompaction(binding)
+    ? request.task.task_id === binding.task_bindings[binding.source_language]?.task_id
+    : !request.task.task_id.endsWith('-r2'))) return 'before-writer';
   if (request.task.role === 'independent-verifier' && (compactionEnabled(binding)
     ? request.task.task_id === binding.task_bindings.review.task_id : current.review_rounds === 0)) return 'before-review';
   return null;
@@ -688,7 +732,7 @@ function addSourceMatchSummary(summary, prepared) {
   return { ...summary, raw_source_matches: evidence };
 }
 
-async function saveBatchProgress(state, action = {}, summary, snapshot) {
+async function saveBatchProgress(state, action = {}, summary, snapshot, updateOptions) {
   if (!state.batchRun) return;
   const reading = state.reading && (snapshot ?? snapshotReadingFirstRuntime(state.reading)).state;
   const science = !reading && state.science && getScienceState(state.science);
@@ -697,26 +741,112 @@ async function saveBatchProgress(state, action = {}, summary, snapshot) {
   const observed = reading ? reading.executionLedger?.filter(row => row.status === 'observed').length
     : science ? science.observed_calls + budget.continuations
       - getSciencePendingContinuations({ controller: state.science }).filter(row => row.status === 'issued').length : null;
-  await writeBatchCheckpoint(state.prepared.paths.runRoot, {
+  const pending = currentCompactionPause(state.compactionPauses);
+  const values = {
     runId: state.batchRun.run_id, stage: summary?.stage ?? action.stage ?? (reading ? 'reading' : 'science'),
     status: summary?.status ?? action.terminal?.status ?? reading?.status ?? action.action ?? 'checkpointed',
-    action: action.action, kind: action.kind, code: action.code,
+    action: action.action, kind: action.kind, code: action.code, actionId: action.action_id,
+    boundaryId: action.boundary_id ?? pending?.boundary_id, pauseId: action.pause_id ?? pending?.pause_id,
     task: summary?.task?.id ?? action.role ?? (science ? science.next_actions[0]?.role : null),
     budget: { ...budget, observed_calls: observed,
       issued_unconfirmed: budget?.total_used == null || observed == null ? null : budget.total_used - observed },
     checkpoint: state.checkpointReceipt?.path ?? 'control/science-state.json',
-  });
+  };
+  if (Object.hasOwn(action, 'action')) await writeBatchCheckpoint(state.prepared.paths.runRoot, values);
+  else await updateBatchCheckpoint(state.prepared.paths.runRoot, values, updateOptions);
+}
+
+// Two independently resumed API sessions can share the same consumer lock.
+// Read saved progress again when another holder advanced a checkpoint.
+async function refreshPauseSession(state) {
+  if (!durableCompaction(bindingOf(state)) || state.poisoned || !state.science) return;
+  const paths = [state.sessionCheckpoints[state.nextSessionCheckpoint], state.reading && state.checkpoints[state.nextCheckpoint]]
+    .filter(Boolean).map(task => join(state.prepared.paths.runRoot, task.artifact_path));
+  const saved = await readBoundScienceState(state.prepared.paths.runRoot);
+  const changed = saved.data.version !== getScienceState(state.science).version || (await Promise.all(paths.map(async path => {
+    try { return (await lstat(path)).isFile(); } catch (error) { if (error.code !== 'ENOENT') throw error; return false; }
+  }))).some(Boolean);
+  if (!changed) return;
+  const location = runtimeLocation(state);
+  const execution = snapshotBinding(state.runtimeBinding) ? { ...location, manifest: state.runtimeBinding, consumerHeld: state.consumerHeld } : undefined;
+  const resumed = stateOf(await resumeSession({ runRoot: location.runRoot, readOnly: true, inspectPause: true }, execution));
+  const { evidence, hostProfile } = state;
+  Object.assign(state, { handoffReconciliationRequired: false, reviewedPresentation: undefined }, resumed, { evidence, hostProfile });
+  if (state.frozenInspection && hostProfile) state.preflight = evaluateSessionPreflight(state);
+}
+
+function sessionBlocker(state) {
+  if (state.poisoned) return { action: 'reconcile', code: 'READING_SESSION_RESTORE_REQUIRED' };
+  if (state.runtimeRestartRequired) return { action: 'reconcile', code: 'READING_SESSION_RUNTIME_RESTART_REQUIRED' };
+  const drift = runtimeInspection(state);
+  if (drift.status === 'drift') return { action: 'reconcile', kind: 'runtime-drift', code: 'READING_SESSION_RUNTIME_DRIFT', runtime: drift };
+  if (!state.science) return { action: 'reconcile', code: 'READING_SESSION_RESTORE_REQUIRED' };
+  if (state.handoffReconciliationRequired) return { action: 'reconcile', code: 'READING_SESSION_HANDOFF_RECONCILIATION_REQUIRED' };
+  if (state.preflight.status !== 'pass') return { action: 'provide-input', kind: 'runtime-evidence', preflight: clone(state.preflight) };
+  return null;
+}
+
+function readingPauseBlocker(state, pause) {
+  const blocker = sessionBlocker(state);
+  if (blocker || !pause) return blocker;
+  if (availableSessionSlots(state) < 1 || state.reading && state.nextCheckpoint >= state.checkpoints.length - 3) return checkpointCapacity();
+  if (state.reading) {
+    const request = findReadingRequest(state, pause.action_id);
+    if (request?.packet.backend.configuration.host_api_visual_read) {
+      const preflight = evaluateSessionPreflight(state, [request.task.role]);
+      if (preflight.status !== 'pass') return { action: 'provide-input', kind: 'runtime-evidence', preflight };
+    }
+  }
+  return null;
+}
+
+function projectSessionAction(state, action, snapshot) {
+  const task = snapshot?.state.request_entries.find(row => row.request.emittedStep.action_id === action.original_action_id || row.request.emittedStep.action_id === action.action_id)?.request.task;
+  const budget = state.reading ? getReadingBudgetSummary({ controller: state.reading }) : getScienceBudgetSummary({ controller: state.science });
+  const statePath = state.reading && state.checkpointReceipt?.path ? join(state.prepared.paths.runRoot, state.checkpointReceipt.path) : controlPath(state.prepared.paths.runRoot);
+  const artifacts = task ? [task.artifact_path, task.native_path, task.instruction_path].filter(Boolean).map(path => ({ path: join(state.prepared.paths.runRoot, path) })) : [];
+  return addSourceMatchSummary(buildReadingActionSummary({ runId: state.prepared.runControl.run_id, stage: action.stage ?? (state.reading ? 'reading' : 'science'),
+    status: action.status ?? snapshot?.state.status ?? action.action, action: action.action, taskId: task?.task_id ?? action.role, handle: action.host_handle,
+    budget, blockCode: action.code, artifacts, statePath }), state.prepared);
+}
+
+function savedPauseReminder(state, pause) {
+  if (!state.science) return null;
+  if (!state.reading) return getScienceCompactionReminder({ controller: state.science });
+  return getReadingCompactionReminder({ controller: state.reading, boundaryId: pause.boundary_id,
+    checkpointReceipt: state.checkpointReceipt, ...(pause.boundary_id === 'before-review'
+      ? { presentation: state.presentation ?? state.reviewedPresentation } : {}) });
+}
+
+/** Read the current durable pause without preparing a request, rendering, or exporting an action. */
+export async function inspectReadingPause(session) {
+  const delegated = delegatedSessions.get(session);
+  if (delegated) return delegated.api.inspectReadingPause?.(session)
+    ?? { run_id: delegated.execution.runId, pause: null, blocker: { code: 'READING_SESSION_COMPACTION_POLICY_UNSUPPORTED' } };
+  const state = stateOf(session);
+  return sessionQueue(state, () => withSessionConsumer(state, async () => {
+    await refreshPauseSession(state);
+    const pause = currentCompactionPause(state.compactionPauses);
+    return { run_id: state.prepared.runControl.run_id, pause: clone(pause), blocker: readingPauseBlocker(state, pause) };
+  }));
 }
 
 /** Compute the next action and a bounded projection for routine Controller replies. */
-export async function nextReadingAction(session, { ackCompactionBoundary, runtimeEvent } = {}) {
+export async function nextReadingAction(session, { ackCompactionBoundary, pauseReply, runtimeEvent } = {}) {
   const delegated = delegatedSessions.get(session);
-  if (delegated) return delegated.api.nextReadingAction(session, { ackCompactionBoundary, runtimeEvent });
+  if (delegated) {
+    if (pauseReply !== undefined && !delegated.api.inspectReadingPause) fail('READING_SESSION_COMPACTION_POLICY_UNSUPPORTED');
+    return delegated.api.nextReadingAction(session, { ackCompactionBoundary, pauseReply, runtimeEvent });
+  }
   const state = stateOf(session);
   return sessionQueue(state, () => withSessionConsumer(state, async () => {
+    await refreshPauseSession(state);
     readOnlySessionSources(state)?.forEach(assertReadingSourceUnchanged);
+    const pending = currentCompactionPause(state.compactionPauses);
+    let reply;
     if (ackCompactionBoundary !== undefined) {
-      if (typeof ackCompactionBoundary !== 'string' || savedCompactionBoundary(state) !== ackCompactionBoundary) fail('READING_CLI_COMPACTION_ACK_MISMATCH');
+      if (durableCompaction(bindingOf(state)) || pauseReply !== undefined
+        || typeof ackCompactionBoundary !== 'string' || savedCompactionBoundary(state) !== ackCompactionBoundary) fail('READING_CLI_COMPACTION_ACK_MISMATCH');
       if (runtimeEvent !== undefined) {
         if (runtimeEvent?.kind !== 'runtime-evidence') fail('READING_CLI_RUNTIME_INPUT_INVALID');
         await recordSessionEvent(session, runtimeEvent);
@@ -724,19 +854,36 @@ export async function nextReadingAction(session, { ackCompactionBoundary, runtim
       state.remindedBoundaries ??= new Set();
       state.remindedBoundaries.add(ackCompactionBoundary);
     }
-    const action = await nextSessionAction(session);
+    if (pauseReply !== undefined) {
+      if (!durableCompaction(bindingOf(state))) fail('READING_SESSION_COMPACTION_POLICY_UNSUPPORTED');
+      if (runtimeEvent !== undefined && runtimeEvent?.kind !== 'runtime-evidence') fail('READING_CLI_RUNTIME_INPUT_INVALID');
+      const checked = await confirmCompactionReply(pauseReply, state.compactionPauses,
+        (runtimeEvent?.evidence ?? state.evidence).current_host);
+      if (checked.error) {
+        if (!pending) return { action: 'reconcile', code: checked.error };
+        const blocker = readingPauseBlocker(state, pending);
+        const action = { ...showCompactionPause(pending, !blocker ? savedPauseReminder(state, pending) : null),
+          reply_error: checked.error, blocker };
+        if (state.science && blocker?.kind !== 'runtime-drift') {
+          action.summary = projectSessionAction(state, action, state.reading ? snapshotReadingFirstRuntime(state.reading) : null);
+        }
+        return action;
+      }
+      reply = checked.reply;
+      if (runtimeEvent !== undefined) {
+        const blocker = sessionBlocker(state);
+        if (!blocker || blocker.kind === 'runtime-evidence') await recordSessionEvent(session, runtimeEvent);
+      }
+    }
+    const result = await nextSessionAction(session, reply);
+    const action = pending && currentCompactionPause(state.compactionPauses) && result.kind !== 'compaction-reminder'
+      ? { ...result, pending_pause: clone(pending) } : result;
     if (!state.science || action.kind === 'runtime-drift' || action.code === 'READING_SESSION_RUNTIME_RESTART_REQUIRED') {
       await saveBatchProgress(state, action);
       return action;
     }
     const snapshot = state.reading ? snapshotReadingFirstRuntime(state.reading) : null;
-    const task = snapshot?.state.request_entries.find(row => row.request.emittedStep.action_id === action.original_action_id || row.request.emittedStep.action_id === action.action_id)?.request.task;
-    const budget = state.reading ? getReadingBudgetSummary({ controller: state.reading }) : getScienceBudgetSummary({ controller: state.science });
-    const statePath = state.reading && state.checkpointReceipt?.path ? join(state.prepared.paths.runRoot, state.checkpointReceipt.path) : controlPath(state.prepared.paths.runRoot);
-    const artifacts = task ? [task.artifact_path, task.native_path, task.instruction_path].filter(Boolean).map(path => ({ path: join(state.prepared.paths.runRoot, path) })) : [];
-    const summary = addSourceMatchSummary(buildReadingActionSummary({ runId: state.prepared.runControl.run_id, stage: action.stage ?? (state.reading ? 'reading' : 'science'),
-      status: action.status ?? snapshot?.state.status ?? action.action, action: action.action, taskId: task?.task_id ?? action.role, handle: action.host_handle,
-      budget, blockCode: action.code, artifacts, statePath }), state.prepared);
+    const summary = projectSessionAction(state, action, snapshot);
     await saveBatchProgress(state, action, summary, snapshot);
     const methods = action.status === 'reading_complete' ? readingFirstUsedMethodSources(snapshot?.state) : [];
     return { ...action, summary, ...(methods.length ? { used_method_sources: methods.map(row => ({ ...row,
@@ -745,14 +892,10 @@ export async function nextReadingAction(session, { ackCompactionBoundary, runtim
   }));
 }
 
-async function nextSessionAction(session) {
+async function nextSessionAction(session, reply) {
   const state = stateOf(session);
-  if (state.poisoned) return { action: 'reconcile', code: 'READING_SESSION_RESTORE_REQUIRED' };
-  if (state.runtimeRestartRequired) return { action: 'reconcile', code: 'READING_SESSION_RUNTIME_RESTART_REQUIRED' };
-  const drift = runtimeInspection(state);
-  if (drift.status === 'drift') return { action: 'reconcile', kind: 'runtime-drift', code: 'READING_SESSION_RUNTIME_DRIFT', runtime: drift, checkpoint_fingerprint: await runtimeCheckpoint(state) };
-  if (!state.science) return { action: 'reconcile', code: 'READING_SESSION_RESTORE_REQUIRED' };
-  if (state.preflight.status !== 'pass') return { action: 'provide-input', kind: 'runtime-evidence', preflight: clone(state.preflight) };
+  const blocker = sessionBlocker(state);
+  if (blocker) return blocker.kind === 'runtime-drift' ? { ...blocker, checkpoint_fingerprint: await runtimeCheckpoint(state) } : blocker;
   if (state.translationStop) {
     const { action_id, decision, final_rejection } = state.translationStop;
     const entry = final_rejection && snapshotReadingFirstRuntime(state.reading).state.request_entries.find(row => row.request.emittedStep.action_id === action_id);
@@ -767,11 +910,12 @@ async function nextSessionAction(session) {
   const continuation = pendingContinuations(state)[0];
   if (continuation) {
     const stage = state.reading ? 'reading' : 'science';
-    if (continuation.status !== 'prepared') return { action: 'reconcile', kind: 'continuation', stage, execution_id: continuation.execution_id, action_id: continuation.action_id, code: 'HOST_CONTINUATION_OUTCOME_UNKNOWN' };
     const parentSessionId = continuation.context?.parent_session_id;
+    const parent = parentSessionId === undefined ? {} : { original_parent_session_id: parentSessionId };
+    if (continuation.status !== 'prepared') return { action: 'reconcile', kind: 'continuation', stage, execution_id: continuation.execution_id, action_id: continuation.action_id, code: 'HOST_CONTINUATION_OUTCOME_UNKNOWN', ...parent };
     if (parentSessionId !== undefined) {
       const code = continuationParentSessionCode(parentSessionId, state.evidence.current_host?.session_id);
-      if (code) return { action: 'provide-input', kind: 'host-continuation', stage, execution_id: continuation.execution_id, action_id: continuation.action_id, code };
+      if (code) return { action: 'provide-input', kind: 'host-continuation', stage, execution_id: continuation.execution_id, action_id: continuation.action_id, code, ...parent };
     }
     if (state.reading) {
       if (state.nextCheckpoint >= state.checkpoints.length - 2) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
@@ -784,7 +928,7 @@ async function nextSessionAction(session) {
   }
   if (!state.reading) {
     const current = getScienceState(state.science);
-    const pause = compactionPause(state, getScienceCompactionReminder({ controller: state.science }));
+    const pause = await compactionPause(state, getScienceCompactionReminder({ controller: state.science }), reply);
     if (pause) return pause;
     if (current.accepted_results === 6) {
       const result = await createScienceHandoff({ controller: state.science, checkpointTask: state.checkpoints[2] });
@@ -799,6 +943,9 @@ async function nextSessionAction(session) {
       await refreshSessionResources(state);
       return nextSessionAction(session);
     }
+    const blocked = Object.entries(current.roles).find(([, item]) => item.status === 'blocked');
+    if (blocked) return { action: 'reconcile', stage: 'science', role: blocked[0], action_id: blocked[1].action_id,
+      code: blocked[1].code, host_handle: blocked[1].agent_id, model_identity: blocked[1].model_identity, observed_model: blocked[1].observed_model };
     const unknown = Object.entries(current.roles).find(([, item]) => item.status === 'outcome_unknown');
     if (unknown) return { action: 'reconcile', role: unknown[0], action_id: unknown[1].action_id };
     const prepared = await prepareScienceRequests({ controller: state.science });
@@ -846,6 +993,12 @@ async function nextSessionAction(session) {
   let pending = getReadingFirstPendingRequests(state.reading);
   if (!pending.length) {
     if (state.nextCheckpoint >= state.checkpoints.length - 1) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
+    const boundaryToPrepare = current.status === 'pending_review' && current.review_rounds === 0 ? 'before-review'
+      : ['drafting', 'ready_to_draft'].includes(current.status) && !current.enrichment?.pending ? 'before-writer' : null;
+    if (boundaryToPrepare && missingCompactionPause(state, boundaryToPrepare)
+      && (availableSessionSlots(state) < 2 || state.checkpoints.length - state.nextCheckpoint < 5)
+      && (boundaryToPrepare !== 'before-writer'
+        || !snapshotReadingFirstRuntime(state.reading).state.views[bindingOf(state).source_language])) return checkpointCapacity();
     if (current.enrichment?.pending && (current.enrichment.round === 'initial' || current.enrichment.round === 'late' && current.status === 'revision_required')) {
       try { createReadingFirstEnrichmentRequests({ controller: state.reading }); }
       catch (error) { if (error.code === 'READING_FIRST_CALL_BUDGET_EXHAUSTED') return { action: 'reconcile', code: error.code }; throw error; }
@@ -897,21 +1050,33 @@ async function nextSessionAction(session) {
     }
     if (!events.host_observation || events.host_observation.payload?.status === 'outcome_unknown') return { action: 'reconcile', stage: 'reading', action_id: request.emittedStep.action_id, code: 'HOST_OBSERVATION_OUTCOME_UNKNOWN' };
     const observed = ingestObservedRunStep({ packet: request.packet, emittedStep: request.emittedStep, run: { run_id: state.prepared.runControl.run_id }, observation: events.host_observation.payload });
+    if (stopsNativeRoleAcceptance(observed)) return { action: 'reconcile', stage: 'reading', action_id: request.emittedStep.action_id,
+      code: observed.blocked_reason, host_handle: observed.agent_id, model_identity: observed.model_identity, observed_model: observed.observed_model };
     const scope = request.packet.host_action_scope;
     const handle = scope.dispatch && !scope.dispatch.result_handle ? null : observed.agent_id;
     return handle ? { action: 'wait', stage: 'reading', action_id: request.emittedStep.action_id, host_handle: handle } : { action: 'reconcile', stage: 'reading', action_id: request.emittedStep.action_id, code: 'HOST_HANDLE_UNKNOWN' };
   }
+  if (request.packet.backend.configuration.host_api_visual_read) {
+    const preflight = evaluateSessionPreflight(state, [request.task.role]);
+    if (preflight.status !== 'pass') return { action: 'provide-input', kind: 'runtime-evidence', preflight };
+  }
   // Reserve the intent, initial host return, result event and terminal snapshot.
   if (state.nextCheckpoint >= state.checkpoints.length - 3) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
   const boundaryId = initialReadingBoundary(state.prepared.runControl.reading_first_binding, current, request);
-  if (boundaryId === 'before-review' && !state.presentation && state.reviewedPresentation) {
+  if (boundaryId === 'before-review' && !state.presentation && state.reviewedPresentation && !durableCompaction(bindingOf(state))) {
     if (!state.resources || !state.renderOptions) return { action: 'provide-input', kind: 'render-assets' };
     const restored = await materializeConfiguredReadingCandidate({ prepared: state.prepared, controller: state.reading, handoff: state.handoff, resources: state.resources, ...state.renderOptions, candidateRevision: current.candidate_revision, reuseExisting: true });
     if (restored.candidate.presentation_fingerprint !== (current.candidate_fingerprint ?? state.reviewedPresentation.presentation_fingerprint)) fail('READING_SESSION_REVIEWED_CANDIDATE_CHANGED');
     state.presentation = restored.candidate;
   }
   if (boundaryId) {
-    const pause = compactionPause(state, getReadingCompactionReminder({ controller: state.reading, boundaryId, checkpointReceipt: state.checkpointReceipt, ...(boundaryId === 'before-review' ? { presentation: state.presentation } : {}) }));
+    if (boundaryId === 'before-review' && durableCompaction(bindingOf(state))
+      && (reply || state.compactionPauses?.some(pause => pause.boundary_id === boundaryId && pause.reply))) {
+      const saved = await inspectReadingFirstSavedCandidate({ controller: state.reading, revision: current.candidate_revision });
+      if (saved.status !== 'passed') return { action: 'reconcile', code: 'READING_SESSION_REVIEWED_CANDIDATE_CHANGED' };
+    }
+    const pause = await compactionPause(state, getReadingCompactionReminder({ controller: state.reading, boundaryId, checkpointReceipt: state.checkpointReceipt,
+      ...(boundaryId === 'before-review' ? { presentation: state.presentation ?? state.reviewedPresentation } : {}) }), reply, request);
     if (pause) return pause;
   }
   const args = getConfiguredReadingDispatchArguments({ prepared: state.prepared, request, hostTransfer: state.hostTransfer });
@@ -952,6 +1117,7 @@ async function continuationIntent(state, event) {
       || entry.events.host_observation.payload?.status === 'outcome_unknown') fail('READING_SESSION_CONTINUATION_INVALID');
     const observed = ingestObservedRunStep({ packet: entry.request.packet, emittedStep: entry.request.emittedStep,
       run: { run_id: state.prepared.runControl.run_id }, observation: entry.events.host_observation.payload });
+    if (stopsNativeRoleAcceptance(observed)) fail(observed.blocked_reason);
     handle = observed.agent_id; taskId = entry.request.task.task_id;
     originalDispatchArguments = observed.tool_call?.arguments;
     originalParentSessionId = entry.events.host_observation.payload.parent_session_id;
@@ -1009,6 +1175,7 @@ async function continuationIntent(state, event) {
   const host = resolveHostContinuation(state.hostProfile, { hostName: hostName ?? state.hostProfile?.host, handle, message,
     originalDispatchArguments, originalParentSessionId, currentParentSessionId: state.evidence.current_host?.session_id });
   if (host.status !== 'detected') return { action: 'provide-input', kind: 'host-continuation', code: host.code,
+    ...(host.original_parent_session_id ? { original_parent_session_id: host.original_parent_session_id } : {}),
     ...(host.missing_arguments ? { missing_arguments: host.missing_arguments } : {}), ...(host.reason ? { reason: host.reason } : {}) };
   const input = { executionId: event.execution_id, actionId: `${event.action_id}:continuation:${event.execution_id}`, handle, tool: host.host_action,
     arguments: host.arguments, context: { continuation_request: requestIdentity, host_evidence: host.evidence,
@@ -1047,6 +1214,7 @@ export async function executeReadingExternalAction(session, { actionId } = {}) {
   if (delegated) return delegated.api.executeReadingExternalAction(session, { actionId });
   const state = stateOf(session);
   return sessionQueue(state, () => withSessionConsumer(state, async () => {
+    await refreshPauseSession(state);
     if (!text(actionId) || state.readOnly || !state.science || state.preflight.status !== 'pass'
       || runtimeInspection(state).status !== 'current') fail('READING_EXTERNAL_API_PREFLIGHT_REQUIRED');
     readOnlySessionSources(state)?.forEach(assertReadingSourceUnchanged);
@@ -1097,10 +1265,13 @@ export async function executeReadingExternalAction(session, { actionId } = {}) {
       tool_call: { name: step.action, arguments: args }, agent_id: status === 'observed' ? returned.agent_id : null,
       raw_result_text: returned.raw_result_text ?? '', ...(returned.evidence ? { evidence: returned.evidence } : {}) };
     if (!existing || !same(existing, observation)) await recordSessionEvent(session, { kind: 'host_observation', action_id: actionId, observation });
-    if (status !== 'observed') return { status, reason, action_id: actionId, request_index, http_status,
-      ...(transport_failure ? { transport_failure, request_timeout_ms } : {}), ...(transport_error_code ? { transport_error_code } : {}) };
+    if (status !== 'observed') {
+      await saveBatchProgress(state, { action: 'reconcile', action_id: actionId, code: 'HOST_OBSERVATION_OUTCOME_UNKNOWN' });
+      return { status, reason, action_id: actionId, request_index, http_status,
+        ...(transport_failure ? { transport_failure, request_timeout_ms } : {}), ...(transport_error_code ? { transport_error_code } : {}) };
+    }
     const result = await recordSessionEvent(session, { kind: 'result', action_id: actionId, observation });
-    await saveBatchProgress(state, result);
+    await saveBatchProgress(state, result, undefined, undefined, { clearActionId: actionId });
     return { status, action_id: actionId, result };
   }));
 }
@@ -1120,6 +1291,7 @@ export async function recordReadingEvent(session, event = {}) {
   }
   const state = stateOf(session);
   return sessionQueue(state, () => withSessionConsumer(state, async () => {
+    await refreshPauseSession(state);
     if (['host_observation', 'result', 'host_update'].includes(event.kind)) {
       const request = state.reading ? findReadingRequest(state, event.action_id)
         : state.science && Object.entries(getScienceState(state.science).roles).find(([, row]) => row.action_id === event.action_id)?.[0];
@@ -1136,9 +1308,15 @@ export async function recordReadingEvent(session, event = {}) {
       }
     }
     if (!event.kind?.startsWith('inspect-')) {
-      const progress = event.kind === 'runtime-evidence' && result?.status !== 'pass'
-        ? { action: 'provide-input', kind: 'runtime-evidence' } : result;
-      await saveBatchProgress(state, progress);
+      const pause = currentCompactionPause(state.compactionPauses);
+      if (event.kind === 'runtime-evidence') {
+        const progress = readingPauseBlocker(state, pause) ?? (pause ? showCompactionPause(pause) : {});
+        await saveBatchProgress(state, progress, undefined, undefined, { clearDecisionKind: 'runtime-evidence' });
+      } else {
+        const clearedAction = event.kind === 'result' || event.kind === 'continuation-receipt'
+          ? (event.action_id ?? event.execution_id) : undefined;
+        await saveBatchProgress(state, result, undefined, undefined, { clearActionId: clearedAction });
+      }
     }
     return result;
   }));
@@ -1175,7 +1353,17 @@ async function authorizeHostTransfer(state, { authorization, hostProfile, eviden
   if (!validCodexTransferHost(config.config.host) || config.host_check?.host !== 'match'
     || !text(hostProfile.session?.model) || !hostProfile.sources?.session || hostProfile.sources.session === 'unavailable') fail('READING_SESSION_HOST_TRANSFER_TARGET_INVALID');
   const mainSession = hostProfile.session;
-  const { roles } = resolveApaConfig({ repoRoot, config: config.config, mainSession });
+  const sourceBinding = state.prepared.runControl.reading_first_binding;
+  const { roles } = resolveApaConfig({ repoRoot, config: config.config, mainSession, hostProfile,
+    sourceLanguage: sourceBinding.source_language });
+  for (const [role, model] of Object.entries(roles)) {
+    if (!isActiveReadingRole(role, sourceBinding.source_language, sourceBinding.presentation_mode)) continue;
+    const frozen = sourceBinding.role_model_policy.roles?.[role];
+    if ((frozen?.host_api || model.host_api) && (frozen?.host_api?.provider !== model.host_api?.provider
+      || frozen.model !== model.model || frozen.reasoning_effort !== model.reasoning_effort)) {
+      fail('READING_SESSION_HOST_TRANSFER_ROLE_ROUTE_CHANGED', { role });
+    }
+  }
   const hostTransfer = { authorization: clone(authorization), host: clone(config.config.host),
     role_model_policy: createConfiguredApaRoleModelPolicy(mainSession, roles), config_fingerprint: 'sha256:' + config.fingerprint,
     source_checkpoint: { artifact_id: state.checkpointReceipt.artifact_id, sha256: state.checkpointReceipt.sha256 } };
@@ -1396,9 +1584,10 @@ async function recordSessionEvent(session, event = {}) {
   }
   if (event.kind === 'result' && (!prior.host_observation || prior.host_observation.payload?.status === 'outcome_unknown')) fail('READING_SESSION_EVENT_OBSERVATION_REQUIRED');
   if (event.kind === 'result' && !same(prior.host_observation.payload, payload)) fail('READING_SESSION_OBSERVATION_CONFLICT');
+  let checked;
   if ((event.kind === 'host_observation' || event.kind === 'result') && payload?.status !== 'outcome_unknown') {
-    const checked = ingestObservedRunStep({ packet: request.packet, emittedStep: request.emittedStep, run: { run_id: state.prepared.runControl.run_id }, observation: payload });
-    if (checked.status !== 'observed') fail(checked.blocked_reason);
+    checked = ingestObservedRunStep({ packet: request.packet, emittedStep: request.emittedStep, run: { run_id: state.prepared.runControl.run_id }, observation: payload });
+    if (checked.status !== 'observed' && !(event.kind === 'host_observation' && stopsNativeRoleAcceptance(checked))) fail(checked.blocked_reason);
     if (prior.host_observation && prior.host_observation.payload?.status !== 'outcome_unknown') {
       const original = ingestObservedRunStep({ packet: request.packet, emittedStep: request.emittedStep, run: { run_id: state.prepared.runControl.run_id }, observation: prior.host_observation.payload });
       if (original.agent_id !== checked.agent_id) fail('READING_SESSION_HOST_HANDLE_MISMATCH');
@@ -1407,14 +1596,14 @@ async function recordSessionEvent(session, event = {}) {
   if (event.kind === 'host_update') {
     const original = prior.host_observation && ingestObservedRunStep({ packet: request.packet, emittedStep: request.emittedStep, run: { run_id: state.prepared.runControl.run_id }, observation: prior.host_observation.payload });
     const dispatch = request.packet.host_action_scope.dispatch;
-    if (!original || !original.agent_id || dispatch && !dispatch.result_handle || payload?.action_id !== event.action_id || payload?.agent_id !== original.agent_id || typeof payload?.raw_result_text !== 'string' || !text(payload?.tool_call?.name) || !payload?.tool_call?.arguments) fail('READING_SESSION_HOST_UPDATE_INVALID');
+    if (!original || original.status !== 'observed' || !original.agent_id || dispatch && !dispatch.result_handle || payload?.action_id !== event.action_id || payload?.agent_id !== original.agent_id || typeof payload?.raw_result_text !== 'string' || !text(payload?.tool_call?.name) || !payload?.tool_call?.arguments) fail('READING_SESSION_HOST_UPDATE_INVALID');
   }
   if (state.nextCheckpoint >= state.checkpoints.length - (event.kind === 'result' ? 1 : 2)) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
   if (!prior[key] || upgradeUnknown) {
     recordReadingFirstRequestEvent({ controller: state.reading, request, eventKey: key, payload });
     await saveReading(state);
   }
-  if (event.kind !== 'result') return clone(payload);
+  if (event.kind !== 'result') return clone(checked?.model_identity ? checked : payload);
   let result;
   try { result = await acceptReadingFirstResult({ controller: state.reading, request, observation: payload, capability: () => capability(state, request.task), terminalCheckpoint: snapshot => saveReading(state, snapshot) }); }
   catch (error) {

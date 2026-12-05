@@ -7,10 +7,11 @@ const fail = () => { throw Object.assign(new Error('HOST_RECEIPT_EVIDENCE_INVALI
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 export function validateHostReceiptEvidence(receipt, { strict = false } = {}) {
   if (!strict) return receipt;
-  if (!receipt || ![undefined,'observed','outcome_unknown'].includes(receipt.status) || typeof receipt.raw_result_text !== 'string') fail();
+  if (!receipt || ![undefined,'observed','rejected','outcome_unknown'].includes(receipt.status) || typeof receipt.raw_result_text !== 'string') fail();
   if (receipt.status === 'outcome_unknown' && !receipt.evidence) return receipt;
   const evidence = receipt.evidence;
   if ((!text(receipt.raw_result_text) && receipt.status !== 'outcome_unknown') || !evidence || typeof evidence !== 'object') fail();
+  if (receipt.status === 'rejected' && evidence.kind !== 'raw') fail();
   if (evidence.kind === 'raw') {
     if (evidence.capture !== 'direct' || !digest(evidence.sha256) || evidence.sha256 !== hash(Buffer.from(receipt.raw_result_text,'utf8'))) fail();
     if (!text(evidence.source_reference) || !isAbsolute(evidence.source_reference)) fail();

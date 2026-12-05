@@ -12,7 +12,7 @@ import { createOwnedArtifactBroker } from '../../scripts/v3/owned-artifact-store
 import { createPhase21ContractValidator } from '../../scripts/v3/phase21-contract-loader.mjs';
 import { runMineru as publicRunMineru } from '../../scripts/lib/mineru-runner.mjs';
 import { createEvaluationLedger } from '../../scripts/v3/phase21-evaluation-driver.mjs';
-import { APA_CONFIGURED_ROLES, createApaRoleModelPolicy, createConfiguredApaRoleModelPolicy } from '../../scripts/apa-model-policy.mjs';
+import { APA_CONFIGURED_ROLES, createApaRoleModelPolicy, createConfiguredApaRoleModelPolicy, buildHostDispatchArguments } from '../../scripts/apa-model-policy.mjs';
 import { prepareReadingSources } from '../../scripts/v3/reading-source-policy.mjs';
 import { fingerprintV3Json } from '../../scripts/v3/semantic-package-validator.mjs';
 
@@ -50,6 +50,79 @@ const hostControls = packet => ({ packet, run: { run_id: packet.run_id }, dispat
 const hostReply = (packet, step, raw = '{"agent_id":"fixture-agent","status":"running"}') => ({
   action_id: step.action_id, run_id: packet.run_id, input_fingerprint: step.input_fingerprint, port: 'current-collaboration',
   tool_call: { name: step.action, arguments: structuredClone(step.arguments) }, raw_result_text: raw,
+});
+
+test('native API role dispatch keeps the approved host mapping and observes only returned model identity', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'apa-api-host-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const packet = hostPacket();
+  const source = join(root, 'source.pdf');
+  const instruction = join(root, 'methods.md');
+  const instructionBytes = Buffer.from('Synthetic native role instruction');
+  await writeFile(instruction, instructionBytes);
+  await writeFile(source, 'synthetic source');
+  packet.source.path = source;
+  packet.allowed_output_root = root;
+  packet.workflow_profile = 'reading-first-1.0';
+  const main = { model: 'gpt-6.1-sol', reasoning_effort: 'high' };
+  const dispatch = {
+    tool: 'Host.spawn', model_argument: 'model_id', effort_argument: null, instruction_argument: 'prompt_path',
+    task_name_argument: 'label', fresh_context: { argument: 'context', value: 'fresh' },
+    result_handle: { source: 'text', pattern: '"handle":"([^"]+)"' }
+  };
+  const model = {
+    model: 'api-model', host_api: { host: 'fixture-host', tool: dispatch.tool, provider: 'fixture-provider', model: 'api-model',
+      arguments: { provider: 'fixture-provider', model_id: 'api-model-medium' },
+      proof: { source: 'registered-mapping', reference: 'host provider registry', revision: 'fixture-v1' },
+      service: { reference: 'fixture model catalog', credential: 'host-login' },
+      result_model: { source: 'host-execution-metadata', reference: 'fixture tool metadata', path: ['host', 'actual_model'], value: 'api-model-medium' },
+    }
+  };
+  packet.role_model_policy = createConfiguredApaRoleModelPolicy(main, { ...Object.fromEntries(APA_CONFIGURED_ROLES.map(role => [role, main])), methods: model });
+  const configuration = {
+    dispatch_message_profile: 'instruction-path-1.0',
+    instruction_file: { path: instruction, sha256: hash(instructionBytes), byte_length: instructionBytes.length },
+    host_api_authorization: { authorization_id: 'fixture-egress', roles: ['methods'], read_paths: [source] }
+  };
+  packet.backend.configuration = configuration;
+  packet.configuration_fingerprint = fingerprintV3Json(configuration);
+  packet.requested_model = model.model;
+  packet.instruction_fingerprint = hash(Buffer.from(instruction));
+  packet.host_action_scope = {
+    ...packet.host_action_scope, action: dispatch.tool, dispatch, output_path: join(root, 'methods.json'),
+    arguments: buildHostDispatchArguments(dispatch, { taskName: 'methods', message: instruction, model }),
+    result_bindings: { agent_id: dispatch.result_handle }
+  };
+  const step = emitApprovedRunStep(hostControls(packet));
+  assert.deepEqual(step.arguments, { label: 'methods', prompt_path: instruction, provider: 'fixture-provider',
+    model_id: 'api-model-medium', context: 'fresh' });
+  assert.equal(packet.role_model_policy.main_session.model, 'gpt-6.1-sol');
+  for (const { envelope, expected, observed, blocked, status } of [
+    { envelope: { handle: 'fixture-agent', host: { actual_model: 'api-model-medium' } }, expected: 'verified', observed: 'api-model-medium' },
+    { envelope: { handle: 'fixture-agent', model: 'api-model-medium' }, expected: 'unknown', observed: 'unknown' },
+    { envelope: { handle: 'fixture-agent', host: { actual_model: 'wrong-model' } }, expected: 'conflict', observed: 'wrong-model', blocked: 'HOST_ROLE_MODEL_IDENTITY_CONFLICT' },
+    { envelope: { handle: 'fixture-agent', host: { actual_model: 'api-model-medium' } }, expected: 'unknown', observed: 'unknown', blocked: 'HOST_ROLE_DISPATCH_REJECTED', status: 'rejected' },
+    { envelope: { host: { actual_model: 'api-model-medium' } }, expected: 'verified', observed: 'api-model-medium', blocked: 'HOST_AGENT_ID_UNAVAILABLE' },
+  ]) {
+    const raw = JSON.stringify(envelope), path = join(root, 'raw-' + (blocked ?? expected) + '.json');
+    await writeFile(path, raw);
+    const observation = { ...hostReply(packet, step, raw), status, observed_model: 'fixture-self-report',
+      evidence: { kind: 'raw', capture: 'direct', sha256: hash(Buffer.from(raw)).slice(7), source_reference: path } };
+    const result = ingestObservedRunStep({ ...hostControls(packet), emittedStep: step, observation });
+    assert.equal(result.model_identity, expected);
+    assert.equal(result.observed_model, observed);
+    assert.equal(result.blocked_reason, blocked ?? null);
+    assert.equal(result.agent_id, envelope.handle ?? null);
+  }
+  const raw = JSON.stringify({ handle: 'fixture-agent', host: { actual_model: 'api-model-medium' } });
+  const provenance = join(root, 'transcript.txt');
+  await writeFile(provenance, raw);
+  const observation = { ...hostReply(packet, step, raw),
+    evidence: { kind: 'transcribed', source_reference: provenance, source_sha256: hash(Buffer.from(raw)).slice(7) } };
+  const result = ingestObservedRunStep({ ...hostControls(packet), emittedStep: step, observation });
+  assert.equal(result.blocked_reason, 'HOST_ROLE_RAW_OBSERVATION_REQUIRED');
+  assert.equal(result.agent_id, null);
+  assert.equal(result.model_identity, 'unknown');
 });
 
 test('external dispatch freezes the model capability and omits a reasoning argument when no levels exist', () => {

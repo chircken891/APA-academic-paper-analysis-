@@ -4,17 +4,17 @@ import { dirname, isAbsolute, relative, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectApaConfig, resolveApaConfig } from '../lib/apa-config.mjs';
 import { configuredReadingProfile, DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, isMethodsFirstReadingProfile, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
-import { createConfiguredApaRoleModelPolicy, resolveApaRoleModel, buildHostDispatchArguments, OPENCODE_GO_ACTION, validExternalApiBudget } from '../apa-model-policy.mjs';
+import { createConfiguredApaRoleModelPolicy, resolveApaRoleModel, buildHostDispatchArguments, OPENCODE_GO_ACTION, validExternalApiBudget, validHostApiAuthorization, configuredHostApiAuthorization } from '../apa-model-policy.mjs';
 import { SCIENCE_INDEX_PROFILE, REQUIRED_SCIENCE_INDEX_PROFILE, createReadingFirstRunControl, fingerprintReadingFirst, getReadingFirstPresentation, renderReadingFirstNotes, snapshotReadingFirstRuntime, getReadingFirstState, recordReadingFirstCandidateInventory } from './reading-first-runtime.mjs';
 import { exportReadingFirstPreview, inspectReadingFirstCandidate, readingFirstPreviewSourceBinding } from './reading-first-preview.mjs';
-import { emitApprovedRunStep, createCurrentMineruBaselinePort, createExternalApiDispatch, INSTRUCTION_PATH_DISPATCH_PROFILE } from './phase21-runner.mjs';
+import { emitApprovedRunStep, createCurrentMineruBaselinePort, createExternalApiDispatch, INSTRUCTION_PATH_DISPATCH_PROFILE, assertHostApiMaterialScope } from './phase21-runner.mjs';
 import { getRoleReplyContract } from './role-reply-contract.mjs';
 import { readCommittedReadingFirstKnowledgeRegistry, assertCommittedReadingFirstKnowledgeRegistry } from './reading-first-knowledge-registry.mjs';
 import { matchPlannedReadingFirstKnowledge, readPlannedReadingFirstKnowledge, recordPlannedReadingFirstKnowledge } from './reading-first-knowledge-plans.mjs';
 import { COMPACTION_POLICY } from './reading-compaction.mjs';
 import { inspectReadingRuntime } from './reading-runtime-binding.mjs';
 import { prepareReadingRuntimeSnapshot } from './reading-runtime-snapshot.mjs';
-import { hasReadingSessionContinuation, readingSessionFrozenLanguageHandoff, readingSessionSourcePreparation } from './reading-session-continuation.mjs';
+import { hasReadingSessionContinuation, readingSessionFrozenLanguageHandoff, readingSessionSourcePreparation, readingSessionFrozenRolePolicy } from './reading-session-continuation.mjs';
 import { registerReadingRuntimeCleanupFiles } from './reading-runtime-cleanup.mjs';
 import { CLIPPINGS_SOURCE_POLICY, READ_ONLY_SOURCE_ACCESS, assertReadingSourceOutputPath, prepareReadingSources } from './reading-source-policy.mjs';
 import { SOURCE_ONLY_LANGUAGE_HANDOFF, sourceOnlyLanguage } from './reading-language-handoff.mjs';
@@ -113,7 +113,9 @@ export function prepareConfiguredReading({ repoRoot, mainSession, sessionContext
   }
   const loaded = inspectApaConfig({ repoRoot });
   if (!loaded.exists) throw new Error('APA_LOCAL_CONFIG_REQUIRED');
-  const resolvedConfig = resolveApaConfig({ config: loaded.config, repoRoot, mainSession, supportedModelPairs });
+  const frozenPolicy = readingSessionFrozenRolePolicy(continuation);
+  const resolvedConfig = resolveApaConfig({ config: loaded.config, repoRoot, mainSession, supportedModelPairs, hostProfile,
+    sourceLanguage: options.sourceLanguage, frozenRoleModels: frozenPolicy?.roles });
   if (!loaded.ready) throw new Error('APA_CONFIG_DEPENDENCIES_UNAVAILABLE: ' + loaded.dependencies.filter(item => item.status !== 'available').map(item => item.key + '=' + item.status).join(', '));
   if (!/^[a-zA-Z0-9_-]+$/.test(options.runId ?? '')) throw new Error('APA_CONFIGURED_RUN_ID_INVALID');
   if (!['en', 'zh-CN'].includes(options.sourceLanguage)) throw new Error('APA_CONFIGURED_SOURCE_LANGUAGE_REQUIRED');
@@ -143,6 +145,10 @@ export function prepareConfiguredReading({ repoRoot, mainSession, sessionContext
   if (options.externalApiAuthorization !== undefined) {
     if (!validExternalApiBudget(options.externalApiAuthorization)) throw new Error('HOST_EXTERNAL_API_AUTHORIZATION_INVALID');
     configuredSetup.external_api_authorization = structuredClone(options.externalApiAuthorization);
+  }
+  if (options.hostApiAuthorization !== undefined) {
+    if (!validHostApiAuthorization(options.hostApiAuthorization)) throw new Error('HOST_ROLE_API_AUTHORIZATION_INVALID');
+    configuredSetup.host_api_authorization = structuredClone(options.hostApiAuthorization);
   }
   // The language other than the paper's original is translated from the accepted source draft; its tasks run as the translation role.
   const translationKeys = options.sourceLanguage === 'en' ? ['zh-CN', 'zh-CN-r2'] : ['en', 'en-r2'];
@@ -192,6 +198,7 @@ export function createConfiguredScienceRequest({ prepared, role, task, dispatchC
   const binding = prepared.runControl.reading_first_binding, source = prepared.scientificInput?.sources?.[0] ?? payload.sources?.[0];
   if (!source) throw new Error('APA_CONFIGURED_SCIENCE_SOURCE_REQUIRED');
   const model = resolveApaRoleModel(role, binding.role_model_policy.main_session, binding.role_model_policy);
+  const hostApiAuthorization = configuredHostApiAuthorization(binding, role, model);
   const visualAssignment = model.external_api && (role === 'evidence' || role === 'methods')
     ? configuredScienceVisualAssignment(prepared, payload.external_api_visual_source_ids) : undefined;
   const parserFiles = payload.external_api_parser_files ?? [];
@@ -218,6 +225,7 @@ export function createConfiguredScienceRequest({ prepared, role, task, dispatchC
   const sourceLocations = binding.configured_setup.source_locations;
   const requestPayload = sourceLocations ? { ...payload, sources: prepared.scientificInput.sources,
     source_locations: sourceLocations.map(({ source_id, vault_path }) => ({ source_id, vault_path })) } : payload;
+  assertHostApiMaterialScope(hostApiAuthorization, binding, requestPayload);
   const locationInstructions = sourceLocations ? [
     'Read the frozen absolute source paths in sources. In the presentation, use source_locations.vault_path for source_pdf, sources[].path, and visuals[].source_path when present.',
   ] : [];
@@ -244,6 +252,7 @@ export function createConfiguredScienceRequest({ prepared, role, task, dispatchC
       : 'Read the complete instruction file: ' + path + '\nVerify SHA-256 before following it: ' + instructionFile.sha256 + '\nWrite only to: ' + outputPath;
   }
   const configuration = { profile: 'reading-first-1.0', config_fingerprint: prepared.configurationFingerprint, role, ...(binding.role_reply_contract ? { role_reply_contract: structuredClone(binding.role_reply_contract) } : {}), ...(instructionFile ? { instruction_file: instructionFile } : {}) };
+  if (hostApiAuthorization) configuration.host_api_authorization = structuredClone(hostApiAuthorization);
   if (model.external_api && role === 'results' && payload.results_resources) {
     configuration.external_results = structuredClone(payload.results_resources);
   }
@@ -256,7 +265,7 @@ export function createConfiguredScienceRequest({ prepared, role, task, dispatchC
     allowed_output_root: prepared.paths.runRoot, ...(externalDispatch ?? { backend: { identity: 'current-collaboration', version: 'native-collaboration', runtime_configuration_version: 'reading-first-1.0', configuration },
     endpoint: { value: 'current-session', egress: 'approved', retention: 'approved' }, host_action_scope: binding.host
       ? { action: binding.host.dispatch.tool, dispatch: structuredClone(binding.host.dispatch), role, output_path: outputPath,
-        arguments: buildHostDispatchArguments(binding.host.dispatch, { taskName: task.task_name, message, model }), result_bindings: { agent_id: structuredClone(binding.host.dispatch.result_handle ?? null) }, permitted_result_fields: ['raw_result_text', 'agent_id'] }
+        arguments: buildHostDispatchArguments(binding.host.dispatch, { taskName: task.task_name, message, model, hostApiAuthorization }), result_bindings: { agent_id: structuredClone(binding.host.dispatch.result_handle ?? null) }, permitted_result_fields: ['raw_result_text', 'agent_id'] }
       : { action: 'collaboration.spawn_agent', role, output_path: outputPath,
         arguments: { task_name: task.task_name, message, ...model, fork_turns: 'none' }, result_bindings: { agent_id: binding.host_result_agent_id_path }, permitted_result_fields: ['raw_result_text', 'agent_id'] } }),
     role_model_policy: binding.role_model_policy, expected_resource_fields: ['elapsed_ms'], requested_model: model.model, observed_model: 'unknown',
@@ -276,7 +285,9 @@ export function validateConfiguredReadingDispatch({ prepared, request, hostTrans
   const binding = prepared?.runControl?.reading_first_binding, packet = request?.packet, step = request?.emittedStep;
   const host = hostTransfer?.host ?? binding?.host;
   const policy = hostTransfer?.role_model_policy ?? binding?.role_model_policy;
-  const external = policy?.roles?.[packet?.host_action_scope?.role]?.external_api;
+  const role = packet?.host_action_scope?.role, model = policy?.roles?.[role];
+  const external = model?.external_api;
+  const hostApiAuthorization = model?.host_api ? configuredHostApiAuthorization(binding, role, model, host) : undefined;
   if (!binding || !packet || !step || packet.run_id !== prepared.runControl.run_id
     || packet.user_approval_id !== binding.authorization_id || packet.workflow_profile !== binding.profile
     || packet.allowed_output_root !== prepared.paths.runRoot
@@ -285,6 +296,7 @@ export function validateConfiguredReadingDispatch({ prepared, request, hostTrans
     || fingerprintReadingFirst(packet.role_model_policy) !== fingerprintReadingFirst(policy)
     || packet.host_action_scope?.action !== (external ? OPENCODE_GO_ACTION : host?.dispatch.tool ?? 'collaboration.spawn_agent')
     || fingerprintReadingFirst(packet.host_action_scope?.dispatch ?? null) !== fingerprintReadingFirst((external ? null : host?.dispatch) ?? null)
+    || fingerprintReadingFirst(packet.backend?.configuration?.host_api_authorization ?? null) !== fingerprintReadingFirst(hostApiAuthorization ?? null)
     || external && fingerprintReadingFirst(packet.host_action_scope.arguments.execution) !== fingerprintReadingFirst(binding.configured_setup?.external_api_authorization)) throw new Error('APA_CONFIGURED_DISPATCH_MISMATCH');
   configuredRoleReply(binding);
   if (fingerprintReadingFirst(packet.backend?.configuration?.role_reply_contract ?? null) !== fingerprintReadingFirst(binding.role_reply_contract ?? null)) throw new Error('APA_CONFIGURED_DISPATCH_MISMATCH');

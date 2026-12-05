@@ -10,6 +10,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = (code, details) => { throw Object.assign(new Error(code), { code, ...(details ? { details } : {}) }); };
 const cliPath = 'scripts/v3/reading-session-cli.mjs';
 export const READING_CLI_COMPACTION_ACK_PROFILE = 'explicit-boundary-ack-1.0';
+export const READING_CLI_PAUSE_REPLY_PROFILE = 'boundary-reminders-3.0';
 
 async function verifyBootstrapFiles(manifest, repoRoot) {
   const { fingerprint, ...body } = manifest;
@@ -128,10 +129,13 @@ async function run() {
   for (let i=0;i<args.length;i+=2) {
     if (!args[i]?.startsWith('--') || args[i+1] === undefined) fail('READING_CLI_ARGUMENT_INVALID');
     const name = args[i].slice(2);
-    if (name === 'ack-compaction-boundary' && Object.hasOwn(options, name)) fail('READING_CLI_ARGUMENT_INVALID');
+    if (['ack-compaction-boundary', 'pause-reply'].includes(name) && Object.hasOwn(options, name)) fail('READING_CLI_ARGUMENT_INVALID');
     options[name] = args[i+1];
   }
   const ackCompactionBoundary = options['ack-compaction-boundary'];
+  const replyInput = options['pause-reply'];
+  if (replyInput !== undefined && (!['next', 'resume'].includes(command) || !replyInput ||
+      ackCompactionBoundary !== undefined || replyInput === '-' && options['runtime-input'] === '-')) fail('READING_CLI_PAUSE_REPLY_INPUT_INVALID');
   if (ackCompactionBoundary !== undefined) {
     if (!['resume', 'next'].includes(command)) fail('READING_CLI_COMPACTION_ACK_COMMAND_INVALID');
     const { COMPACTION_BOUNDARIES } = await import('./reading-compaction.mjs');
@@ -139,9 +143,9 @@ async function run() {
   }
   // Check before opening a session: a dispatch intent persisted without an export target has no exit.
   if (['create','resume','next'].includes(command) && !options['export-dir']) throw new Error('READING_CLI_EXPORT_DIRECTORY_REQUIRED');
-  const inspection=['inspect-candidate','inspect-continuation'].includes(command);
+  const inspection=['inspect-candidate','inspect-continuation','inspect-pause'].includes(command);
   if (inspection && options['runtime-input']) throw new Error('READING_CLI_READ_ONLY');
-  if (!['create','resume','next','event','inspect-candidate','inspect-continuation','execute-external'].includes(command)) fail('READING_CLI_COMMAND_INVALID');
+  if (!inspection && !['create','resume','next','event','execute-external'].includes(command)) fail('READING_CLI_COMMAND_INVALID');
   if (command === 'execute-external' && (!options['run-root'] || !options['action-id']
     || Object.keys(options).some(key => !['run-root', 'action-id', 'runtime-input'].includes(key)))) fail('READING_CLI_EXTERNAL_INPUT_INVALID');
   const bytes = command === 'create' ? await inputBytes(options.input) : null;
@@ -150,6 +154,10 @@ async function run() {
     ? await prepareReadingSessionExecution(input)
     : await readReadingSessionExecution(options['run-root']);
   if (execution?.terminal) {
+    if (command === 'inspect-pause') {
+      process.stdout.write(JSON.stringify({ run_id: execution.runId, pause: null, blocker: { action: 'complete', status: execution.terminal.status } }) + '\n');
+      return;
+    }
     if (command !== 'event' || options['runtime-input'] || options['raw-result'] || options.source) fail('READING_SESSION_TERMINATED');
     const event = JSON.parse((await inputBytes(options.input)).toString('utf8'));
     const result = await retryReadingSessionCleanup(execution, event);
@@ -163,10 +171,11 @@ async function run() {
       verifyReadingRuntimeSnapshot(execution);
     }
     if (resolve(execution.manifest.repo_root) !== CODE_ROOT) {
-      if (ackCompactionBoundary !== undefined) {
+      if (ackCompactionBoundary !== undefined || replyInput !== undefined || command === 'inspect-pause') {
         await verifyBootstrapFiles(execution.manifest, execution.repoRoot).catch(error => addSnapshotDiagnostic(error, execution.manifest.code_root));
         const snapshotCli = await import(pathToFileURL(join(execution.manifest.repo_root, cliPath)).href);
-        if (snapshotCli.READING_CLI_COMPACTION_ACK_PROFILE !== READING_CLI_COMPACTION_ACK_PROFILE) fail('READING_CLI_COMPACTION_ACK_REBIND_REQUIRED');
+        if (ackCompactionBoundary !== undefined && snapshotCli.READING_CLI_COMPACTION_ACK_PROFILE !== READING_CLI_COMPACTION_ACK_PROFILE) fail('READING_CLI_COMPACTION_ACK_REBIND_REQUIRED');
+        if ((replyInput !== undefined || command === 'inspect-pause') && snapshotCli.READING_CLI_PAUSE_REPLY_PROFILE !== READING_CLI_PAUSE_REPLY_PROFILE) fail('READING_CLI_PAUSE_REPLY_UNSUPPORTED');
       }
       const snapshotInput = execution.instructionProfile !== undefined && input.instructionProfile === undefined
         ? Buffer.from(JSON.stringify({ ...input, instructionProfile: execution.instructionProfile })) : bytes;
@@ -220,15 +229,22 @@ async function launchSnapshot({ execution, command, options, bytes }) {
 async function executeCommand({ command, options, input, execution, inspection }) {
   const { readReadingRuntimeTerminal, registerReadingRuntimeCleanupFiles } = execution ? await import('./reading-runtime-cleanup.mjs') : {};
   if (execution && await readReadingRuntimeTerminal(execution)) fail('READING_SESSION_TERMINATED');
-  const { assertReadingSessionOutputPath, createReadingSession, resumeReadingSession, nextReadingAction, recordReadingEvent, executeReadingExternalAction } = await import('./reading-session.mjs');
+  const { assertReadingSessionOutputPath, createReadingSession, resumeReadingSession, nextReadingAction, recordReadingEvent, executeReadingExternalAction, inspectReadingPause } = await import('./reading-session.mjs');
   const { capturedHostEvidence, normalizeHostReceipt } = await import('./reading-host-evidence.mjs');
   const executionContext = execution && { ...execution, consumerHeld: true };
   const ackCompactionBoundary = options['ack-compaction-boundary'];
+  const replyInput = options['pause-reply'];
+  const confirming = ackCompactionBoundary !== undefined || replyInput !== undefined;
+  const pauseReply = replyInput === undefined ? undefined : JSON.parse((await inputBytes(replyInput)).toString('utf8'));
   let session;
   if (command === 'create') session=await createReadingSession(input, executionContext);
   else {
     try {
-      session = await resumeReadingSession({ runRoot: options['run-root'], readOnly: inspection || ackCompactionBoundary !== undefined }, executionContext);
+      session = await resumeReadingSession({
+        runRoot: options['run-root'],
+        readOnly: inspection || confirming,
+        inspectPause: command === 'inspect-pause' || replyInput !== undefined,
+      }, executionContext);
     } catch (error) {
       if (ackCompactionBoundary !== undefined && error.code === 'READING_SESSION_HANDOFF_RECONCILIATION_REQUIRED') fail('READING_CLI_COMPACTION_ACK_MISMATCH');
       throw error;
@@ -240,11 +256,13 @@ async function executeCommand({ command, options, input, execution, inspection }
   if (options['runtime-input']) {
     runtimeEvent = JSON.parse((await inputBytes(options['runtime-input'])).toString('utf8'));
     if (runtimeEvent.kind !== 'runtime-evidence') throw new Error('READING_CLI_RUNTIME_INPUT_INVALID');
-    if (ackCompactionBoundary === undefined) await recordReadingEvent(session,runtimeEvent);
+    if (!confirming) await recordReadingEvent(session,runtimeEvent);
   }
   let result;
   if (command === 'execute-external') {
     result = await executeReadingExternalAction(session, { actionId: options['action-id'] });
+  } else if (command === 'inspect-pause') {
+    result = await inspectReadingPause(session);
   } else if (inspection) {
     result=await recordReadingEvent(session,{kind:command,...(options.revision ? {revision:Number(options.revision)} : {})});
   } else if (command === 'event') {
@@ -267,7 +285,7 @@ async function executeCommand({ command, options, input, execution, inspection }
     if (event.observation && (options['raw-result'] || options.source)) event.observation=normalizeHostReceipt(event.observation,{strict:true});
     result=await recordReadingEvent(session,event);
   } else {
-    result = await nextReadingAction(session, { ackCompactionBoundary, runtimeEvent });
+    result = await nextReadingAction(session, { ackCompactionBoundary, pauseReply, runtimeEvent: confirming ? runtimeEvent : undefined });
     if (result.action === 'dispatch') {
       const path=await exportReadingAction(options['export-dir'],result); await registerHostFile(path); result={...result,export_path:path};
     }

@@ -1,7 +1,9 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hostRoleModelIdentifier } from '../lib/apa-host-role-model.mjs';
 
 // Previews and (only with --confirm) writes one host setting; it keeps no backup of the file it changes.
 // threshold_compaction: Claude Code "autoCompactWindow" in settings.json; Codex top-level "model_auto_compact_token_limit"
@@ -24,7 +26,7 @@ const hosts = {
   'claude-code': { key: 'autoCompactWindow', ext: 'json', scopes: ['project', 'user'] },
   codex: { key: CODEX_KEY, ext: 'toml', scopes: ['user'] },
 };
-const valueFlags = new Set(['host', 'capability', 'scope', 'tokens', 'settings-file']);
+const valueFlags = new Set(['host', 'capability', 'scope', 'tokens', 'settings-file', 'repo-root', 'agent-id', 'host-model', 'plan-fingerprint']);
 const booleanFlags = new Set(['confirm']);
 
 export class HostSettingsError extends Error {
@@ -345,6 +347,141 @@ function readTarget(target) {
   return readFileSync(target, 'utf8');
 }
 
+const openCodeModel = value => hostRoleModelIdentifier(value) && /^[^#]+\/[^#]+(?:#[a-zA-Z0-9_-]+)?$/.test(value);
+
+function openCodeSettingsTarget(options) {
+  if (options['settings-file']) {
+    if (!['.json', '.jsonc'].includes(extname(options['settings-file']))) throw new HostSettingsError('APA_HOST_SETTINGS_FORMAT_UNSUPPORTED', 'OpenCode role_model requires a JSON or JSONC settings file.');
+    return resolve(options['settings-file']);
+  }
+  const root = resolve(options['repo-root'] ?? defaultRepoRoot);
+  const targets = ['opencode.json', 'opencode.jsonc'].map(file => join(root, file));
+  const existing = targets.filter(existsSync);
+  if (existing.length > 1) throw new HostSettingsError('APA_HOST_SETTINGS_TARGET_AMBIGUOUS', 'Both opencode.json and opencode.jsonc exist; specify the effective file with --settings-file.');
+  return existing[0] ?? targets[1];
+}
+
+function readOpenCodeSettings(target) {
+  const entry = lstatSync(target, { throwIfNoEntry: false });
+  if (entry === undefined) return null;
+  if (!entry.isFile()) throw problemOf('APA_HOST_SETTINGS_TARGET_NOT_FILE', 'The OpenCode settings target must be an ordinary file.');
+  const bytes = readFileSync(target);
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch {
+    throw problemOf('APA_HOST_SETTINGS_FORMAT_UNSUPPORTED', 'The OpenCode settings file is not UTF-8.');
+  }
+}
+
+/** Mask JSONC-only syntax without shifting offsets into the original document. */
+function openCodeSettingsObject(raw, jsonc) {
+  const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const text = raw.slice(bom.length);
+  const commentMask = text.replace(/("(?:\\[\s\S]|[^"\\])*")|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    (match, string) => string ?? match.replace(/[^\r\n]/g, ' '));
+  const syntax = jsonc ? commentMask.replace(/("(?:\\[\s\S]|[^"\\])*")|,(?=\s*[}\]])/g, (match, string) => string ?? ' ') : text;
+  let value;
+  try { value = JSON.parse(syntax); } catch {
+    throw problemOf('APA_HOST_SETTINGS_FORMAT_UNSUPPORTED', 'The OpenCode settings file is not valid for its format. It was left intact.');
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw problemOf('APA_HOST_SETTINGS_NOT_OBJECT', 'The OpenCode settings file must be an object.');
+  }
+  return { bom, text, syntax, commentMask, value };
+}
+
+function settingsMember(container, key) {
+  const found = container.members.filter(member => member.key === key);
+  if (found.length > 1) throw problemOf('APA_HOST_SETTINGS_DUPLICATE_KEY', 'The target OpenCode settings path contains duplicate keys.');
+  return found[0];
+}
+
+function insertOpenCodeMember(document, container, key, value) {
+  const { text, commentMask } = document;
+  const { open, close, members } = container;
+  const last = members.at(-1);
+  const lastEnd = last?.valueEnd ?? open + 1;
+  const needsComma = last && !commentMask.slice(lastEnd, close).includes(',');
+  const closingIndent = lineLead(text, close, open);
+  const member = `${JSON.stringify(key)}: ${JSON.stringify(value)}`;
+  const added = closingIndent === null ? ` ${member} ` : `${detectUnit(text)}${member}${eolOf(text)}${closingIndent}`;
+  return text.slice(0, lastEnd) + (needsComma ? ',' : '') + text.slice(lastEnd, close) + added + text.slice(close);
+}
+
+function editOpenCodeRole(raw, jsonc, id, model) {
+  const desired = { mode: 'subagent', model };
+  const registration = { ...desired, description: `APA reading role ${id}` };
+  if (raw === null) return { before: null, change: 'create-file', content: JSON.stringify({ agents: { [id]: registration } }, null, 2) + '\n' };
+  const document = openCodeSettingsObject(raw, jsonc);
+  const { bom, text, syntax, value } = document;
+  const root = containerMembers(syntax);
+  if (settingsMember(root, 'agent')) throw problemOf('APA_HOST_SETTINGS_FORMAT_UNSUPPORTED', 'The legacy agent section was detected. This editor supports the OpenCode V2 agents section.');
+  const agents = settingsMember(root, 'agents');
+  const shapeError = () => problemOf('APA_HOST_SETTINGS_ROLE_UNSUPPORTED', 'The target must be a named OpenCode subagent with a readable, non-secret model identifier.');
+  if (agents && syntax[agents.valueStart] !== '{') throw shapeError();
+  const group = agents ? containerMembers(syntax, agents.valueStart) : null;
+  const agent = group ? settingsMember(group, id) : null;
+  let before = null;
+  let updated;
+  if (agent) {
+    if (syntax[agent.valueStart] !== '{') throw shapeError();
+    const container = containerMembers(syntax, agent.valueStart);
+    const mode = settingsMember(container, 'mode');
+    const modelMember = settingsMember(container, 'model');
+    const actual = value.agents[id];
+    if (!mode || actual.mode !== 'subagent' || actual.hidden === true || actual.disabled === true || (modelMember && !openCodeModel(actual.model))) throw shapeError();
+    before = { mode: actual.mode, model: actual.model ?? null };
+    if (actual.model === model) return { before, change: 'unchanged', content: raw };
+    updated = modelMember ? text.slice(0, modelMember.valueStart) + JSON.stringify(model) + text.slice(modelMember.valueEnd)
+      : insertOpenCodeMember(document, container, 'model', model);
+  } else {
+    updated = group ? insertOpenCodeMember(document, group, id, registration)
+      : insertOpenCodeMember(document, root, 'agents', { [id]: registration });
+  }
+  const expected = structuredClone(value);
+  expected.agents ??= {};
+  expected.agents[id] = agent ? { ...expected.agents[id], ...desired } : registration;
+  if (JSON.stringify(openCodeSettingsObject(updated, jsonc).value) !== JSON.stringify(expected)) {
+    throw problemOf('APA_HOST_SETTINGS_EDIT_UNSAFE', 'The OpenCode edit could not be limited to the named subagent.');
+  }
+  return { before, change: agent ? 'update-key' : 'add-key', content: bom + updated };
+}
+
+function openCodeRegistrationEvidence(target, agentId, observed) {
+  if (observed?.mode !== 'subagent' || !openCodeModel(observed.model)) return null;
+  const key = `agents.${agentId}.model`;
+  const digest = createHash('sha256').update(JSON.stringify([target, key, observed.mode, observed.model])).digest('hex');
+  return { status: 'configured-on-disk', host_session_load: 'not_run', target, key, agent_id: agentId, host_model: observed.model,
+    reference: `${basename(target)}#${key}`, revision: `sha256:${digest}` };
+}
+
+function executeOpenCodeRole(command, options) {
+  if (options.scope !== 'project' || options.tokens !== undefined) throw new HostSettingsError('APA_HOST_SETTINGS_SCOPE_UNSUPPORTED', 'OpenCode role_model requires --scope project and does not take --tokens.');
+  const id = options['agent-id'];
+  const model = options['host-model'];
+  if (!/^apa-[a-z0-9][a-z0-9-]{0,63}$/.test(id ?? '') || !openCodeModel(model)) {
+    throw new HostSettingsError('APA_HOST_SETTINGS_ROLE_INVALID', 'Supply --agent-id apa-<name> and --host-model provider/model[#variant].');
+  }
+  const target = openCodeSettingsTarget(options);
+  const jsonc = extname(target) === '.jsonc';
+  const raw = readOpenCodeSettings(target);
+  const { content, before, change } = editOpenCodeRole(raw, jsonc, id, model);
+  const fingerprint = createHash('sha256').update(JSON.stringify([target, id, model, raw])).digest('hex');
+  const plan = { host: 'opencode', capability: 'role_model', scope: 'project', format: 'opencode-v2', target, key: `agents.${id}.model`, before,
+    after: { mode: 'subagent', model, ...(before === null ? { description: `APA reading role ${id}` } : {}) }, change, plan_fingerprint: fingerprint, effective: 'new-session',
+    registration_evidence: openCodeRegistrationEvidence(target, id, before),
+    notes: ['仅调整项目中所选子代理的模型。', '复用 OpenCode 已连接的供应商或宿主可解析的凭据引用。新会话重新检测角色映射后再创建运行。'] };
+  if (command === 'plan') return { exitCode: 0, output: plan };
+  if (!options.confirm) throw new HostSettingsError('APA_HOST_SETTINGS_CONFIRM_REQUIRED', 'apply needs --confirm after review.');
+  if (options['plan-fingerprint'] !== fingerprint || readOpenCodeSettings(target) !== raw) {
+    throw new HostSettingsError('APA_HOST_SETTINGS_PLAN_MISMATCH', 'The confirmation must match the current role model plan. Run plan and review the requested change again.');
+  }
+  if (change !== 'unchanged') writeAtomic(target, content);
+  const updated = readOpenCodeSettings(target);
+  const readback = updated === null ? undefined : openCodeSettingsObject(updated, jsonc).value.agents?.[id];
+  const verified = updated === content && readback?.mode === 'subagent' && readback?.model === model;
+  return { exitCode: verified ? 0 : 1, output: { ...plan, applied: change !== 'unchanged', changed: change !== 'unchanged', verified,
+    registration_evidence: verified ? openCodeRegistrationEvidence(target, id, readback) : null } };
+}
+
 const isHookHost = host => host.capability === 'compact_hook';
 
 const alternativesFor = (host, tokens) => isHookHost(host) ? []
@@ -398,6 +535,10 @@ function readBack(host, target) {
 
 export function execute(argv) {
   const { command, options } = parseArguments(argv);
+  if (options.host === 'opencode' && options.capability === 'role_model') return executeOpenCodeRole(command, options);
+  if (['repo-root', 'agent-id', 'host-model', 'plan-fingerprint'].some(key => Object.hasOwn(options, key))) {
+    throw new HostSettingsError('APA_HOST_SETTINGS_ARGUMENT_UNEXPECTED', 'Role model arguments require --host opencode --capability role_model.');
+  }
   const host = validateHost(options, { needTokens: options.capability !== 'compact_hook', needCapability: true });
   const plan = buildPlan(host, options);
   if (command === 'plan') return { exitCode: plan.problem ? 1 : 0, output: publicPlan(plan) };

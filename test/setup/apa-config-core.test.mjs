@@ -52,6 +52,70 @@ test('external role selection round-trips a credential reference and skips the n
   assert.equal(load().config.models.roles.translation, undefined);
 });
 
+test('host API saves only role selection and resolves the detected provider/model mapping', t => {
+  const repoRoot = temporary(t);
+  const config = completeReadingConfig();
+  const mainSession = { model: 'main-session-model', reasoning_effort: 'high' };
+  const dispatch = { tool: 'spawn', model_argument: 'model', effort_argument: null, instruction_argument: 'instruction', task_name_argument: null,
+    fresh_context: null, result_handle: { source: 'text', pattern: 'task=(\\S+)' } };
+  config.host = { name: 'test-host', dispatch };
+  const selection = { mode: 'host-api', provider: 'test-service', model: 'test-model' };
+  const route = {
+    provider: selection.provider, model: selection.model,
+    proof: { source: 'tool-enumeration', reference: 'tool-schema:spawn', revision: 'v2' },
+    service: { reference: 'service-catalog:test', credential: 'host-reference', credential_reference: 'USER_TEST_API_REF' },
+    arguments: { provider: 'provider-slug', model: 'actual-model' },
+    limits: { scope: 'task-lifetime', requests_argument: 'max_requests', reference: 'host-docs:limits' },
+    result_model: { path: ['session', 'model'], value: 'provider-slug/actual-model' }
+  };
+  const profile = {
+    schema_version: 'apa-host-profile-1.0', host: config.host.name, detected_at: '2026-12-04T00:00:00Z',
+    session: mainSession, models: [mainSession].map(({ model, reasoning_effort }) => ({ model, reasoning_efforts: [reasoning_effort] })),
+    dispatch, tool_requirements: { dispatch: { tool: dispatch.tool, required_arguments: ['instruction', 'provider', 'model'], reference: 'tool-schema:spawn' } },
+    sources: { session: 'system-context', models: 'tool-schema', dispatch: 'tool-schema' }, role_model_routes: [route]
+  };
+  const file = path.join(repoRoot, 'host-profile.json');
+  fs.writeFileSync(file, JSON.stringify(profile));
+  const hostProfile = api.loadHostProfile(file);
+  assert.deepEqual(hostProfile, profile);
+  config.models.roles.translation = selection;
+  api.applyApaConfigOperation({ repoRoot, operation: operation(api.loadApaConfig({ repoRoot }), { action: 'import', answers: config }) });
+  const saved = api.loadApaConfig({ repoRoot });
+  assert.deepEqual(saved.config.models.roles.translation, selection);
+  assert.equal(fs.readFileSync(saved.path, 'utf8').includes('USER_TEST_API_REF'), false);
+  assert.equal(api.validateApaConfig({ ...config, models: { ...config.models, query: selection } }, { repoRoot }).valid, false);
+  const forbidden = { ...selection, credentials: 'oc_sk_synthetic' };
+  assert.throws(() => api.applyApaConfigOperation({ repoRoot, operation: operation(saved, { action: 'patch', set: { 'models.roles.translation': forbidden } }) }), /APA_CONFIG_INVALID/);
+  assert.equal(api.loadApaConfig({ repoRoot }).fingerprint, saved.fingerprint);
+  const options = { config: saved.config, repoRoot, mainSession, supportedModelPairs: [mainSession] };
+  assert.throws(() => api.resolveApaConfig(options), /APA_HOST_ROLE_MODEL_HOST_MISMATCH/);
+  const { roles } = api.resolveApaConfig({ ...options, hostProfile });
+  assert.deepEqual(roles.translation, { model: selection.model, host_api: { ...route, host: profile.host, tool: dispatch.tool } });
+  assert.deepEqual(roles['english-writer'], mainSession);
+  assert.deepEqual(api.resolveApaConfig({ ...options, frozenRoleModels: roles }).roles, roles);
+  assert.deepEqual(api.checkHostProfile(saved.config, hostProfile).issues, []);
+  assert.match(api.checkHostProfile(saved.config, { ...hostProfile, role_model_routes: [] }).issues[0].reason, /缺少.*映射/);
+});
+
+test('configuration can freeze unroutable selections for Writers and Editors idle in this paper', t => {
+  const repoRoot = temporary(t);
+  const config = completeReadingConfig();
+  const selection = { mode: 'host-api', provider: 'test-service', model: 'test-model', reasoning_effort: 'high' };
+  config.models.roles['chinese-writer'] = config.models.roles['reading-editor'] = selection;
+  const mainSession = { model: 'main-model', reasoning_effort: 'medium' };
+  const options = { config, repoRoot, mainSession };
+  const { roles } = api.resolveApaConfig({ ...options, sourceLanguage: 'en' });
+  const inactive = { model: selection.model, reasoning_effort: selection.reasoning_effort, inactive_host_api: { provider: selection.provider } };
+  assert.deepEqual(roles['chinese-writer'], inactive);
+  assert.deepEqual(roles['reading-editor'], inactive);
+  assert.deepEqual(roles['english-writer'], mainSession);
+  assert.throws(() => api.resolveApaConfig(options), /chinese-writer/);
+  assert.throws(() => api.resolveApaConfig({ ...options, sourceLanguage: 'zh-CN' }), /chinese-writer/);
+  assert.throws(() => api.resolveApaConfig({ ...options, sourceLanguage: 'zh-CN', frozenRoleModels: roles }), /APA_FROZEN_HOST_ROLE_MODEL_INACTIVE.*chinese-writer/);
+  config.reading.presentation_mode = 'reading-editor';
+  assert.throws(() => api.resolveApaConfig({ ...options, sourceLanguage: 'en' }), /reading-editor/);
+});
+
 test('each listed Go role model freezes its declaration and omits absent reasoning effort', t => {
   const repoRoot = temporary(t);
   const mainSession = { model: 'host-model', reasoning_effort: 'high' };

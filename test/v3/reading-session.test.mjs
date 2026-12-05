@@ -60,6 +60,131 @@ const withEvidence = observation => {
 const observe = (action, handle = 'host-' + action.action_id) => withEvidence({ action_id: action.action_id, run_id: action.run_id, input_fingerprint: action.input_fingerprint, port: action.port,
   tool_call: { name: action.host_action, arguments: action.arguments }, raw_result_text: JSON.stringify({ agent_id: handle }) });
 
+async function configureNativeApiRoles(f, roles, { inheritedDefault = false } = {}) {
+  const choice = { mode: 'host-api', provider: 'fixture-provider', model: 'model-a', reasoning_effort: 'high' };
+  const modelVariant = 'fixture-provider/model-a-high';
+  const path = join(f.root, 'config', 'apa.local.json');
+  const config = JSON.parse(await readFile(path));
+  if (inheritedDefault) {
+    f.profile.dispatch.model_argument = null;
+    f.profile.dispatch.effort_argument = null;
+    config.host.dispatch = f.profile.dispatch;
+    config.models.science = { mode: 'follow-main' };
+    for (const role of Object.keys(config.models.roles)) config.models.roles[role] = { mode: 'follow-main' };
+  }
+  for (const role of roles) {
+    const target = Object.hasOwn(config.models.roles, role) ? config.models.roles : config.models.overrides;
+    target[role] = choice;
+  }
+  await writeFile(path, JSON.stringify(config));
+  f.profile.role_model_routes = [{
+    provider: choice.provider, model: choice.model, reasoning_effort: choice.reasoning_effort,
+    arguments: inheritedDefault ? { role: modelVariant } : { model: modelVariant },
+    proof: { source: 'registered-mapping', reference: 'fixture model mapping', revision: 'v1',
+      ...(inheritedDefault ? { selector_argument: 'role' } : {}) },
+    service: { reference: 'fixture catalog', credential: 'host-login' },
+    result_model: { source: 'host-execution-metadata', reference: 'fixture tool metadata', path: ['host', 'inference_model'], value: modelVariant }
+  }];
+  f.profile.tool_requirements = { dispatch: { tool: f.profile.dispatch.tool, reference: 'fixture tool schema',
+    required_arguments: ['description', 'prompt', ...(inheritedDefault ? [] : ['model'])] } };
+  f.evidence.host_api = Object.fromEntries(roles.map(role => [role, { status: 'pass', source: 'tool-declaration', reference: 'fixture role tools',
+    provider: choice.provider, model: choice.model, reasoning_effort: choice.reasoning_effort, capabilities: ['independent_context', 'file_read', 'owned_write',
+      ...(role === 'results' ? ['visual_read', 'resource_process'] : []), ...(role === 'translation' ? ['translation_progress'] : [])] }]));
+  f.options.hostApiAuthorization = { authorization_id: 'fixture-materials', roles, read_paths: f.options.scientificInput.sources.map(source => source.path) };
+  return modelVariant;
+}
+
+test('native API Evidence observes real handles and keeps rejected, unknown and conflicting attempts on the original action', async t => {
+  for (const routeCase of ['verified', 'unknown', 'conflict', 'rejected']) await t.test(routeCase, async t => {
+    const f = await configuredFixture(t, { systemTemp: true });
+    const modelVariant = await configureNativeApiRoles(f, ['evidence'], { inheritedDefault: routeCase === 'verified' });
+    f.profile.capabilities = { task_continuation: continuationCapability() };
+    f.profile.capabilities.task_continuation.continuation.requires_same_parent_session = true;
+    f.evidence.current_host.session_id = 'source-parent';
+    const session = await createReadingSession(f.options);
+    const action = await nextAction(session);
+    assert.equal(action.action, 'dispatch', JSON.stringify(action));
+    assert.equal(action.port, 'current-collaboration');
+    assert.equal(action.host_action, f.profile.dispatch.tool);
+    assert.equal(action.arguments[routeCase === 'verified' ? 'role' : 'model'], modelVariant);
+    assert.equal(Object.hasOwn(action.arguments, 'effort'), false);
+    const runRoot = join(f.root, 'runs', 'run');
+    const statePath = join(runRoot, 'control', 'science-state.json');
+    if (routeCase === 'unknown') {
+      const { evidence, ...sameTask } = observe(action, 'real-host-task');
+      await recordReadingEvent(session, { kind: 'host_observation', action_id: action.action_id, observation: {
+        ...sameTask, status: 'outcome_unknown', raw_result_text: ''
+      } });
+      const pending = await nextAction(session);
+      assert.equal(pending.action, 'reconcile');
+      assert.equal(pending.action_id, action.action_id);
+      assert.equal(JSON.parse(await readFile(statePath)).data.executionLedger.length, 1);
+    }
+    const host = routeCase === 'verified' ? { inference_model: modelVariant } : routeCase === 'conflict' ? { inference_model: 'other-provider/model' } : {};
+    const observation = withEvidence({ ...observe(action), raw_result_text: JSON.stringify({ agent_id: 'real-host-task', host }),
+      parent_session_id: 'source-parent', ...(routeCase === 'rejected' ? { status: 'rejected' } : {}) });
+    const event = { kind: 'host_observation', action_id: action.action_id, observation };
+    const checked = await recordReadingEvent(session, event);
+    assert.equal(checked.model_identity, routeCase === 'rejected' ? 'unknown' : routeCase);
+    assert.equal(checked.agent_id, 'real-host-task');
+    const saved = JSON.parse(await readFile(statePath)).data;
+    assert.equal(saved.executionLedger.length, 1);
+    assert.equal(saved.executionLedger[0].status, 'observed');
+    const stopped = await resumeReadingSession({ runRoot });
+    const otherEvidence = { ...f.evidence, current_host: { ...f.evidence.current_host, session_id: 'other-parent' } };
+    await recordReadingEvent(stopped, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: otherEvidence });
+    if (routeCase === 'conflict' || routeCase === 'rejected') {
+      const code = routeCase === 'conflict' ? 'HOST_ROLE_MODEL_IDENTITY_CONFLICT' : 'HOST_ROLE_DISPATCH_REJECTED';
+      assert.equal((await nextAction(stopped)).code, code);
+      await assert.rejects(() => recordReadingEvent(stopped, { ...event, kind: 'result' }), error => error.message === code);
+    } else {
+      const matching = await recordReadingEvent(stopped, { kind: 'continuation-intent', action_id: action.action_id,
+        execution_id: 'moved-session', message: 'Finish the assigned original task.' });
+      assert.equal(matching.code, 'HOST_CONTINUATION_PARENT_SESSION_MISMATCH');
+      assert.equal(matching.original_parent_session_id, 'source-parent');
+      assert.equal(JSON.parse(await readFile(statePath)).data.executionLedger.length, 1);
+      if (routeCase === 'verified') {
+        await recordReadingEvent(stopped, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+        await recordReadingEvent(stopped, { kind: 'continuation-intent', action_id: action.action_id,
+          execution_id: 'reserved-session', message: 'Finish the assigned original task.' });
+        await recordReadingEvent(stopped, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: otherEvidence });
+        const held = await nextAction(stopped);
+        assert.equal(held.code, 'HOST_CONTINUATION_PARENT_SESSION_MISMATCH');
+        assert.equal(held.original_parent_session_id, 'source-parent');
+        assert.equal(held.summary.budget.total_used, 1);
+        await recordReadingEvent(stopped, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+        const continued = await nextAction(stopped);
+        assert.equal(continued.kind, 'continuation');
+        assert.equal(continued.host_handle, 'real-host-task');
+        assert.equal(continued.summary.budget.total_used, 2);
+        await recordReadingEvent(stopped, { kind: 'continuation-receipt', execution_id: continued.execution_id, observation: withEvidence({
+          execution_id: continued.execution_id, action_id: continued.action_id, agent_id: continued.host_handle,
+          tool_call: { name: continued.host_action, arguments: continued.arguments }, raw_result_text: 'continued', status: 'observed'
+        }) });
+      }
+      await mkdir(join(runRoot, 'native'), { recursive: true });
+      await writeFile(join(runRoot, 'native', 'evidence.json'), JSON.stringify({ role: 'evidence' }));
+      assert.equal((await recordReadingEvent(stopped, { ...event, kind: 'result' })).role, 'evidence');
+    }
+  });
+});
+
+test('native API Evidence with assigned visual sources waits for matching tools without charging an execution', async t => {
+  const f = await configuredFixture(t, { systemTemp: true });
+  const modelVariant = await configureNativeApiRoles(f, ['evidence']);
+  const session = await createReadingSession({ ...f.options, sciencePayloads: { evidence: { visual_source_ids: ['paper'] } } });
+  const blocked = await nextAction(session);
+  assert.equal(blocked.kind, 'runtime-evidence');
+  assert.match(blocked.preflight.reasons.join(' '), /visual_read/);
+  assert.equal(blocked.summary.budget.total_used, 0);
+  f.evidence.host_api.evidence.capabilities.push('visual_read');
+  await recordReadingEvent(session, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+  const action = await nextAction(session);
+  assert.equal(action.action, 'dispatch');
+  assert.equal(action.arguments.model, modelVariant);
+  assert.equal(action.summary.budget.total_used, 1);
+});
+
 function syntheticOpenCodeGo(t, handler) {
   const credentialEnv = 'APA_SYNTHETIC_TOKEN';
   const prior = process.env[credentialEnv];
@@ -619,8 +744,9 @@ for (const { instructionProfile, retries } of [
   assert.equal(plan.recommended_additional_calls,2*retries);
 });
 
-async function startSyntheticDrafting(t, { codex = false, instructionProfile, useDefaultProfile = false, truncatedPaperId = false, externalWriter = false, externalTranslation = false, sourceLanguage = 'en', sessionOptions = {}, prepareTemplate } = {}) {
+async function startSyntheticDrafting(t, { codex = false, instructionProfile, useDefaultProfile = false, truncatedPaperId = false, externalWriter = false, externalTranslation = false, nativeApiRoles, sourceLanguage = 'en', sessionOptions = {}, prepareTemplate } = {}) {
   const f = await configuredFixture(t, { systemTemp: true, codex });
+  const modelVariant = nativeApiRoles ? await configureNativeApiRoles(f, nativeApiRoles) : undefined;
   const choice = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'high', credential_env: 'APA_SYNTHETIC_TOKEN' };
   if (externalWriter || externalTranslation) {
     const role = externalWriter ? 'english-writer' : 'translation';
@@ -701,7 +827,7 @@ async function startSyntheticDrafting(t, { codex = false, instructionProfile, us
     assert.equal(accepted.status, 'observed');
     assert.deepEqual(JSON.parse((await readOwnedArtifact({ artifactRoot: runRoot, artifactId: accepted.result.receipt.artifact_id })).bytes), template.views[0]);
   } else await accept(session, writer, sourceLanguage, template.views.find(view => view.language === sourceLanguage));
-  return { f, template, session, runRoot, accept, resultEvent };
+  return { f, template, session, runRoot, accept, resultEvent, modelVariant };
 }
 
 for (const flawed of [true, false]) test('2.4 conclusion check ' + (flawed ? 'routes overstated claims and misassigned mechanism actions to the source Writer' : 'accepts a properly bounded summary with the correct mechanism direction'), async t => {
@@ -828,13 +954,15 @@ test('external Writer reads accepted science and advances through the original o
   assert.equal(next.summary.budget.total_used, 8);
 });
 
-for (const { sourceLanguage, correctCaption } of [
+for (const { sourceLanguage, correctCaption, nativeApi } of [
   { sourceLanguage: 'en', correctCaption: false },
   { sourceLanguage: 'zh-CN', correctCaption: false },
   { sourceLanguage: 'en', correctCaption: true },
-]) test(`2.4 source-only original-page chart handoff (${sourceLanguage}, ${correctCaption ? 'visual correction' : 'new chart knowledge'})`, async t => {
-  const { f, template, runRoot, session: start, accept } = await startSyntheticDrafting(t, {
+  { sourceLanguage: 'en', correctCaption: true, nativeApi: true },
+]) test(`2.4 source-only original-page chart handoff (${sourceLanguage}, ${correctCaption ? 'visual correction' : 'new chart knowledge'}${nativeApi ? ', native API' : ''})`, async t => {
+  const { f, template, runRoot, session: start, accept, modelVariant } = await startSyntheticDrafting(t, {
     useDefaultProfile: true, sourceLanguage,
+    ...(nativeApi ? { nativeApiRoles: ['results', 'english-writer'] } : {}),
     sessionOptions: { maxTotalCalls: 16, ...(correctCaption ? { enrichmentPolicy: { sources: [], allow_targeted_methods: true } } : {}) },
   });
   let session = start;
@@ -899,6 +1027,7 @@ for (const { sourceLanguage, correctCaption } of [
   }, sourceLanguage);
   const enrichment = await next();
   assert.match(enrichment.arguments.prompt, /enrich-late-results\.txt$/);
+  if (nativeApi) assert.equal(enrichment.arguments.model, modelVariant);
   if (!correctCaption) {
     assert.match((await packet(enrichment)).original_page_chart_repair.result_contract, /source_language/);
     for (const field of ['title', 'paragraphs']) {
@@ -919,6 +1048,10 @@ for (const { sourceLanguage, correctCaption } of [
     return result;
   }), display, sourceLanguage);
   const writer = await next();
+  if (nativeApi) {
+    assert.equal(writer.port, 'current-collaboration');
+    assert.equal(writer.arguments.model, modelVariant);
+  }
   const writerPacket = await packet(writer);
   assert.deepEqual(writerPacket.handoff.presentation.visuals[0].caption, { [sourceLanguage]: displayVisual.caption[sourceLanguage] });
   assert.deepEqual(writerPacket.handoff.presentation.visuals[0].chart_types, sourceResult.visual_corrections[0].chart_types);
@@ -1092,7 +1225,7 @@ test('a checkpointed paper identity correction preserves accepted default 2.4 wo
   const reminder = await nextAction(recovered);
   assert.equal(reminder.boundary_id, 'before-review');
   assert.equal(reminder.summary.budget.total_used, 9);
-  const reviewAction = await nextAction(recovered);
+  const reviewAction = await continueAfterReminder(recovered, reminder);
   const instruction = await readFile(reviewAction.arguments.prompt, 'utf8');
   const reviewPacket = JSON.parse(instruction.split('\n\n').at(-1));
   assert.equal(reviewPacket.identity.paper_id, event.authorization.to_paper_id);
@@ -1303,9 +1436,14 @@ test('Codex Editor correlates only the assigned instruction path and exact struc
 });
 
 // Synthetic scenarios continue past each stage reminder.
+function continueAfterReminder(session, { run_id, boundary_id, pause_id }) {
+  if (!pause_id) return nextAction(session);
+  return nextAction(session, { pauseReply: { run_id, boundary_id, pause_id, user_reply: '继续', mode: 'relayed' } });
+}
+
 async function nextReadingAction(session) {
   const action = await nextAction(session);
-  return action.kind === 'compaction-reminder' ? nextAction(session) : action;
+  return action.kind === 'compaction-reminder' ? continueAfterReminder(session, action) : action;
 }
 
 test('generates distinct authorized tasks and bounded checkpoint slots from the input identities', () => {
@@ -1639,6 +1777,29 @@ test('accepted result with failed checkpoint remains recoverable without redispa
   const accepted = await recordReadingEvent(session, { kind: 'result', action_id: action.action_id, observation });
   assert.ok(accepted.receipt);
   assert.equal((await nextReadingAction(session)).stage, 'reading');
+});
+
+test('new stage pauses require a fresh reply across repeated advancement and a restart', async t => {
+  const f = await configuredFixture(t, { systemTemp: true });
+  const session = await createReadingSession(f.options);
+  const action = await nextAction(session);
+  const observation = observe(action);
+  const runRoot = join(f.root, 'runs', 'run');
+  await recordReadingEvent(session, { kind: 'host_observation', action_id: action.action_id, observation });
+  await mkdir(join(runRoot, 'native'), { recursive: true });
+  await writeFile(join(runRoot, 'native', 'evidence.json'), JSON.stringify({ role: 'evidence' }));
+  await recordReadingEvent(session, { kind: 'result', action_id: action.action_id, observation });
+
+  const paused = await nextAction(session);
+  assert.equal(paused.boundary_id, 'evidence-accepted');
+  assert.equal(paused.summary.budget.total_used, 1);
+  assert.equal((await nextAction(session)).action, 'await-user');
+  const resumed = await resumeReadingSession({ runRoot });
+  await recordReadingEvent(resumed, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+  const restored = await nextAction(resumed);
+  assert.equal(restored.action, 'await-user');
+  assert.equal(restored.boundary_id, paused.boundary_id);
+  assert.deepEqual(restored.summary.budget, paused.summary.budget);
 });
 
 test('stage reminders pause once per boundary and record nothing', async t => {

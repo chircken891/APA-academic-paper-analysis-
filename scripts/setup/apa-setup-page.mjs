@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { APA_EXTERNAL_API_OPTION, APA_SETUP_COMPANION_SKILLS, hasSavedExternalApi } from '../lib/apa-config.mjs';
+import { APA_EXTERNAL_API_OPTION, APA_SETUP_COMPANION_SKILLS, hasSavedExternalApi, savedRoleApiProviders } from '../lib/apa-config.mjs';
 import { APA_MANAGED_OPENCODE_GO } from '../lib/apa-api-credential.mjs';
+import { inspectHostRoleModelRoutes, resolveHostRoleModelRoute } from '../lib/apa-host-role-model.mjs';
 
 const assets = new URL('../../Templates/apa-setup/', import.meta.url);
 const jsonForHtml = value => JSON.stringify(value).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
-export function renderApaSetupPage({ snapshot, inspection = null, queryInspection = null, hostProfile = null, repoRoot = process.cwd(), externalApiCapabilities }) {
+export function renderApaSetupPage({ snapshot, inspection = null, queryInspection = null, hostProfile = null, repoRoot = process.cwd(), externalApiCapabilities, hostApiProvider }) {
   const css = fs.readFileSync(new URL('page.css', assets), 'utf8');
   const script = fs.readFileSync(new URL('page.js', assets), 'utf8').replace(/^export /gm, '');
   const companionRoot = path.resolve(process.env.CODEX_HOME || path.join(homedir(), '.codex'), 'skills');
@@ -31,6 +32,18 @@ export function renderApaSetupPage({ snapshot, inspection = null, queryInspectio
       ...(models.length ? { credential_env: APA_MANAGED_OPENCODE_GO } : {})
     };
   }
+  const providers = [...new Set([...savedRoleApiProviders(snapshot.config), ...(hostApiProvider ? [hostApiProvider] : [])])];
+  if (providers.length) {
+    const detected = hostProfile?.dispatch ? { name: hostProfile.host, dispatch: hostProfile.dispatch } : null;
+    const candidates = inspectHostRoleModelRoutes(hostProfile, detected).filter(item => providers.includes(item.provider));
+    const missing = providers.filter(selected => !candidates.some(candidate => candidate.provider === selected)).map(selected => ({
+      provider: selected,
+      reason: detected ? resolveHostRoleModelRoute(hostProfile, detected, { provider: selected }).reason : '缺少可核对的宿主派发声明。'
+    }));
+    setupDefaults.hostApi = { candidates, missing };
+  }
+  const pageProfile = hostProfile ? { ...hostProfile } : null;
+  if (pageProfile) delete pageProfile.role_model_routes;
   const helpUrl = name => pathToFileURL(path.resolve(repoRoot, name)).href.replace(/"/g, '%22');
   const resultPage = (flow, title, filename) => `<section id="${flow}-result" aria-labelledby="${flow}-result-title" tabindex="-1" hidden><h2 id="${flow}-result-title">${title}</h2><p role="status" aria-live="polite" id="${flow}-message" class="result-message">尚未生成本功能的结果。请先完成选择并生成预览。</p><ul id="${flow}-change-summary" class="change-summary"></ul><p id="${flow}-next-step"></p><label>保存文件名<input id="${flow}-filename" type="text" value="${filename}"></label><p class="hint">这是下载文件名，不是配置路径；浏览器使用自己的下载位置。</p><div class="actions"><button id="${flow}-download" type="button" disabled>下载${flow === 'export' ? '配置备份' : '本次操作'}</button><button id="${flow}-copy" type="button" class="secondary" disabled>复制相同内容</button></div><details id="${flow}-payload-details"><summary>查看完整 JSON</summary><textarea aria-label="${title}完整 JSON" id="${flow}-payload" readonly rows="14" spellcheck="false"></textarea></details><p class="hint">本结果只属于当前功能。修改或去除操作绑定本页读取的配置版本；页面过期时请重新生成。</p></section>`;
   return `<!doctype html>
@@ -52,5 +65,5 @@ ${resultPage('edit', '完善配置：本次修改与下一步', 'apa-config-oper
 ${resultPage('remove', '去除配置：本次范围与下一步', 'apa-config-remove.json')}
 ${resultPage('export', '导出配置：备份与下载', 'apa-config-backup.json')}
 <aside><h2>设置之外的事</h2><p>这些选择不会替代每篇论文的来源范围、预算和发布批准。双语阅读、证据要求、整体审查及受控发布规则仍然生效。</p><p>需要安装时，先让助手按 <a href="${helpUrl('SETUP.md')}">安装说明</a>出具检测报告，再明确选择要安装的项目。完整使用流程见 <a href="${helpUrl('README.md')}">README</a>，字段细则见 <a href="${helpUrl('docs/CONFIGURATION.md')}">配置说明</a>。</p></aside>
-</main><script id="apa-setup-data" type="application/json">${jsonForHtml({ snapshot, inspection, queryInspection, hostProfile, repoRoot: path.resolve(repoRoot), setupDefaults })}</script><script>${script}\nconst data = JSON.parse(document.getElementById('apa-setup-data').textContent); mountApaSetup(document, data.snapshot, data.inspection, data.queryInspection, data.hostProfile, data.repoRoot, data.setupDefaults);</script></body></html>`;
+</main><script id="apa-setup-data" type="application/json">${jsonForHtml({ snapshot, inspection, queryInspection, hostProfile: pageProfile, repoRoot: path.resolve(repoRoot), setupDefaults })}</script><script>${script}\nconst data = JSON.parse(document.getElementById('apa-setup-data').textContent); mountApaSetup(document, data.snapshot, data.inspection, data.queryInspection, data.hostProfile, data.repoRoot, data.setupDefaults);</script></body></html>`;
 }

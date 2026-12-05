@@ -4,7 +4,8 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import Ajv from 'ajv';
 import { inspectHostCapabilities } from './apa-host-capabilities.mjs';
-import { evaluateReadingPreflight } from './reading-preflight.mjs';
+import { hostRoleModelIdentifier, resolveHostRoleModelRoute, validHostRoleModelRoute } from './apa-host-role-model.mjs';
+import { evaluateReadingPreflight, isActiveReadingRole } from './reading-preflight.mjs';
 export { evaluateReadingPreflight } from './reading-preflight.mjs';
 import { deriveSetupIssues } from './apa-setup-issues.mjs';
 import { APA_SCIENCE_ROLES, conflictingHostFixedArguments, openCodeGoRoleCapability } from '../apa-model-policy.mjs';
@@ -59,6 +60,9 @@ export function validateApaConfig(config, { repoRoot = process.cwd(), complete =
       if (choice?.mode === 'external-api' && !openCodeGoRoleCapability(externalRoleModel(choice))) {
         errors.push(`${key} must select a model and effort from its API capability declaration`);
       }
+      if (choice?.mode === 'host-api' && ![choice.provider, choice.model].every(hostRoleModelIdentifier)) {
+        errors.push(`${key} must use non-secret service and model identifiers`);
+      }
     }
   }
   for (const [key, value] of Object.entries(config?.paths ?? {})) {
@@ -97,6 +101,11 @@ function externalRoleModel({ model, reasoning_effort, provider, credential_env, 
 
 export function hasSavedExternalApi(config) {
   return modelChoiceEntries(config).some(([, choice]) => choice?.mode === 'external-api');
+}
+
+export function savedRoleApiProviders(config) {
+  return [...new Set(modelChoiceEntries(config).flatMap(([, choice]) =>
+    ['external-api', 'host-api'].includes(choice?.mode) ? [choice.provider] : []))];
 }
 
 export function loadApaConfig({ repoRoot = process.cwd() } = {}) {
@@ -224,11 +233,19 @@ function validateHostProfile(profile) {
     if (conflicts.length) throw error('APA_HOST_PROFILE_INVALID', `dispatch.fixed_arguments conflicts with mapped arguments: ${conflicts.join(', ')}`);
   }
   if (new Set(profile.models.map(item => item.model)).size !== profile.models.length) throw error('APA_HOST_PROFILE_INVALID', 'duplicate model');
+  if (profile.role_model_routes?.some(route => !validHostRoleModelRoute(route))) {
+    throw error('APA_HOST_PROFILE_INVALID', 'role model route has an invalid mapping or reference');
+  }
 }
 
 export function checkHostProfile(config, profile, capability = 'reading') {
   const issues = [];
   for (const [key, choice] of modelChoiceEntries(config)) {
+    if (choice?.mode === 'host-api' && capability === 'reading') {
+      const result = resolveHostRoleModelRoute(profile, config.host, choice);
+      if (result.status !== 'conditional') issues.push({ key, issue: result.code, model: choice.model, reason: result.reason });
+      continue;
+    }
     if (choice?.mode !== 'explicit' || capability === 'query' && key !== 'models.query') continue;
     if (profile.dispatch?.model_argument === null) { issues.push({ key, issue: 'model-selection-unavailable', model: choice.model }); continue; }
     const detected = profile.models.find(item => item.model === choice.model);
@@ -267,11 +284,19 @@ export function inspectApaConfig({ repoRoot = process.cwd(), capability = 'readi
   return withIssues({ ...inspection, reading_preflight: evaluateReadingPreflight({ inspection, hostProfile }) });
 }
 
-export function resolveApaConfig({ config, repoRoot = process.cwd(), mainSession, supportedModelPairs, capability = 'reading' } = {}) {
+export function resolveApaConfig({ config, repoRoot = process.cwd(), mainSession, supportedModelPairs, hostProfile, sourceLanguage, frozenRoleModels, capability = 'reading' } = {}) {
   const validation = validateApaConfig(config, { repoRoot, complete: true, capability });
   if (!validation.valid) throw error('APA_CONFIG_INCOMPLETE', [...validation.errors, ...validation.missing, ...validation.conflicts].join('; '));
-  const resolveChoice = choice => {
+  const resolveChoice = (choice, role) => {
     if (choice.mode === 'external-api') return externalRoleModel(choice);
+    if (choice.mode === 'host-api') {
+      const result = resolveHostRoleModelRoute(hostProfile, config.host, choice);
+      const { provider, model, reasoning_effort } = choice;
+      const requested = { model, ...(reasoning_effort === undefined ? {} : { reasoning_effort }) };
+      if (result.status === 'conditional') return { ...requested, host_api: result.route };
+      if (!isActiveReadingRole(role, sourceLanguage, config.reading.presentation_mode)) return { ...requested, inactive_host_api: { provider } };
+      throw error(result.code, `${role}: ${result.reason}`);
+    }
     const pair = choice.mode === 'follow-main' ? mainSession : choice;
     // A host without a reasoning parameter saves no effort; the absence is kept rather than filled with a default.
     if (!pair || typeof pair.model !== 'string' || !pair.model.trim() || pair.reasoning_effort !== undefined && !APA_REASONING_EFFORTS.includes(pair.reasoning_effort)) throw error('APA_MAIN_SESSION_INVALID');
@@ -285,9 +310,13 @@ export function resolveApaConfig({ config, repoRoot = process.cwd(), mainSession
     if (supportedModelPairs !== undefined && !Array.isArray(supportedModelPairs)) throw error('APA_MODEL_AVAILABILITY_UNKNOWN', 'supportedModelPairs must be a current host capability list');
     return { query: resolveChoice(choice), queryMode: choice.mode, queryPreferences: resolveQueryPreferences(config.query) };
   }
-  const roles = {};
-  for (const role of APA_SCIENCE_ROLES) roles[role] = resolveChoice(config.models.overrides?.[role] ?? config.models.science);
-  for (const role of APA_CONFIG_ROLES) roles[role] = resolveChoice(config.models.roles[role]);
+  // A prepared batch may supply role models from its verified binding instead of resolving new selections.
+  const roles = frozenRoleModels === undefined ? Object.fromEntries([
+    ...APA_SCIENCE_ROLES.map(role => [role, resolveChoice(config.models.overrides?.[role] ?? config.models.science, role)]),
+    ...APA_CONFIG_ROLES.map(role => [role, resolveChoice(config.models.roles[role], role)])
+  ]) : clone(frozenRoleModels);
+  const inactive = Object.entries(roles).find(([role, model]) => model.inactive_host_api && isActiveReadingRole(role, sourceLanguage, config.reading.presentation_mode));
+  if (inactive) throw error('APA_FROZEN_HOST_ROLE_MODEL_INACTIVE', inactive[0]);
   const writingSkills = {};
   for (const key of APA_READING_WRITING_SKILLS) {
     const skill = config.writing_skills[key];

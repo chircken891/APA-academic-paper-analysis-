@@ -1,15 +1,19 @@
-import { statSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { APA_CONFIGURED_ROLES, APA_SCIENCE_ROLES, buildHostDispatchArguments, checkHostToolArguments, openCodeGoRoleCapability } from '../apa-model-policy.mjs';
+import { realpathSync, statSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { resolveHostRoleModelRoute } from './apa-host-role-model.mjs';
+import { APA_CONFIGURED_ROLES, APA_SCIENCE_ROLES, buildHostDispatchArguments, checkHostToolArguments, hostApiDispatchLimits, openCodeGoRoleCapability, validHostApiAuthorization } from '../apa-model-policy.mjs';
 import { configuredReadingRequiresResultsTools } from './reading-profiles.mjs';
+
+export function isActiveReadingRole(role, sourceLanguage, presentationMode) {
+  return (role !== 'reading-editor' || presentationMode !== 'writer')
+    && (sourceLanguage !== 'en' || role !== 'chinese-writer')
+    && (sourceLanguage !== 'zh-CN' || role !== 'english-writer');
+}
 
 function activeChoices(inspection, sourceLanguage) {
   const { models, reading } = inspection?.config ?? {};
-  return APA_CONFIGURED_ROLES.filter(role =>
-    (role !== 'reading-editor' || reading?.presentation_mode !== 'writer') &&
-    (sourceLanguage !== 'en' || role !== 'chinese-writer') &&
-    (sourceLanguage !== 'zh-CN' || role !== 'english-writer')
-  ).flatMap(role => {
+  return APA_CONFIGURED_ROLES.filter(role => isActiveReadingRole(role, sourceLanguage, reading?.presentation_mode)).flatMap(role => {
     const science = APA_SCIENCE_ROLES.includes(role);
     const override = models?.overrides?.[role];
     const key = science ? override ? `models.overrides.${role}` : 'models.science' : `models.roles.${role}`;
@@ -49,8 +53,56 @@ function inspectDispatchArgumentCoverage(inspection, profile, roleChoices) {
   return { status: 'pass', reason: '生成的派发参数包含工具定义中的全部必填项' };
 }
 
+function matchesObservedApiFacilities(item, choice, required) {
+  return item?.status === 'pass' && item.source === 'observed'
+    && typeof item.reference === 'string' && !!item.reference.trim()
+    && item.provider === choice.provider && item.model === choice.model
+    && item.reasoning_effort === choice.reasoning_effort
+    && Array.isArray(item.capabilities) && required.every(capability => item.capabilities.includes(capability));
+}
+
+export function hostApiPathsCovered(readPaths, actualPaths) {
+  if (![readPaths, actualPaths].every(list => Array.isArray(list) && list.length &&
+    list.every(path => typeof path === 'string' && isAbsolute(path)))) return false;
+  try {
+    const roots = readPaths.map(path => ({ real: realpathSync(path), directory: statSync(path).isDirectory() }));
+    return actualPaths.every(path => {
+      const real = realpathSync(path);
+      return roots.some(root => {
+        const child = relative(root.real, real);
+        return child === '' || root.directory && child !== '..' && !child.startsWith('..' + sep) && !isAbsolute(child);
+      });
+    });
+  } catch { return false; }
+}
+
+function checkHostApiChoice({ role, choice, inspection, hostProfile, evidence, authorization, frozen, readPaths, needsVisual }) {
+  const blocked = reason => ({ status: 'blocked', reason });
+  if (!validHostApiAuthorization(authorization) || !authorization.roles.includes(role) ||
+    !hostApiPathsCovered(authorization.read_paths, readPaths)) {
+    return blocked('该角色或其读取的材料缺少本次运行的外发授权。');
+  }
+  const current = resolveHostRoleModelRoute(hostProfile, inspection.config.host, choice, { limits: hostApiDispatchLimits(authorization) });
+  if (current.status !== 'conditional') return blocked(current.reason);
+  if (!isDeepStrictEqual(frozen?.host_api, current.route)) return blocked('宿主模型映射与本次运行冻结的依据不一致。');
+  const item = evidence.host_api?.[role];
+  if (item?.status === 'blocked') return blocked('该角色的宿主工具不可用。');
+  const required = ['independent_context', 'file_read', 'owned_write'];
+  if (needsVisual || role === 'results') required.push('visual_read');
+  if (role === 'results') required.push('resource_process');
+  if (role === 'translation') required.push('translation_progress');
+  const missing = required.filter(key => !Array.isArray(item?.capabilities) || !item.capabilities.includes(key));
+  if (item?.status !== 'pass' || !['observed', 'tool-declaration'].includes(item.source) ||
+    typeof item.reference !== 'string' || !item.reference.trim() || item.provider !== choice.provider ||
+    item.model !== choice.model || item.reasoning_effort !== choice.reasoning_effort || missing.length) {
+    return { status: 'unknown', reason: '缺少与当前宿主角色匹配的工具依据：' + (missing.length ? missing : required).join('、') };
+  }
+  return { status: 'pass', reason: current.reason };
+}
+
 // Runtime evidence is supplied by the current host; it is never saved as configuration.
-export function evaluateReadingPreflight({ inspection, hostProfile, evidence = {}, instructionProfile, sourceLanguage, externalVisualRoles = [] } = {}) {
+export function evaluateReadingPreflight({ inspection, hostProfile, evidence = {}, instructionProfile, sourceLanguage, externalVisualRoles = [],
+  hostApiAuthorization, frozenRoleModels, hostApiReadPaths } = {}) {
   const checks = [];
   const add = (id, status, reason) => checks.push({ id, status, reason });
   const ref = item => typeof item?.reference === 'string' && !!item.reference.trim();
@@ -61,8 +113,9 @@ export function evaluateReadingPreflight({ inspection, hostProfile, evidence = {
   add('dependencies', !Array.isArray(inspection?.dependencies) ? 'unknown' : dependencyProblems.length ? 'blocked' : 'pass', dependencyProblems.length ? dependencyProblems.join('; ') : 'selected dependencies');
   const readingChoices = activeChoices(inspection, sourceLanguage);
   const external = readingChoices.filter(({ choice }) => choice.mode === 'external-api');
-  const native = readingChoices.filter(({ choice }) => choice.mode !== 'external-api');
-  const needsNative = !external.length || native.length > 0;
+  const mapped = readingChoices.filter(({ choice }) => choice.mode === 'host-api');
+  const native = readingChoices.filter(({ choice }) => choice.mode !== 'external-api' && choice.mode !== 'host-api');
+  const needsNative = !external.length || native.length > 0 || mapped.length > 0;
   const host = evidence.current_host;
   const match = inspection?.host_check?.host;
   add('host', !hostProfile || !ref(host) || !host?.name ? 'unknown' : host.name !== hostProfile.host || needsNative && match === 'differs' ? 'blocked' : !needsNative || match === 'match' ? 'pass' : 'unknown', 'current host and saved declaration');
@@ -70,7 +123,9 @@ export function evaluateReadingPreflight({ inspection, hostProfile, evidence = {
     const dispatch = evidence.dispatch;
     add('dispatch', hostProfile && !hostProfile.dispatch && hostProfile.sources?.dispatch === 'tool-schema' ? 'blocked' : !hostProfile?.dispatch || !ref(dispatch) || dispatch?.source !== 'tool-schema' ? 'unknown' : dispatch.tool === hostProfile.dispatch.tool && hostProfile.sources?.dispatch === 'tool-schema' ? 'pass' : 'blocked', 'current dispatch tool schema');
     const dispatchCheck = checks.at(-1);
-    const coverage = inspectDispatchArgumentCoverage(inspection, hostProfile, native);
+    // Mapped calls validate their full, role-specific arguments below.
+    const coverage = mapped.length && !native.length ? { status: 'pass', reason: '按角色核对宿主映射参数' }
+      : inspectDispatchArgumentCoverage(inspection, hostProfile, native);
     dispatchCheck.argument_coverage = coverage;
     if (coverage.status === 'blocked' || (hostProfile?.tool_requirements?.dispatch && coverage.status === 'unknown' && dispatchCheck.status !== 'blocked')) {
       dispatchCheck.status = coverage.status;
@@ -82,7 +137,7 @@ export function evaluateReadingPreflight({ inspection, hostProfile, evidence = {
     add('fresh_context', freshValid ? 'pass' : 'unknown', 'independent context evidence');
     const choices = [...new Set(native.map(({ choice }) => choice))];
     let models = 'pass';
-    if (!hostProfile || !choices.length || (!hostProfile.sources?.models || hostProfile.sources.models === 'unavailable') && choices.some(c => c.mode === 'explicit')) models = 'unknown';
+    if (!hostProfile || !choices.length && !mapped.length || (!hostProfile.sources?.models || hostProfile.sources.models === 'unavailable') && choices.some(c => c.mode === 'explicit')) models = 'unknown';
     else for (const choice of choices) {
       if (choice.mode === 'follow-main') {
         if (!hostProfile.session?.model || !hostProfile.sources?.session || hostProfile.sources.session === 'unavailable') models = 'unknown';
@@ -100,6 +155,15 @@ export function evaluateReadingPreflight({ inspection, hostProfile, evidence = {
     if (inspection?.host_check?.issues?.some(issue => issue.key === 'host' || native.some(({ key }) => key === issue.key))) models = 'blocked';
     add('models', models, 'model and reasoning effort availability');
   }
+  for (const { role, choice } of mapped) {
+    if (!frozenRoleModels && hostApiAuthorization === undefined) {
+      checks.push({ id: 'host_api:' + role, status: 'unknown', reason: '创建运行后核对该角色的材料授权和冻结映射。', route: 'setup' });
+      continue;
+    }
+    const check = checkHostApiChoice({ role, choice, inspection, hostProfile, evidence,
+      authorization: hostApiAuthorization, frozen: frozenRoleModels?.[role], readPaths: hostApiReadPaths, needsVisual: externalVisualRoles.includes(role) });
+    checks.push({ id: 'host_api:' + role, ...check, route: 'setup' });
+  }
   for (const { role, choice } of external) {
     const item = evidence.external_api?.[role];
     const required = ['independent_context', 'file_read', 'owned_write'];
@@ -112,8 +176,6 @@ export function evaluateReadingPreflight({ inspection, hostProfile, evidence = {
       model, ...(reasoning_effort === undefined ? {} : { reasoning_effort }),
       external_api: { provider, credential_env, ...(capabilities === undefined ? {} : { capabilities }) }
     });
-    const identity = item?.provider === choice.provider && item?.model === choice.model && item?.reasoning_effort === choice.reasoning_effort;
-    const missing = required.filter(capability => !Array.isArray(item?.capabilities) || !item.capabilities.includes(capability));
     if (!declared) {
       add(`external_api:${role}`, 'blocked', 'selected API model or reasoning setting has no matching capability declaration');
     } else if (needsVisual && declared.image_input === false) {
@@ -122,10 +184,22 @@ export function evaluateReadingPreflight({ inspection, hostProfile, evidence = {
       add(`external_api:${role}`, 'unknown', 'configured API model image capability is unknown');
     } else if (item?.status === 'blocked') {
       add(`external_api:${role}`, 'blocked', 'role execution facilities unavailable for selected API route');
-    } else if (item?.status === 'pass' && identity && item.source === 'observed' && ref(item) && !missing.length) {
+    } else if (matchesObservedApiFacilities(item, choice, required)) {
       add(`external_api:${role}`, 'pass', 'observed role execution facilities match selected API route');
     } else {
-      add(`external_api:${role}`, 'unknown', `matching observed API role evidence required${missing.length ? ` (${missing.join(', ')})` : ''}`);
+      // Resource processing and translation checkpoints belong to their own roles.
+      const peer = role === 'results' || role === 'translation' ? undefined : external.find(candidate =>
+        candidate.role !== role && candidate.choice.credential_env === credential_env
+        && candidate.choice.provider === provider && candidate.choice.model === model
+        && candidate.choice.reasoning_effort === reasoning_effort
+        && matchesObservedApiFacilities(evidence.external_api?.[candidate.role], choice, required));
+      if (peer) {
+        checks.push({ id: `external_api:${role}`, status: 'pass', reason: 'observed facilities shared by the configured API route',
+          evidence_role: peer.role, reference: evidence.external_api[peer.role].reference });
+      } else {
+        const missing = required.filter(capability => !Array.isArray(item?.capabilities) || !item.capabilities.includes(capability));
+        add(`external_api:${role}`, 'unknown', `matching observed API facility evidence required${missing.length ? ` (${missing.join(', ')})` : ''}`);
+      }
     }
   }
   for (const id of ['file_read', 'control_write', 'input']) observed(id, evidence[id]);

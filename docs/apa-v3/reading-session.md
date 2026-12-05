@@ -28,6 +28,8 @@ const session = await createReadingSession({
 
 `hostProfile` 为当前宿主检测结果。`evidence` 由当前宿主提供，包括 `current_host`、`file_read` 和 `input` 的实际证据及引用。原生路由使用 `dispatch` 和 `fresh_context` 证据，OpenCode Go 角色使用 `external_api[role]` 证据。预检独立核查执行能力。会话实际写入并回读控制产物后提供 `control_write` 证据，创建或恢复后可通过以下事件补充当前证据。
 
+OpenCode Go 首次执行的角色可复用本篇其他启用角色的能力证据。服务、模型、推理档位和凭据引用均须一致，观测证据须覆盖该角色需要的独立上下文、材料读取、产物提交及按需原页读取。预检记录证据来自哪个角色。Results 的资源处理和 Translation 的进度写入仍核对各自的观测证据。正式角色的完成状态由本篇的执行回执和产物校验确定。
+
 ```js
 await recordReadingEvent(session, {
   kind: 'runtime-evidence', hostProfile, evidence,
@@ -35,6 +37,12 @@ await recordReadingEvent(session, {
 ```
 
 **执行与记录**
+
+宿主 API 子代理使用 `host-api` 选择。新单篇和批次冻结相应角色的服务、模型、档位、派发参数映射和宿主依据。创建时的 `hostApiAuthorization` 列明 `authorization_id`、获准的 `roles` 与允许读取的绝对材料路径 `read_paths`。可选的 `max_requests` 和 `max_tokens` 按本次授权填写；宿主须能强制执行相应上限。该路由同时受本篇的角色任务数与执行次数约束。
+
+当前工具依据写在 `evidence.host_api[角色]`，给出 `status`、`source`（`tool-declaration` 或 `observed`）、`reference`、对应服务与模型、适用的档位及能力清单。基础能力是 `independent_context`、`file_read` 和 `owned_write`。原页读图需要 `visual_read`，Results 另需 `resource_process`，Translation 另需 `translation_progress`。恢复时重新核对当前宿主与冻结映射；所需授权或依据不足时，动作停在派发前。
+
+首个获批角色直接使用正常派发指令。Controller 在宿主子代理列表中核对实际任务，关联请求参数、原始宿主回传、真实句柄及预登记的产物。身份取自宿主回传的模型元数据。匹配时登记 `verified`，缺少相应字段时登记 `unknown` 并单独核对完成情况，冲突时保留差异并停止接收。宿主明确拒绝和结果未知的尝试均保留在原账本；结果未知时，使用原动作、句柄及可恢复的父会话核对。
 
 新建单篇和批量阅读统一使用 `configured-reading-2.4`。启用 Editor 时冻结 `reading-editor-1.5`。2.2 和 2.3 只用于读取和恢复已绑定的记录。已有 2.2／2.3／2.4 运行及已准备批次沿各自冻结版本、模型、预算和快照恢复。新阅读沿用六科学角色、单原文语言 Writer、Translation、可选 Editor、一次整体审查和最多一次局部复核；模型、用户选定的写作指导及压缩边界沿原冻结合同。未提供 `maxCalls` 时按 `min(8, maxTotalCalls - 6)`（启用 Editor）或 `min(6, maxTotalCalls - 6)`（普通模式）推导并冻结；低于编辑模式 4 或普通模式 3 时拒绝。
 
@@ -107,7 +115,7 @@ await recordReadingEvent(session, {
 
 `computer-control-observation` 单独记录操作事实，`observation` 包含唯一 `event_id`、`coverage`（`complete`、`partial` 或 `unknown`）、`source_reference` 和 `operations`。每项操作记录 `operation`、`application`、`occurred_at`、原始 `tool_call` 与 `raw_result_text`。确认没有操作时可以依据完整记录提交空数组；缺少记录时保持未知。结束动作的 `computer_control` 返回这些事实，与 `native_presentation.status` 分开，不授予操作权限。
 
-新配置化运行冻结 `boundary-reminders-2.0`。Evidence 完成、Methods/Results 完成、Writer 前和整体审查前四个边界各强制提醒一次：`nextReadingAction` 返回 `await-user`、`kind:'compaction-reminder'`、`boundary_id`、`message` 与 `compaction_prompt`。展示消息与可复制的阶段压缩提示词并结束当前回复；用户下一次回复后再次调用 `nextReadingAction` 即继续，检查点和原额度保持不变。同一会话进程内每个边界只提醒一次，恢复后的新进程若仍停在该边界会再提醒一次。自动压缩由宿主阈值设置负责。
+新建单篇及新准备的批次冻结 `boundary-reminders-3.0`。Evidence 完成、Methods／Results 完成、Writer 前和首次整体审查前，`nextReadingAction` 返回 `await-user`、`kind:'compaction-reminder'`、本次暂停标识、提醒和可复制的压缩提示词。Controller 展示提醒后结束本轮，等用户在该会话回复“继续”，再用 `nextReadingAction(session, {pauseReply})` 关联回复。重复推进、跨进程恢复和只读查询都能找到同一暂停。Writer 或首审已准备的请求继续使用原标识，首审沿用原候选。宿主阈值仍控制自动压缩。
 
 提示词包含可用的运行和论文身份、原预算、来源及产物引用、检查点和绑定路径等续接元数据，并要求压缩时保留已完成阶段、下一步、关键科学结论及证据、限制、待决事项和真实任务句柄；完整角色模型策略按需从绑定路径回读。未知字段标明未知，原文及角色全文不写入提示词。Evidence 后突出设计和证据，Methods/Results 后突出关键方法、结果、数值与限制，Writer 前突出综合主线、分歧及写作、翻译、呈现下一步，整体审查前突出候选路径、呈现版本、审查范围及最多一次局部复核。生成提示词不增加模型调用。
 
@@ -249,13 +257,28 @@ node scripts/v3/reading-session-cli.mjs execute-external --run-root "<运行绝�
 
 执行进程按运行绑定的引用读取凭据。OpenCode Go 的受管凭据使用已确认的知识库根目录和当前 Windows 用户解析。在运行根的 `.opencode-go/<动作 ID>/` 中可以关联各轮请求、响应、工具结果和产物指纹。`receipt.json` 保存本地执行器的原始回执，各轮 HTTP 响应另行标识。执行器负责把回执和角色产物登记到对应科学或阅读阶段。中断后重复上面的命令，保留原运行根和已登记的动作 ID。执行器先读取已有检查点，已发送且结果未知的请求保持待核对。有明确 `Retry-After` 的限流按服务给出的时间和剩余额度恢复。[外部 API 角色接入指引](../../.agents/skills/apa-setup/references/external-api-role-models.md)
 
-CLI 每次启动新进程。收到 `compaction-reminder` 后，宿主先展示消息和压缩提示词，结束本轮。收到用户对该提醒的后续回复，才将提醒里的 `boundary_id` 传给 `next` 或 `resume`。以下示例续接 Evidence 完成后的阶段提醒。
+CLI 可在独立进程中查看当前暂停。查询无需导出目录，会返回 `run_id`、`pause` 和 `blocker`。宿主展示提醒和压缩提示词后结束本轮。收到用户在原会话的新回复“继续”后，才建立回复记录并提交给 `next` 或 `resume`。
 
 ```sh
-node scripts/v3/reading-session-cli.mjs next --run-root "<运行目录>" --export-dir "<动作导出目录>" --runtime-input "<runtime-evidence.json>" --ack-compaction-boundary evidence-accepted
+node scripts/v3/reading-session-cli.mjs inspect-pause --run-root "<运行目录>"
+node scripts/v3/reading-session-cli.mjs next --run-root "<运行目录>" --export-dir "<动作导出目录>" --runtime-input "<runtime-evidence.json>" --pause-reply "<本次回复.json>"
 ```
 
-确认仅对当次指定边界有效。其余有效值为 `methods-results-accepted`、`before-writer`、`before-review`。未传参数时仍展示当前提醒。确认与当前阶段不符时，CLI 返回 `READING_CLI_COMPACTION_ACK_MISMATCH`，保留原动作和调用账本。参数记录宿主已收到回复这一事实，用户身份由宿主负责。旧快照缺少此能力时，使用新参数须先通过既有的精确 `rebind` 批准；持久 API 在收到回复后沿同一会话调用 `nextReadingAction` 即可。
+普通宿主由 Controller 转达时，回复文件使用以下结构。三个标识取自本次提醒，`user_reply` 取自实际收到的用户消息。有宿主会话标识或消息引用时，分别附上 `host_session_id` 和 `message_ref`。API 的 `pauseReply` 直接接受同一对象。
+
+```json
+{
+  "mode": "relayed",
+  "run_id": "<本篇运行标识>",
+  "boundary_id": "before-writer",
+  "pause_id": "<本次暂停标识>",
+  "user_reply": "继续"
+}
+```
+
+转达方式记录“会话转达，身份未经独立核验”。可回查 Codex 宿主记录时，以 `mode:'host-record'` 指定 Codex 会话目录中对应 rollout JSONL 的绝对路径 `source_reference`，以及从 1 开始的 `reminder_line`、`reply_line`。运行时核对会话、作者角色、提醒标识和回复顺序，保存消息引用及核验结果。一次回复仅解除对应暂停。重启时仍须按需补交当前运行证据，已有派发意图的动作沿原任务核对。
+
+冻结 `boundary-reminders-2.0` 的旧单篇及已准备批次按原快照运行。已支持 `explicit-boundary-ack-1.0` 的旧 CLI 在收到用户回复后使用 `--ack-compaction-boundary <原提醒边界>`，旧持久 API 在同一会话再次调用 `nextReadingAction`。四个边界标识为 `evidence-accepted`、`methods-results-accepted`、`before-writer` 和 `before-review`。
 
 
 ## Results 资源交接
@@ -285,7 +308,7 @@ node scripts/v3/reading-batch-cli.mjs status --root <绝对库根> --batch <批�
 
 批次登记位于 `.runtime/apa-reading-batches/`，每个运行根保存 `reading-batch-run.json` 和会话持续更新的 `reading-batch-checkpoint.json`。会话创建核对原快照、配置指纹、来源和批准参数，拒绝参数漂移。准备结果逐篇为 `prepared` 或 `preparation_failed`；查重命中或已登记来源漂移在整批写入前拒绝，其他单篇失败独立报告。
 
-`status` 读取短检查点与发布元数据，输出阶段、实际调用计数、下一动作、待用户决定事项和队列位置；单篇摘要上限为 8192 UTF-8 字节，本批实际登记的 Raw 补充来源另行汇总。状态读取不打开论文、科学角色正文或完整科学状态。多篇不设并发上限，宿主限流时保留原调用及回传，按宿主允许的时间沿原动作恢复；未知执行结果先核对原句柄，不自动增加各篇额度。
+`status` 读取短检查点与发布元数据，输出阶段、实际调用计数、下一动作、待用户决定事项和队列位置；单篇摘要上限为 8192 UTF-8 字节，新版成员的阶段提醒同时带有 `boundary_id` 和 `pause_id`。预检失败时显示当前阻塞，恢复后显示仍待回复的暂停。队列要求重新批准时，按原队列请求核对批准标识和清单指纹。本批实际登记的 Raw 补充来源另行汇总。状态读取不打开论文、科学角色正文或完整科学状态。多篇不设并发上限，宿主限流时保留原调用及回传，按宿主允许的时间沿原动作恢复；未知执行结果先核对原句柄，不自动增加各篇额度。
 
 **快照绑定与重绑**
 

@@ -4,7 +4,7 @@ README 负责安装、使用和更新说明；`academic-paper-analysis` 负责�
 
 ## 用户选择与应用边界
 
-用户提供 API 和密钥并要求配置阅读角色后，助手调查该服务的模型与思考档位。配置页的“通过 API 执行”展示已接入的模型及其档位，并标明实测或接口声明。用户选择角色、模型和档位并确认应用后，助手在本机登记凭据。已有选择可在普通配置页维护。具体操作见[外部 API 角色接入指引](../.agents/skills/apa-setup/references/external-api-role-models.md)。
+用户明确要求通过某个服务创建阅读子代理时，先调查服务和宿主可用的模型、档位、派发参数与登录状态，再以 `page --host-api <服务标识> --host-profile <当前宿主档案>` 生成选择页。普通首次配置隐藏该专项，已有服务在维护页显示。用户可按科学角色组或逐角色选择、迁移和预览，经确认后保存。宿主原生选择为 `mode: "host-api"`，旧 `external-api` 选择继续使用直接执行器。宿主登记需单独预览目标与差异；要求新会话生效的映射须在新宿主会话重新检测。[角色设置与宿主命令](../.agents/skills/apa-setup/references/external-api-role-models.md)
 
 首次获取项目，必须先由用户指定或明确确认项目文件夹的绝对路径，之后才可克隆、解压、安装或写入配置。当前会话目录及其子目录不能默认采用；建议用户将所选文件夹设为 agent 工作目录。用户同意后使用项目 `.agents/skills/` 中随仓库提供的三个 APA 技能，默认不安装全局技能，已有全局副本保留。若用户不采用该工作目录或不将技能迁入项目作用域，须说明技能发现和规则作用范围可能变化，保留全局加载方式可能影响日常其他任务。已有工程也以用户明确选定的根目录为目标；同一会话已确认的目录无需重复询问。后续命令使用该目标，支持根目录参数时显式传入；下文 CLI 示例执行时须追加 `--repo-root "<用户确认的项目绝对路径>"`。
 
@@ -40,7 +40,7 @@ Controller 的新运行入口使用当前宿主实际提供的 `sessionContext: 
 | query.answer_language | 默认回答语言：question（跟随问题）、zh-CN（中文）、en（英文）；未配置为 question |
 | query.detail | 默认详略：adaptive（按问题需要）、concise（简明）、detailed（详细）；未配置为 adaptive |
 | query.audience | 默认讲解对象：adaptive（按问题需要）、beginner（初学者）、researcher（研究人员）；未配置为 adaptive |
-| host | 原生子代理派发方式，形如 `{name, dispatch:{tool, model_argument, effort_argument, instruction_argument, task_name_argument, fresh_context}}`。采用 apa-setup 宿主档案中的检测结果，新运行冻结此段并据此生成原生派发参数。`model_argument` 为 null 时，原生子代理沿用主会话，`effort_argument` 也为 null。`validation.conflicts` 会列出与该能力冲突的显式原生模型设置。OpenCode Go 角色由会话 CLI 按自身冻结路由执行。 |
+| host | 宿主子代理派发方式，形如 `{name, dispatch:{tool, model_argument, effort_argument, instruction_argument, task_name_argument, fresh_context}}`。采用 apa-setup 宿主档案中的检测结果，新运行冻结此段并据此生成宿主派发参数。宿主缺少专用模型参数时，`model_argument` 和 `effort_argument` 均为 null。普通原生选择跟随主会话；宿主 API 路由还可通过已登记的子代理映射选择模型。`validation.conflicts` 会列出与该能力冲突的显式原生模型设置。选择 `host-api` 时按服务与模型的宿主映射生成角色参数。旧 `external-api` 选择继续使用原执行器。 |
 | models.science | 六科学角色共同模型/强度或 follow-main |
 | models.overrides | 可覆盖 evidence、methods、results、interpretation、scientific-reading、integration |
 | models.roles | english-writer、chinese-writer、translation、reading-editor、independent-verifier 分别选择；translation 把已接受的原文语言稿译成另一种语言，新阅读运行必填；暂不用 Editor 也保留设置 |
@@ -109,7 +109,7 @@ MinerU 在实际启动解析子进程前，从所选库的 `.runtime/mineru-slot
 
 `node scripts/apa-setup.mjs inspect --capability query` 检查查询配置；`--capability reading` 或不传选项沿用阅读检查。两者的 `ready` 都只是对应配置/文件的就绪状态，`model_availability: 'not_checked'` 表示未检查当前宿主模型、未执行模型任务。页面分别展示查询和阅读状态，因此查询配置就绪与阅读依赖缺失可以同时成立。
 
-阅读运行另用 `evaluateReadingPreflight({inspection,hostProfile,evidence})` 计算 `reading_preflight.status`，值为 `pass`、`blocked` 或 `unknown`。预检核对配置、依赖、当前宿主，以及本次 `file_read`、`control_write`、`input` 的通过证据和引用。原生角色检查宿主派发工具、独立上下文、模型与推理强度。OpenCode Go 角色检查对应 API 路由的模型和能力证据。静态 `inspect` 不具备全部运行证据时保持未知。会话入口写入并回读控制产物后补入证据，派发前要求适用检查通过。2.4、2.3 和仍按原合同恢复的 2.2 均要求 `evidence.results_tools` 提供 `python`、`libraries`、`file_read` 和 `visual_read`，各项含状态、`observed` 或 `tool-declaration` 来源、引用以及非空 `method` 和 `observation`。Python 路径须与已检测的解析器 Python 一致且文件存在，库清单须包含 `fitz`。缺项分别路由 setup 或 engineering，配置和证据沿原记录处理。六项可选高级能力不进入这一门槛。恢复仍核对当前运行条件，并沿用原冻结来源、模型和预算。详见[会话接口](apa-v3/reading-session.md)。
+阅读运行另用 `evaluateReadingPreflight` 计算 `reading_preflight.status`，值为 `pass`、`blocked` 或 `unknown`。预检核对配置、依赖、当前宿主和本次 `file_read`、`control_write`、`input` 的证据。原生角色检查宿主派发工具、独立上下文、模型与推理强度。宿主 API 角色另核对服务映射、授权材料与该角色的工具。API 模型及能力以所选 API 路由的证据为准。静态 `inspect` 缺少运行证据时保持未知。会话写入并回读控制产物后补入证据，派发前要求适用检查通过。2.4、2.3 和按原合同恢复的 2.2 均要求 `evidence.results_tools` 提供 `python`、`libraries`、`file_read` 和 `visual_read`，各项含状态、`observed` 或 `tool-declaration` 来源、引用及非空 `method` 和 `observation`。Python 须与已检测的解析器路径一致且文件存在，库清单须包含 `fitz`。缺项分别路由 setup 或 engineering。六项可选高级能力不进入该预检。恢复时核对当前运行条件，沿用原冻结来源、模型和预算。见[会话接口](apa-v3/reading-session.md)。
 
 `node scripts/apa-setup.mjs export --output <新文件>` 导出答案，CLI 会创建目标父目录。目标已存在时以 `APA_SETUP_EXPORT_EXISTS: <路径>` 拒绝；助手报告该路径并询问用户，同意覆盖时追加 `--overwrite` 直接替换（结果中 `replaced: true`），不覆盖时由用户另行命名后重新导出。助手按技能规则确定完整目标，再传给 `--output`：用户指定路径或文件名时优先采用；仅指定文件名或未指定时使用 `config/backups/<owner>/`，默认文件名为 `apa-config-backup-YYYYMMDD-HHmmss-SSS.json`。`owner` 根据 agent 身份及归属证据确定，不从所选模型推断。CLI 未传 `--output` 时只输出 JSON，相对路径按当前命令目录解析。配置导出不包含代码或论文。完善、字段去除、导出及差异导入均处理 `models.query` 与 `query` 偏好；仅选择查询字段的操作保留科学角色、解析器和目录原值。
 

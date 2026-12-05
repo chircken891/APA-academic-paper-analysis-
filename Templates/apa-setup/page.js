@@ -117,8 +117,17 @@ function validExternalApiBackup(value, option) {
     : reasoning_effort === undefined;
 }
 
-export function modelFieldValue(label, values, hostProfile = null, externalApi = null, current) {
+const hostApiKey = ({ provider, model, reasoning_effort }) => JSON.stringify([provider, model, reasoning_effort ?? null]);
+const hostApiLabel = ({ provider, model, reasoning_effort }) => `${provider} / ${model}${reasoning_effort ? ` · ${reasoning_effort}` : ''}`;
+
+export function modelFieldValue(label, values, hostProfile = null, externalApi = null, current, hostApi = null) {
   if (!values.mode) throw new Error(`请填写已选择的 ${label}；需要清除时使用去除配置。`);
+  if (values.mode === 'host-api') {
+    const selected = hostApi?.candidates.find(item => item.status === 'conditional' && hostApiKey(item) === values.hostApiChoice);
+    if (!selected) throw new Error(`请选择已核对宿主映射的 ${label} API 模型。`);
+    const { provider, model, reasoning_effort } = selected;
+    return { mode: 'host-api', provider, model, ...(reasoning_effort === undefined ? {} : { reasoning_effort }) };
+  }
   if (values.mode === 'external-api') return externalApiChoice({
     provider: externalApi?.provider, model: values.apiModel, reasoning_effort: values.apiEffort,
     credential_env: current?.mode === 'external-api' && current.provider === externalApi?.provider ? current.credential_env : externalApi?.credential_env
@@ -130,17 +139,18 @@ export function modelFieldValue(label, values, hostProfile = null, externalApi =
 }
 
 // Resolve the effective choice for each key before comparing it with the saved configuration.
-export function collectModelSet({ config, hostProfile = null, externalApi = null, groupSelections = {}, roleSelections = {} }) {
+export function collectModelSet({ config, hostProfile = null, externalApi = null, hostApi = null, groupSelections = {}, roleSelections = {} }) {
   const chosen = {};
   for (const [id, values] of Object.entries(groupSelections)) {
     const group = modelGroups.find(item => item.id === id);
     for (const key of group.keys) {
       if (Object.hasOwn(roleSelections, key)) continue;
-      chosen[key] = modelFieldValue(`${group.title}组`, values, hostProfile, externalApi, getValue(config, key));
+      chosen[key] = modelFieldValue(`${group.title}组`, values, hostProfile, externalApi, getValue(config, key), hostApi);
     }
   }
   for (const [key, values] of Object.entries(roleSelections)) {
-    chosen[key] = modelFieldValue(fields.find(field => field.key === key).label, values, hostProfile, key === 'models.query' ? null : externalApi, getValue(config, key));
+    const query = key === 'models.query';
+    chosen[key] = modelFieldValue(fieldLabel(key), values, hostProfile, query ? null : externalApi, getValue(config, key), query ? null : hostApi);
   }
   return Object.fromEntries(Object.entries(chosen).filter(([key, value]) => JSON.stringify(getValue(config, key)) !== JSON.stringify(value)));
 }
@@ -160,6 +170,7 @@ export function describeValue(value, key) {
   if (value === undefined) return '尚未配置';
   if (value?.mode === 'follow-main') return '跟随主会话（在新运行开始时固定）';
   if (value?.mode === 'external-api') return `通过 API 执行 · ${value.model}${value.reasoning_effort ? ` · ${value.reasoning_effort}` : ''}`;
+  if (value?.mode === 'host-api') return `由宿主创建 API 模型子代理 · ${hostApiLabel(value)}`;
   if (value?.mode === 'explicit') return value.reasoning_effort === undefined ? `${value.model}；无推理强度参数` : `${value.model}；推理强度：${optionNames[value.reasoning_effort] || value.reasoning_effort}`;
   if (key === 'host' && value?.dispatch) return describeDispatch(value.name, value.dispatch);
   if (value && typeof value === 'object' && 'enabled' in value) return value.enabled ? `启用；${value.path || '尚未填写 SKILL.md 路径'}` : '不使用';
@@ -329,7 +340,7 @@ export function readinessMessages(inspection, queryInspection, hostProfile = nul
   const check = inspection?.host_check;
   const hostState = { match: '已保存的派发方式与本次检测一致。', differs: '已保存的派发方式与本次检测不同；如已换宿主，请在“运行宿主与派发”页采用新结果。', 'not-saved': '尚未保存派发方式，可在“运行宿主与派发”页采用本次检测结果。' };
   const host = !hostProfile ? '本页没有宿主检测结果：模型需要手动填写，派发方式无法设置。请让助手先检测自身环境再生成页面。'
-    : `本页依据助手对 ${hostProfile.host} 的检测（${hostProfile.detected_at}）。${check ? hostState[check.host] : ''}${check?.issues?.length ? ` 需要处理：${check.issues.map(item => `${fieldLabel(item.key)}——${hostIssueNames[item.issue] || item.issue}${item.model ? `（${item.model}${item.reasoning_effort ? ` / ${item.reasoning_effort}` : ''}）` : ''}`).join('；')}。` : ''}`;
+    : `本页依据助手对 ${hostProfile.host} 的检测（${hostProfile.detected_at}）。${check ? hostState[check.host] : ''}${check?.issues?.length ? ` 需要处理：${check.issues.map(item => `${fieldLabel(item.key)}——${item.reason || hostIssueNames[item.issue] || item.issue}${item.model ? `（${item.model}${item.reasoning_effort ? ` / ${item.reasoning_effort}` : ''}）` : ''}`).join('；')}。` : ''}`;
   const queryValidation = queryInspection?.validation;
   const queryIssues = [];
   if (queryValidation?.conflicts?.length) queryIssues.push('知识库查询模型需改为跟随主会话。');
@@ -575,12 +586,31 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     installControls[id] = input;
   }
   const containers = {};
+  const hostApi = setupDefaults?.hostApi ?? null;
+  const hostApiOptions = new Map((hostApi?.candidates ?? []).filter(item => item.status === 'conditional').map(item => [hostApiKey(item), hostApiLabel(item)]));
   const groupElements = {};
   for (const group of groups) {
     const container = make(group.collapsed ? 'details' : 'div', undefined, 'field-group');
     container.append(make(group.collapsed ? 'summary' : 'h3', group.title));
     container.append(make('p', group.help, 'group-help'));
-    if (group.id === 'models') container.append(make('p', modelGroupSummary, 'strength-summary'));
+    if (group.id === 'models') {
+      container.append(make('p', modelGroupSummary, 'strength-summary'));
+      if (hostApi) {
+        container.append(make('p', '宿主 API 模型。已核对映射的选项可在首个获批正式任务验证。开始前按实际角色检查独立上下文、文件和产物权限，结果与图表还需原页读图和资源处理，翻译还需分段续接。主会话继续使用原模型。', 'hint'));
+        container.append(make('p', '需要登记模型或更新凭据时，请先查看宿主设置的目标和差异，确认应用并回读后重新生成此页。', 'hint'));
+        const legacyRoles = [...scienceRoles, ...writingRoles].filter(role => {
+          const models = snapshot.config.models;
+          const current = scienceRoles.includes(role) ? models?.overrides?.[role] ?? models?.science : models?.roles?.[role];
+          return current?.mode === 'external-api';
+        });
+        if (legacyRoles.length) {
+          container.append(make('p', `当前沿用旧 API 执行器的角色：${legacyRoles.map(role => roleNames[role]).join('、')}。选择整组或单个角色的“由宿主创建 API 模型子代理”后可预览迁移。`, 'hint'));
+        }
+        for (const item of [...hostApi.missing, ...hostApi.candidates.filter(item => item.status !== 'conditional')]) {
+          container.append(make('p', `${item.model ? hostApiLabel(item) : item.provider}：${item.reason}`, 'hint'));
+        }
+      }
+    }
     const grid = make('div', undefined, 'fields'); container.append(grid);
     byId(group.location ? 'location-fields' : 'fields').append(container); containers[group.id] = grid; groupElements[group.id] = container;
   }
@@ -591,11 +621,13 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     const inherits = hostProfile?.dispatch?.model_argument === null;
     const api = current?.mode === 'external-api' ? current : undefined;
     const allowsApi = externalApi && name !== 'models.query' && (externalApi.models.length > 0 || api);
-    if (inherits) row.append(make('p', `${hostProfile.host} 的原生子代理沿用主会话的模型和推理强度。`, 'hint'));
+    const allowsHostApi = hostApiOptions.size > 0 && name !== 'models.query';
+    if (inherits) row.append(make('p', `${hostProfile.host} 的常规派发沿用主会话的模型和推理强度。`, 'hint'));
     const modes = inherits ? ['', 'follow-main'] : ['', 'explicit', 'follow-main'];
     if (allowsApi) modes.push('external-api');
-    inputs.mode = addInput(row, '选择方式', `${name}-mode`, current?.mode || (current?.model ? 'explicit' : ''), modes, { ...optionNames, 'external-api': '通过 API 执行' });
-    const native = current?.mode === 'external-api' ? undefined : current;
+    if (allowsHostApi) modes.push('host-api');
+    inputs.mode = addInput(row, '选择方式', `${name}-mode`, current?.mode || (current?.model ? 'explicit' : ''), modes, { ...optionNames, 'external-api': '通过 API 执行', 'host-api': '由宿主创建 API 模型子代理' });
+    const native = ['external-api', 'host-api'].includes(current?.mode) ? undefined : current;
     if (hostProfile?.models?.length) {
       const detected = hostProfile.models.map(item => item.model);
       const extra = native?.model && !detected.includes(native.model) ? [native.model] : [];
@@ -605,6 +637,11 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
       inputs.model.placeholder = '没有检测结果时手动填写；不限定 GPT';
     }
     inputs.effort = addInput(row, '推理强度', `${name}-effort`, native?.reasoning_effort || '', ['', ...EFFORTS]);
+    if (allowsHostApi) {
+      const savedChoice = current?.mode === 'host-api' ? hostApiKey(current) : '';
+      inputs.hostApiChoice = addInput(row, '服务、模型及可选档位', `${name}-host-api-choice`, hostApiOptions.has(savedChoice) ? savedChoice : '',
+        ['', ...hostApiOptions.keys()], { '': optionNames[''], ...Object.fromEntries(hostApiOptions) });
+    }
     let refreshApiEfforts = () => {};
     let apiHint;
     if (allowsApi) {
@@ -640,7 +677,7 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
       const list = options ?? EFFORTS;
       inputs.effort.replaceChildren(...['', ...list].map(option => { const node = make('option', optionNames[option] || option); node.value = option; return node; }));
       inputs.effort.value = list.includes(keep) ? keep : '';
-      inputs.effort.parentElement.hidden = inherits || inputs.mode.value === 'external-api' || options !== null && options.length === 0;
+      inputs.effort.parentElement.hidden = inherits || ['external-api', 'host-api'].includes(inputs.mode.value) || options !== null && options.length === 0;
     };
     inputs.model.addEventListener('change', refreshEfforts);
     inputs.model.addEventListener('input', refreshEfforts);
@@ -648,10 +685,15 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     if (inherits) { inputs.model.parentElement.hidden = true; inputs.effort.parentElement.hidden = true; }
     const syncModel = selected => {
       const api = inputs.mode.value === 'external-api';
+      const hosted = inputs.mode.value === 'host-api';
       inputs.mode.disabled = !selected;
       inputs.model.disabled = inputs.effort.disabled = !selected || inputs.mode.value !== 'explicit';
-      inputs.model.parentElement.hidden = api || inherits;
-      inputs.effort.parentElement.hidden = api || inherits || effortOptionsFor(hostProfile, inputs.model.value.trim())?.length === 0;
+      inputs.model.parentElement.hidden = api || hosted || inherits;
+      inputs.effort.parentElement.hidden = api || hosted || inherits || effortOptionsFor(hostProfile, inputs.model.value.trim())?.length === 0;
+      if (allowsHostApi) {
+        inputs.hostApiChoice.disabled = !selected || !hosted;
+        inputs.hostApiChoice.parentElement.hidden = !hosted;
+      }
       if (allowsApi) {
         const model = apiModelFor(externalApi, inputs.apiModel.value, current);
         const hasEffort = Boolean(model?.efforts.length);
@@ -794,6 +836,15 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     if (JSON.stringify(current) !== JSON.stringify(value)) set[sharedSkillKey] = value;
     else delete set[sharedSkillKey];
   };
+  const verifyHostApiHost = set => {
+    if (!Object.values(set).some(value => value?.mode === 'host-api')) return;
+    if (hostProfile?.dispatch) {
+      const detected = { name: hostProfile.host, dispatch: hostProfile.dispatch };
+      const matchesDetection = host => JSON.stringify(host) === JSON.stringify(detected);
+      if (set.host ? matchesDetection(set.host) : inspection?.host_check?.host === 'match' || matchesDetection(snapshot.config.host)) return;
+    }
+    throw new Error('保存宿主 API 模型前，请在“运行宿主与派发”页采用本次检测的派发方式。');
+  };
   const collect = () => {
     const set = {};
     const roleSelections = {};
@@ -815,7 +866,8 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     }
     syncNatureSupport(set, true);
     const groupSelections = Object.fromEntries(groupControls.filter(item => item.selected.checked).map(({ group, inputs }) => [group.id, Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.value]))]));
-    Object.assign(set, collectModelSet({ config: snapshot.config, hostProfile, externalApi, groupSelections, roleSelections }));
+    Object.assign(set, collectModelSet({ config: snapshot.config, hostProfile, externalApi, hostApi, groupSelections, roleSelections }));
+    verifyHostApiHost(set);
     const hostSettings = thresholdHostSetting(thresholdInput()?.value, inspection?.capability_check?.host || hostProfile?.host);
     const installation = setupDefaults ? {
       ...Object.fromEntries(Object.entries(installControls).map(([id, input]) => [id, input.checked])),
@@ -900,6 +952,12 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     const unknown = unknownConfigKeys(imported.answers);
     if (unknown.length) throw new Error(`导出含未知字段：${unknown.join('、')}`);
     for (const [key, value] of Object.entries(flattenConfig(imported.answers))) {
+      if (value?.mode === 'host-api') {
+        const recognized = key !== 'models.query' && (hostApiOptions.has(hostApiKey(value)) || JSON.stringify(value) === JSON.stringify(getValue(snapshot.config, key)));
+        if (!recognized || Object.keys(value).some(field => !['mode', 'provider', 'model', 'reasoning_effort'].includes(field))) {
+          throw new Error('导入的宿主 API 模型缺少本次核对的映射或包含无效字段。');
+        }
+      }
       if (value?.mode !== 'external-api') continue;
       const option = externalApi && key !== 'models.query' ? externalApi : null;
       if (!option || value.provider !== option.provider) throw new Error('此页尚未开启该外部 API 的角色设置。');
@@ -919,11 +977,14 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
       if (field.type === 'host') continue;
       if (field.type === 'model') {
         if (value.mode === 'external-api' && !Array.from(inputs.apiModel?.children ?? []).some(option => option.value === value.model)) continue;
+        if (value.mode === 'host-api' && !inputs.hostApiChoice) continue;
         inputs.mode.value = value.mode || 'explicit';
         if (value.mode === 'external-api') {
           inputs.apiModel.value = value.model;
           refreshApiEfforts();
           inputs.apiEffort.value = value.reasoning_effort || '';
+        } else if (value.mode === 'host-api') {
+          inputs.hostApiChoice.value = hostApiKey(value);
         } else {
           inputs.model.value = value.model || '';
           refreshEfforts();
@@ -941,6 +1002,7 @@ export function mountApaSetup(document, snapshot, inspection, queryInspection, h
     clearResult('edit');
     const set = Object.fromEntries([...document.querySelectorAll('[name="import-change"]:checked')].map(input => [input.dataset.key, JSON.parse(input.dataset.value)]));
     syncNatureSupport(set);
+    verifyHostApiHost(set);
     preview('edit', createOperation(snapshot, { set }));
   }));
   byId('suggestions').addEventListener('click', () => {
