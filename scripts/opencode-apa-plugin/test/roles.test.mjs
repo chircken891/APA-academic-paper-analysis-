@@ -7,34 +7,49 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRoles } from '../roles.mjs';
+import { createBridge } from '../bridge.mjs';
+import { validateRoleSource } from '../roles-materials.mjs';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
 const codeRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const fakeAgent = 'general';
 
-async function harness(t) {
+function acceptedReceipt(runId, task) {
+  return { schema_version: 'phase21-owned-artifact-receipt-1.0', run_id: runId,
+    artifact_id: task.artifact_id, owner_actor_id: task.owner_actor_id, role: task.role, path: task.artifact_path,
+    revision: task.revision, sha256: 'sha256:' + hash('{}'), byte_length: 2 };
+}
+
+async function harness(t, { resultFor = acceptedReceipt, editorRepairFor } = {}) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'apa 角色 '));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const store = new Map(), sessions = new Map(), messages = new Map(), descriptors = new Map(), events = [];
   const bridge = {
     async inspectAction(_binding, action) { return descriptors.get(action.action_id); },
-    async recordEvent(binding, event, evidence) { events.push({ sessionID: binding.sessionID, event, evidence }); return { status: 'observed' }; },
+    async recordEvent(binding, event, evidence) {
+      events.push({ sessionID: binding.sessionID, event, evidence });
+      if (event.kind === 'accept-editor-repair') return editorRepairFor(binding, event);
+      return event.kind === 'result' ? resultFor(binding.runId, descriptors.get(event.action_id).assignment) : { status: 'observed' };
+    },
   };
+  let activeRoles;
   const ctx = { permission: { assert: async event => {
-    assert.equal(await roles.authorize({ binding: store.get(event.sessionID), event }), true);
+    assert.equal(await activeRoles.authorize({ binding: store.get(event.sessionID), event }), true);
   } } };
-  const setup = () => createRoles({ directory, ctx, bridge, loadBinding: async id => store.get(id),
+  const setup = () => (activeRoles = createRoles({ directory, ctx, bridge, loadBinding: async id => store.get(id),
     updateBinding: async (id, apply) => { const value = await apply(store.get(id)); store.set(id, value); return value; },
     getSession: async id => sessions.get(id), getMessages: async id => ({ messages: messages.get(id) ?? [] }),
-  });
+  }));
   const roles = setup();
   const parentID = 'ses_parent';
   const context = (sessionID, id) => ({ id, sessionID, agent: fakeAgent, messageID: 'msg_' + id });
 
-  async function create(role, name, { payload = {}, python, runId = 'run-a', task = {}, pattern = '"sessionID":"(ses_[a-z0-9]+)"' } = {}) {
+  async function create(role, name, { payload = {}, python, runId = 'run-a', task = {}, snapshot = codeRoot,
+    candidateRoot, pattern = '"sessionID":"(ses_[a-z0-9]+)"' } = {}) {
     const runRoot = join(directory, runId);
     const action_id = 'action-' + name;
-    const assignment = { task_id: name, role, instruction_path: 'instructions/' + name + '.txt', native_path: 'native/' + name + '.json', ...task };
+    const assignment = { task_id: name, role, instruction_path: 'instructions/' + name + '.txt', native_path: 'native/' + name + '.json',
+      artifact_id: name, artifact_path: 'artifacts/' + name + '.json', owner_actor_id: name, revision: '1', ...task };
     const instruction = join(runRoot, assignment.instruction_path);
     const output = join(runRoot, assignment.native_path);
     const parseRoot = join(runRoot, 'parse');
@@ -45,7 +60,7 @@ async function harness(t) {
     await writeFile(instruction, content);
     const action = { action: 'dispatch', action_id, host_action: 'subagent', port: 'current-collaboration', input_fingerprint: 'sha256:fixture', run_id: runId,
       arguments: { agent: fakeAgent, prompt: instruction, model: 'probe/fixture', description: name } };
-    descriptors.set(action_id, { assignment, action, runRoot, codeRoot, parseRoot, python, nodePath: process.execPath,
+    descriptors.set(action_id, { assignment, action, runRoot, codeRoot: snapshot, parseRoot, candidateRoot, python, nodePath: process.execPath,
       request: { instruction_file: { path: instruction, sha256: hash(content), byte_length: Buffer.byteLength(content) },
         packet: { host_action_scope: { output_path: output, dispatch: { result_handle: { pattern } } } } },
     });
@@ -67,7 +82,7 @@ async function harness(t) {
     return { content: [{ type: 'text', text: 'The subagent is working in the background (sessionID: ' + childID + ').' }], metadata: { sessionID: childID, status: 'running' } };
   }
 
-  return { directory, store, sessions, messages, events, roles, setup, parentID, context, create, prompt, returnValue };
+  return { directory, store, sessions, messages, descriptors, events, roles, setup, parentID, context, create, prompt, returnValue };
 }
 
 test('same host name cannot substitute another assignment or output', async t => {
@@ -98,6 +113,66 @@ test('same host name cannot substitute another assignment or output', async t =>
   assert.equal(await h.roles.authorize({ binding: h.store.get(h.parentID), event: { ...first.event, input: { ...first.event.input, model: 'different' } } }), false);
 });
 
+test('original-page Results repair can use only the approved source and its own output', async t => {
+  const h = await harness(t);
+  const main = { id: 'paper', path: join(h.directory, 'paper.pdf'), sha256: hash('paper'), byte_length: 5 };
+  const supplement = { id: 'supplement', path: join(h.directory, 'supplement.pdf'), sha256: hash('supplement'), byte_length: 10 };
+  await writeFile(main.path, 'paper');
+  await writeFile(supplement.path, 'supplement');
+  const payload = { original_sources: [main, supplement], gaps: [
+    { id: 'recheck-panel', source_kind: 'original_page', source_ids: ['paper'] },
+  ], original_page_results_repair: { scope: [
+    { issue_id: 'issue-3', gap_id: 'recheck-panel', source_ids: ['paper'], visual_ids: ['fig1'] },
+  ] } };
+  const task = await h.create('results', 'enrich-late-results', { task: { source_root: 'enrichment/results' }, payload });
+  const child = await h.prompt(task, 'ses_repair');
+  const tool = (operation, args = {}) => h.roles.operate({ binding: child, operation, args, context: h.context(child.sessionID, operation) });
+  const description = JSON.parse((await tool('describe-assignment')).content);
+  assert.deepEqual(description.sources, [{ id: 'paper' }]);
+  assert.match(description.instructions, /write-output/);
+  assert.doesNotMatch(description.instructions, /submit-output/);
+  assert.equal(await h.roles.childInstructions(child, fakeAgent), description.instructions);
+  assert.deepEqual(description.writable_paths, [task.output]);
+  assert.equal(description.writable_trees, undefined);
+  await assert.rejects(tool('read-page', { source: 'supplement', page: 1 }), /APA_ROLE_SOURCE_DENIED/);
+  await assert.rejects(tool('write-output', { path: join(h.directory, 'run-a', 'enrichment', 'results', 'extra.json'), content: '{}' }),
+    /APA_ROLE_PATH_DENIED/);
+  assert.equal(JSON.parse((await tool('write-output', { path: task.output, content: '{}' })).content).status, 'written');
+});
+
+test('reopened Results and local Verifier can read only the explicitly approved original pages', async t => {
+  const h = await harness(t);
+  const original = { id: 'paper', path: join(h.directory, 'paper.pdf'), sha256: hash('paper'), byte_length: 5 };
+  const supplement = { ...original, id: 'supplement', path: join(h.directory, 'supplement.pdf') };
+  await writeFile(original.path, 'paper');
+  await writeFile(supplement.path, 'paper');
+  const sourceRef = page => ({ source_id: 'paper', locator: { kind: 'pdf-page', page } });
+  const refs = [sourceRef(1), sourceRef(8), sourceRef(9), sourceRef(14)];
+  const sources = [original, supplement];
+  const cases = [
+    ['results', { task: { source_root: 'enrichment/results' }, payload: { original_sources: sources,
+      original_page_results_repair: { scope: [
+        { source_ids: ['paper'], source_refs: [refs[0]] },
+        { source_ids: ['paper'], source_refs: [refs[1], refs[3]] },
+        { source_ids: ['paper'], source_refs: [refs[2], refs[3]] },
+      ] } } }, [1, 8, 9, 14]],
+    ['independent-verifier', { payload: { review_scope: 'local', sources, review_source_refs: refs } }, [1, 8, 9, 14]],
+    ['english-writer', { payload: { sources, review_source_refs: refs } }, []],
+  ];
+  for (const [role, settings, pages] of cases) {
+    const task = await h.create(role, 'scope-' + role, settings);
+    const child = await h.prompt(task, 'ses_scope_' + role);
+    const tool = (operation, args = {}) => h.roles.operate({ binding: child, operation, args, context: h.context(child.sessionID, operation) });
+    assert.deepEqual(JSON.parse((await tool('describe-assignment')).content).sources, pages.length ? [{ id: 'paper', pages }] : []);
+    for (const page of pages) assert.equal((await validateRoleSource(child.scope, 'paper', { page })).path, original.path);
+    await assert.rejects(tool('read-page', { source: 'paper', page: 2 }), /APA_ROLE_SOURCE_DENIED/);
+    await assert.rejects(tool('read-page', { source: 'supplement', page: 8 }), /APA_ROLE_SOURCE_DENIED/);
+    await assert.rejects(validateRoleSource(child.scope, 'paper'), /APA_ROLE_SOURCE_DENIED/);
+    assert.equal(await h.roles.authorize({ binding: child,
+      event: { ...h.context(child.sessionID, 'read'), tool: 'read', input: { path: original.path } } }), false);
+  }
+});
+
 test('recovers the original native result from host history and accepts only once', async t => {
   const h = await harness(t);
   const task = await h.create('evidence', 'recover');
@@ -112,15 +187,210 @@ test('recovers the original native result from host history and accepts only onc
   const admitted = h.store.get(h.parentID).roleDispatches[0].admittedAt;
   h.sessions.set(childID, { ...h.sessions.get(childID), outcome: 'succeeded', time: { busy: admitted, idle: admitted + 1 } });
   const restarted = h.setup();
-  const collect = () => restarted.operate({ binding: h.store.get(h.parentID), operation: 'collect' });
+  const collect = args => restarted.operate({ binding: h.store.get(h.parentID), operation: 'collect', args });
   assert.equal(JSON.parse((await collect()).content)[0].status, 'accepted');
   assert.equal((await collect()).content, '[]');
+  assert.deepEqual(JSON.parse((await collect({ action_id: task.action.action_id })).content),
+    [{ action_id: task.action.action_id, status: 'accepted' }]);
   assert.deepEqual(h.events.map(row => row.event.kind), ['host_observation', 'result']);
   assert.deepEqual(JSON.parse(h.events[0].evidence.rawResult), raw);
   assert.deepEqual(h.events[0].event.observation, h.events[1].event.observation);
   assert.equal(h.events[0].event.observation.agent_id, childID);
   assert.equal(h.store.get(h.parentID).roleDispatches.length, 1);
   assert.equal(await restarted.authorize({ binding: h.store.get(childID), event: { ...h.context(childID, 'later'), tool: 'read', input: { path: task.instruction } } }), false);
+});
+
+for (const scenario of [
+  { name: 'an archived rejected Editor result', role: 'reading-editor', expected: 'rejected',
+    code: 'READING_FIRST_REPAIR_SCOPE_EXCEEDED', result: receipt => ({
+      status: 'completed_with_limits', receipt, rejection: { reason: 'READING_FIRST_REPAIR_SCOPE_EXCEEDED', receipt,
+        fields: ['argument.stage_map'] },
+    }), fields: ['argument.stage_map'] },
+  { name: 'a host observation with no result', role: 'reading-editor', expected: 'reconcile',
+    code: 'APA_ROLE_RESULT_UNCONFIRMED', result: () => ({ status: 'observed' }) },
+  { name: 'a receipt belonging to another artifact', role: 'reading-editor', expected: 'reconcile',
+    code: 'APA_ROLE_RESULT_UNCONFIRMED', result: receipt => ({ receipt: { ...receipt, artifact_id: 'other' } }) },
+  { name: 'an accepted review with limited overall completion', role: 'independent-verifier', expected: 'accepted',
+    result: receipt => ({ status: 'completed_with_limits', receipt }) },
+]) test(`collect reports ${scenario.name} as ${scenario.expected}`, async t => {
+  const h = await harness(t, { resultFor: (runId, task) => scenario.result(acceptedReceipt(runId, task)) });
+  const task = await h.create(scenario.role, 'collect-outcome');
+  const childID = 'ses_collect';
+  await h.prompt(task, childID);
+  await h.roles.after({ binding: h.store.get(h.parentID), event: { ...task.event, status: 'completed', result: h.returnValue(childID) } });
+  await writeFile(task.output, '{}');
+  const admitted = h.store.get(h.parentID).roleDispatches[0].admittedAt;
+  h.sessions.set(childID, { ...h.sessions.get(childID), outcome: 'succeeded', time: { busy: admitted, idle: admitted + 1 } });
+  const collect = args => h.roles.operate({ binding: h.store.get(h.parentID), operation: 'collect', args });
+  const observed = JSON.parse((await collect()).content)[0];
+  assert.equal(observed.action_id, task.action.action_id);
+  assert.equal(observed.status, scenario.expected);
+  assert.equal(observed.code, scenario.code);
+  assert.deepEqual(observed.fields, scenario.fields);
+  const [record] = h.store.get(h.parentID).roleDispatches;
+  assert.equal(record.accepted === true, scenario.expected === 'accepted');
+  assert.equal(record.rejected === true, scenario.expected === 'rejected');
+  if (scenario.expected === 'rejected') {
+    assert.equal((await collect()).content, '[]');
+    assert.equal(JSON.parse((await collect({ action_id: task.action.action_id })).content)[0].code, scenario.code);
+  }
+});
+
+for (const { role, name, code, recovery, expected } of [
+  { role: 'english-writer', name: 'en-r2', code: 'READING_FIRST_REPAIR_SCOPE_EXCEEDED',
+    recovery: { writer_revision: true },
+    expected: { fields: ['sections[design].paragraphs[0]', 'placements.visuals[fig-one]'] } },
+  { role: 'reading-editor', name: 'presentation', code: 'READING_FIRST_EDITOR_METHOD_INVALID',
+    recovery: {}, expected: { validation: { field: 'languages.en.methods[0].id', reason: 'Use a stable ID starting with a lowercase letter.' } } },
+]) test(`collect preserves a recoverable ${role} rejection and resumes the original assignment`, async t => {
+  let corrected = false;
+  const h = await harness(t, { resultFor: (runId, assignment) => {
+    if (corrected) return { receipt: acceptedReceipt(runId, assignment) };
+    throw Object.assign(new Error(code), { code, details: { recovery: { action: 'continuation-intent',
+      action_id: 'action-' + name, code, ...recovery, ...expected } } });
+  } });
+  const task = await h.create(role, name);
+  const childID = 'ses_original';
+  const main = () => h.store.get(h.parentID);
+  await h.prompt(task, childID);
+  await writeFile(task.output, '{"revised":false}');
+  const finish = async (roles, action, event) => {
+    await roles.after({ binding: main(), event: { ...event, status: 'completed', result: h.returnValue(childID) } });
+    const { admittedAt } = main().roleDispatches.find(row => row.action.action_id === action.action_id);
+    h.sessions.set(childID, { ...h.sessions.get(childID), outcome: 'succeeded', time: { busy: admittedAt, idle: admittedAt + 1 } });
+  };
+  await finish(h.roles, task.action, task.event);
+  const operate = async (roles, operation, args = {}) => JSON.parse((await roles.operate({ binding: main(), operation, args })).content);
+  const [rejected] = await operate(h.roles, 'collect', { action_id: task.action.action_id });
+  assert.deepEqual(rejected, { action_id: task.action.action_id, status: 'rejected', code, ...expected,
+    resumable: true, original_action_id: task.action.action_id });
+  const restarted = h.setup();
+  assert.deepEqual(await operate(restarted, 'collect', { action_id: task.action.action_id }), [rejected]);
+  await operate(restarted, 'resume-role', { action_id: rejected.original_action_id });
+  const intent = h.events.at(-1).event;
+  assert.equal(intent.kind, 'continuation-intent');
+  assert.equal(intent.action_id, task.action.action_id);
+  const action = { ...task.action, kind: 'continuation', original_action_id: intent.action_id,
+    action_id: 'action-retry', execution_id: intent.execution_id, host_handle: childID,
+    arguments: { ...task.action.arguments, sessionID: childID, prompt: intent.message } };
+  h.descriptors.set(action.action_id, { ...h.descriptors.get(task.action.action_id), action,
+    continuation: { kind:'continuation', task_id:name, execution_id:action.execution_id, action_id:action.action_id, handle:childID } });
+  h.store.set(h.parentID, { ...main(), pendingAction: action });
+  const event = { ...h.context(h.parentID, 'role-retry'), tool: 'subagent', input: action.arguments };
+  await restarted.before({ binding: main(), event });
+  const child = await restarted.onPrompt({ session: h.sessions.get(childID), parentBinding: main(),
+    event: { messageID: event.messageID, prompt: { text: action.arguments.prompt } } });
+  assert.equal(child.scope.nativePath, task.output);
+  await writeFile(task.output, '{"revised":true}');
+  await finish(restarted, action, event);
+  corrected = true;
+  assert.deepEqual(await operate(restarted, 'collect', { action_id: task.action.action_id }), [{ action_id: action.action_id, status: 'accepted' }]);
+  assert.deepEqual(h.events.map(row => row.event.kind), ['host_observation', 'result', 'continuation-intent', 'continuation-receipt', 'result']);
+  assert.equal(h.events.at(-2).event.observation.agent_id, childID);
+  assert.equal(h.events.at(-1).event.action_id, task.action.action_id);
+});
+
+for (const legacyAccepted of [false, true]) test(`a rejected Editor uses its original handle and scoped output ${legacyAccepted ? 'after a legacy false success' : 'after a reported rejection'}`, async t => {
+  const h = await harness(t, {
+    resultFor: (runId, task) => ({ status: 'completed_with_limits', receipt: acceptedReceipt(runId, task),
+      rejection: { reason: 'READING_FIRST_REPAIR_SCOPE_EXCEEDED' } }),
+    editorRepairFor: (binding, event) => {
+      assert.equal(event.settled, true);
+      if (event.execution_id === 'retry-1') {
+        if (legacyAccepted) {
+          assert.equal(event.host_outcome, undefined);
+          return { status: 'rejected', code: 'READING_SESSION_EDITOR_RETRY_OUTPUT_MISSING' };
+        }
+        assert.equal(event.host_outcome, 'incomplete');
+        return { status: 'rejected', code: 'READING_FIRST_REPAIR_SCOPE_EXCEEDED', fields: ['argument.stage_map'],
+        scope_fields: ['argument.stage_map'], validation: [{ code: 'READING_FIRST_EDITOR_ARGUMENT_TEXT_INVALID',
+          field: 'argument.question.text', language: 'en', actual_length: 241, max_length: 240 }] };
+      }
+      assert.equal(event.host_outcome, undefined);
+      const { assignment } = h.descriptors.get('action-presentation-r2');
+      return { status: 'pending_review', receipt: acceptedReceipt(binding.runId, {
+        ...assignment, artifact_path: 'reading/presentation-r2-retry-2.json', artifact_id: 'reading-presentation-r2-retry-2',
+      }) };
+    },
+  });
+  const task = await h.create('reading-editor', 'presentation-r2', { runId: 'editor-scoped-retry' });
+  const childID = 'ses_editor';
+  const main = () => h.store.get(h.parentID);
+  const collect = () => h.roles.operate({ binding: main(), operation: 'collect' });
+  const finish = async (action, event) => {
+    await h.roles.after({ binding: main(), event: { ...event, status: 'completed', result: h.returnValue(childID) } });
+    const admitted = main().roleDispatches.find(row => row.action.action_id === action.action_id).admittedAt;
+    h.sessions.set(childID, { ...h.sessions.get(childID), outcome: 'succeeded', time: { busy: admitted, idle: admitted + 1 } });
+  };
+  await h.prompt(task, childID);
+  await writeFile(task.output, '{"first":true}');
+  await finish(task.action, task.event);
+  assert.equal(JSON.parse((await collect()).content)[0].status, 'rejected');
+  if (legacyAccepted) {
+    // Older packages incorrectly marked the original action accepted even with an explicit rejection receipt.
+    const { rejected, collectionRejection, ...record } = main().roleDispatches[0];
+    h.store.set(h.parentID, { ...main(), roleDispatches: [{ ...record, accepted: true }] });
+  }
+  const descriptor = h.descriptors.get(task.action.action_id);
+  const bridge = createBridge({ directory: h.directory });
+  const invoke = (operation, args) => bridge.invoke({ operation, args, binding: main(), host: { sessionID: h.parentID } });
+  for (const index of [1, 2]) {
+    const output = `native/presentation-r2-retry-${index}.json`;
+    const action = { ...task.action, kind: 'continuation', original_action_id: task.action.action_id,
+      action_id: 'action-editor-retry-' + index, execution_id: 'retry-' + index, host_handle: childID, editor_repair_output: output,
+      arguments: { ...task.action.arguments, sessionID: childID,
+        prompt: 'Write the scoped Editor resubmission to ' + output + '\n' + '请核对字段🔬。'.repeat(600) } };
+    h.descriptors.set(action.action_id, { ...descriptor, action, continuation: {
+      kind: 'continuation', task_id: 'presentation-r2', execution_id: action.execution_id, action_id: action.action_id, handle: childID,
+      context: { editor_repair_output: output },
+    } });
+    h.store.set(h.parentID, { ...main(), activationConfirmed: true, runRoot: descriptor.runRoot, pendingAction: action });
+    const short = await invoke('next');
+    assert.equal(short.host_handle, childID);
+    const { operation, ...reference } = short.action_arguments;
+    let json = '', offset = 0;
+    do {
+      const page = await invoke(operation, { ...reference, offset });
+      json += page.json_chunk;
+      offset = page.next_offset;
+    } while (offset !== undefined);
+    const event = { ...h.context(h.parentID, action.execution_id), tool: 'subagent', input: JSON.parse(json) };
+    await assert.rejects(h.roles.before({ binding: main(), event: { ...event, input: { ...event.input, sessionID: 'ses_other' } } }),
+      /APA_ROLE_ACTION_DENIED/);
+    await h.roles.before({ binding: main(), event });
+    await assert.rejects(h.roles.before({ binding: main(), event }), /APA_ROLE_ACTION_ALREADY_ISSUED/);
+    const child = await h.roles.onPrompt({ session: h.sessions.get(childID), parentBinding: main(),
+      event: { messageID: event.messageID, prompt: { text: action.arguments.prompt } } });
+    const report = await h.roles.operate({ binding: child, operation: 'describe-assignment', args: {}, context: h.context(childID, 'describe') });
+    const description = JSON.parse(report.content);
+    assert.deepEqual(description.writable_paths, [join(descriptor.runRoot, output)]);
+    assert.ok(description.readable_paths.includes(task.output));
+    const submit = path => h.roles.operate({ binding: child, operation: 'write-output',
+      args: { path, content: '{"retry":' + index + '}' }, context: h.context(childID, 'write') });
+    await assert.rejects(submit(task.output), /APA_ROLE_PATH_DENIED/);
+    if (!legacyAccepted || index !== 1) await submit(description.output_path);
+    const { admittedAt } = main().roleDispatches.find(row => row.action.action_id === action.action_id);
+    h.sessions.set(childID, { ...h.sessions.get(childID), outcome: undefined, time: { busy: admittedAt, idle: admittedAt - 1 } });
+    await h.roles.after({ binding: main(), event: { ...event, status: 'completed', result: h.returnValue(childID) } });
+    assert.equal(JSON.parse((await collect()).content)[0].status, 'running');
+    await finish(action, event);
+    if (index === 1 && !legacyAccepted) h.sessions.set(childID, { ...h.sessions.get(childID), outcome: 'cancelled' });
+    const [outcome] = JSON.parse((await collect()).content);
+    if (index === 2) {
+      assert.deepEqual(outcome, { action_id: action.action_id, status: 'accepted' });
+    } else if (legacyAccepted) {
+      assert.deepEqual(outcome, { action_id: action.action_id, status: 'rejected', code: 'READING_SESSION_EDITOR_RETRY_OUTPUT_MISSING' });
+    } else {
+      assert.deepEqual(outcome, { action_id: action.action_id, status: 'rejected', code: 'READING_FIRST_REPAIR_SCOPE_EXCEEDED', outcome: 'cancelled',
+        fields: ['argument.stage_map'], scope_fields: ['argument.stage_map'], validation: [{ code: 'READING_FIRST_EDITOR_ARGUMENT_TEXT_INVALID',
+          field: 'argument.question.text', language: 'en', actual_length: 241, max_length: 240 }],
+      });
+    }
+  }
+  assert.equal(await readFile(task.output, 'utf8'), '{"first":true}');
+  assert.deepEqual(h.events.map(row => row.event.kind), ['host_observation', 'result', 'continuation-receipt',
+    'accept-editor-repair', 'continuation-receipt', 'accept-editor-repair']);
+  for (const row of h.events.filter(row => row.event.kind === 'continuation-receipt')) assert.equal(row.event.observation.agent_id, childID);
 });
 
 test('a junction or symbolic link cannot redirect an owned native output', async t => {
@@ -150,6 +420,45 @@ test('role-owned read and write work independently of the host file tool list', 
   assert.equal(await readFile(first.output, 'utf8'), '{"owner":"input"}');
 });
 
+test('Writer reads the frozen repair scope and submits section changes without retyping the accepted view', async t => {
+  const h = await harness(t);
+  const prior = { language: 'en', sections: [
+    { id: 'result', heading: 'Findings', paragraphs: ['Reported value.'] },
+    { id: 'limits', heading: 'Limits', paragraphs: ['Keep this exact wording.'] },
+  ], placements: { visuals: [{ id: 'fig1', section_id: 'result', after_paragraph: 0 }] } };
+  const issue = (language, section_id) => ({
+    severity: 'material', affected_languages: [language], detail: 'Check the reported value.',
+    repair_scope: { status: 'located', section_ids: [section_id], knowledge_ids: [], visual_ids: [], editor_fields: [] },
+  });
+  const task = await h.create('english-writer', 'en-r2', { payload: {
+    language: 'en', handoff: { presentation: {} }, prior_view: prior, issues: [issue('en', 'result'), issue('zh-CN', 'limits')],
+    writer_repair_scope: { profile: 'reading-writer-repair-1.0', enrichment_gap_ids: ['figure-value'] },
+    enrichment_context: { resolutions: [{ gap_id: 'figure-value', target_sections: ['result'], explanation: 'The original figure reports the corrected value.' }] },
+  } });
+  const binding = await h.prompt(task, 'ses_writer');
+  const invoke = (operation, args) => h.roles.operate({ binding, operation, args, context: h.context(binding.sessionID, operation) });
+  const { writer_revision: repair, instructions } = JSON.parse((await invoke('describe-assignment')).content);
+  assert.match(instructions, /submit-output/);
+  assert.equal(await h.roles.childInstructions(binding, fakeAgent), instructions);
+  assert.deepEqual(repair.issues.map(row => row.repair_scope.section_ids), [['result']]);
+  assert.equal(repair.enrichment_resolutions[0].gap_id, 'figure-value');
+  const excerpt = await invoke('read-assignment', { section_id: 'result' });
+  assert.deepEqual(JSON.parse(JSON.parse(excerpt.content).text), prior.sections[0]);
+  await assert.rejects(invoke('read-assignment', { section_id: 'limits' }), /APA_ROLE_WRITER_SECTION_DENIED/);
+  const allowed = { section_id: 'result', paragraphs: ['Corrected value.'], gap_ids: ['figure-value'] };
+  const denied = { section_id: 'limits', paragraphs: ['I should remain unchanged.'] };
+  const invalid = await invoke('submit-output', { section_updates: [allowed, denied] });
+  assert.equal(JSON.parse(invalid.content).code, 'READING_FIRST_REPAIR_SCOPE_EXCEEDED');
+  await assert.rejects(readFile(task.output, 'utf8'), { code: 'ENOENT' });
+  const valid = await invoke('submit-output', { section_updates: [allowed] });
+  assert.equal(JSON.parse(valid.content).status, 'ready-for-collection');
+  assert.deepEqual(JSON.parse(await readFile(task.output, 'utf8')), { ...prior, sections: [
+    { ...prior.sections[0], paragraphs: allowed.paragraphs }, prior.sections[1],
+  ], enrichment_consumption: [{ gap_id: 'figure-value', section_heading: 'Findings' }] });
+  await writeFile(task.instruction, 'Changed after assignment');
+  await assert.rejects(invoke('read-assignment', { section_id: 'result' }), /APA_ROLE_INSTRUCTION_CHANGED/);
+});
+
 test('Translation can update the frozen checkpoint but cannot write it directly', async t => {
   let prepareTranslationInputs;
   try {
@@ -162,19 +471,213 @@ test('Translation can update the frozen checkpoint but cannot write it directly'
   const task = { task_id: 'translate', native_path: 'native/translate.json', source_view_path: 'translation/source.json',
     translation_context_path: 'translation/context.json', progress_path: 'translation/progress.json' };
   const runRoot = join(h.directory, 'run-a');
-  const sourceView = { sections: [{ id: 'main', heading: 'Main', paragraphs: ['Original.'] }], knowledge_content: [] };
+  const sourceView = { sections: [{ id: 'main', heading: 'Main', paragraphs: ['Original [method](apa-knowledge:k1).'] }],
+    knowledge_content: [{ id: 'k1', paragraphs: ['Method.'], application_section_ids: ['main'] }] };
   const { instructionPayload } = prepareTranslationInputs({ artifactRoot: runRoot, task, runId: 'run-a', instructionProfile: 'configured-reading-2.4',
     payload: { source_view: sourceView, language: 'zh-CN' } });
   const dispatch = await h.create('translation', 'translate', { payload: instructionPayload, task });
   const binding = await h.prompt(dispatch, 'ses_translator');
   const tool = (operation, args) => h.roles.operate({ binding, operation, args, context: h.context(binding.sessionID, operation) });
+  const { instructions } = JSON.parse((await tool('describe-assignment')).content);
+  assert.match(instructions, /translation-checkpoint/);
+  assert.doesNotMatch(instructions, /submit-output|restore-translation/);
   const progress = join(runRoot, task.progress_path);
   await assert.rejects(tool('write-output', { path: progress, content: '{}' }), /APA_ROLE_PATH_DENIED/);
-  await tool('write-output', { path: dispatch.output, content: JSON.stringify({ sections: [{ id: 'main', heading: '正文', paragraphs: ['译稿。'] }], knowledge_content: [] }) });
+  const draft = { sections: [{ id: 'main', heading: '正文', paragraphs: ['译稿。'] }], knowledge_content: [] };
+  await tool('write-output', { path: dispatch.output, content: JSON.stringify(draft) });
+  const originalProgress = await readFile(progress);
+  await assert.rejects(tool('translation-checkpoint'), /main.*apa-knowledge:k1/);
+  assert.deepEqual(await readFile(progress), originalProgress);
+  draft.sections[0].paragraphs = ['[方法](apa-knowledge:k1) 的译稿。'];
+  await tool('write-output', { path: dispatch.output, content: JSON.stringify(draft) });
   const checkpoint = JSON.parse((await tool('translation-checkpoint')).content);
   assert.deepEqual(checkpoint.remaining_sections, []);
   assert.ok(checkpoint.completed_sections.main);
   assert.equal(JSON.parse(await readFile(progress, 'utf8')).task_id, 'translate');
+});
+
+test('a rejected locked translation identifies only the conflicting fragment and retry operation', async t => {
+  const h = await harness(t);
+  const task = { task_id: 'translate', native_path: 'native/translate.json', source_view_path: 'translation/source.json',
+    translation_context_path: 'translation/context.json', progress_path: 'translation/progress.json' };
+  const runRoot = join(h.directory, 'run-a');
+  const sourceView = { sections: [
+    { id: 'limitations', heading: 'Limitations', paragraphs: ['Old fragment.'] },
+    { id: 'main', heading: 'Main', paragraphs: ['New fragment.'] },
+  ], knowledge_content: [] };
+  const limitations = { id: 'limitations', heading: '局限', paragraphs: ['既有文字。'] };
+  const prior = { sections: [{ ...sourceView.sections[0] }], knowledge_content: [] };
+  const previous = { source_view: prior, translation_view: { sections: [limitations], knowledge_content: [] },
+    source_receipt: { id: 'source' }, translation_receipt: { id: 'target' } };
+  const { prepareTranslationInputs } = await import(pathToFileURL(join(codeRoot, 'scripts/v3/reading-translation-progress.mjs')));
+  const { instructionPayload } = prepareTranslationInputs({ artifactRoot: runRoot, task, runId: 'run-a',
+    instructionProfile: 'configured-reading-2.4', payload: { source_view: sourceView, language: 'zh-CN' }, previous });
+  const dispatch = await h.create('translation', task.task_id, { payload: instructionPayload, task });
+  const binding = await h.prompt(dispatch, 'ses_translator');
+  const tool = (operation, args) => h.roles.operate({ binding, operation, args, context: h.context(binding.sessionID, operation) });
+  const main = { id: 'main', heading: '结果', paragraphs: ['新文字。'] };
+  const progressPath = join(runRoot, task.progress_path);
+  const before = await readFile(progressPath);
+  await writeFile(dispatch.output, JSON.stringify({ sections: [{ ...limitations, paragraphs: ['错误替换。'] }, main], knowledge_content: [] }));
+  assert.deepEqual(JSON.parse((await tool('translation-checkpoint')).content), {
+    status: 'rejected', code: 'READING_TRANSLATION_PROGRESS_RECONCILE',
+    locked_conflicts: { sections: ['limitations'] }, recovery: 'omit-locked-fragments-and-retry-checkpoint',
+  });
+  assert.deepEqual(await readFile(progressPath), before);
+  await writeFile(dispatch.output, JSON.stringify({ sections: [main], knowledge_content: [] }));
+  const completed = JSON.parse((await tool('translation-checkpoint')).content);
+  assert.deepEqual(completed.remaining_sections, []);
+  assert.ok(completed.completed_sections.limitations && completed.completed_sections.main);
+  await writeFile(dispatch.output, 'opaque fault');
+  await assert.rejects(tool('translation-checkpoint'), { code: 'APA_ROLE_RUNTIME_FAILED', message: 'APA_ROLE_RUNTIME_FAILED' });
+});
+
+test('only the original finalize-only child can wrap an existing word without altering locked translation text', async t => {
+  const h = await harness(t);
+  const runRoot = join(h.directory, 'run-a');
+  const task = { task_id: 'translate', native_path: 'native/translate.json', source_view_path: 'translation/source.json',
+    translation_context_path: 'translation/context.json', progress_path: 'translation/progress.json' };
+  const sourceSection = { id: 'main', heading: 'Source', paragraphs: ['The [method](apa-knowledge:k1) was applied.', 'Next.'] };
+  const sourceView = { sections: [sourceSection], knowledge_content: [{ id: 'k1', paragraphs: ['Method.'], application_section_ids: ['main'] }] };
+  const draft = { sections: [{ id: 'main', heading: '译文', paragraphs: ['使用了该方法。', '下一段。'] }],
+    knowledge_content: [{ id: 'k1', paragraphs: ['方法。'], application_section_ids: ['main'] }] };
+  const { prepareTranslationInputs } = await import(pathToFileURL(join(codeRoot, 'scripts/v3/reading-translation-progress.mjs')));
+  const { instructionPayload } = prepareTranslationInputs({ artifactRoot: runRoot, task, runId: 'run-a',
+    instructionProfile: 'configured-reading-2.4', payload: { source_view: sourceView, language: 'zh-CN' } });
+  const fixture = await h.create('translation', task.task_id, { payload: instructionPayload, task });
+  const childID = 'ses_translation';
+  let binding = await h.prompt(fixture, childID);
+  const tool = (operation, args = {}) => h.roles.operate({ binding, operation, args, context: h.context(childID, operation) });
+  await assert.rejects(tool('restore-translation-link', { content: '方法' }), /APA_ROLE_OPERATION_DENIED/);
+  await h.roles.after({ binding: h.store.get(h.parentID), event: { ...fixture.event, status: 'completed', result: h.returnValue(childID) } });
+  const fingerprint = value => 'sha256:' + hash(JSON.stringify(value));
+  const progress = { profile: 'reading-translation-progress-1.1', run_id: 'run-a', task_id: task.task_id,
+    source_fingerprint: fingerprint(sourceView),
+    completed_sections: { main: { source_fingerprint: fingerprint(sourceSection), translation_fingerprint: fingerprint(draft.sections[0]) } },
+    completed_knowledge: { k1: { source_fingerprint: fingerprint(sourceView.knowledge_content[0]), translation_fingerprint: fingerprint(draft.knowledge_content[0]) } } };
+  const progressPath = join(runRoot, task.progress_path);
+  const progressBytes = JSON.stringify(progress);
+  const draftBytes = JSON.stringify(draft);
+  await writeFile(fixture.output, draftBytes);
+  await writeFile(progressPath, progressBytes);
+
+  const action = { ...fixture.action, kind: 'continuation', original_action_id: fixture.action.action_id, action_id: 'finalize-translation',
+    host_handle: childID, execution_id: 'finalize', arguments: { ...fixture.action.arguments, prompt: 'Restore the original link.', sessionID: childID } };
+  const parent = { ...h.store.get(h.parentID), pendingAction: action };
+  const final_rejection = { code: 'RF_OBSIDIAN_KNOWLEDGE_APPLICATION_INVALID', knowledge_id: 'k1', section_id: 'main', paragraph_index: 0 };
+  h.store.set(h.parentID, parent);
+  h.descriptors.set(action.action_id, { ...h.descriptors.get(fixture.action.action_id), action, continuation: {
+    kind: 'continuation', task_id: task.task_id, execution_id: action.execution_id, action_id: action.action_id, handle: childID,
+    context: { translation_decision: { finalize_only: true, final_rejection }, translation_progress: { progress_fingerprint: fingerprint(progress) } },
+  } });
+  await h.roles.before({ binding: parent, event: { ...h.context(h.parentID, 'finalize'), tool: 'subagent', input: action.arguments } });
+  binding = await h.roles.onPrompt({ session: h.sessions.get(childID), parentBinding: parent,
+    event: { messageID: 'msg_finalize', prompt: { text: action.arguments.prompt } } });
+  assert.match(JSON.parse((await tool('describe-assignment')).content).translation_link_repair.instructions, /restore-translation-link/);
+  await assert.rejects(tool('write-output', { path: fixture.output, content: '{}' }), /APA_ROLE_TRANSLATION_FINALIZE_SCOPE/);
+  await assert.rejects(tool('translation-checkpoint'), /APA_ROLE_TRANSLATION_FINALIZE_SCOPE/);
+  assert.equal(await h.roles.authorize({ binding, event: { ...h.context(childID, 'native-write'),
+    tool: 'write', input: { path: fixture.output } } }), false);
+  await assert.rejects(tool('restore-translation-link', { content: '未出现的文字' }), /APA_ROLE_TRANSLATION_LINK_LABEL_INVALID/);
+  await writeFile(fixture.output, draftBytes.replace('下一段。', '改动。'));
+  await assert.rejects(tool('restore-translation-link', { content: '方法' }), /APA_ROLE_TRANSLATION_PROGRESS_CONFLICT/);
+  await writeFile(fixture.output, draftBytes);
+  await writeFile(progressPath, JSON.stringify({ ...progress, completed_knowledge: {} }));
+  await assert.rejects(tool('restore-translation-link', { content: '方法' }), /APA_ROLE_TRANSLATION_PROGRESS_CONFLICT/);
+  assert.equal(await readFile(fixture.output, 'utf8'), draftBytes);
+  await writeFile(progressPath, progressBytes);
+  assert.equal(JSON.parse((await tool('restore-translation-link', { content: '方法' })).content).status, 'updated');
+  assert.equal(JSON.parse((await tool('restore-translation-link', { content: '方法' })).content).status, 'unchanged');
+  assert.equal(await readFile(progressPath, 'utf8'), progressBytes);
+  draft.sections[0].paragraphs[0] = '使用了该[方法](apa-knowledge:k1)。';
+  assert.deepEqual(JSON.parse(await readFile(fixture.output)), draft);
+});
+
+test('translation collect routes the original handle to a metadata-only repair and keeps protected fields', async t => {
+  const code = 'READING_FIRST_ENRICHMENT_CONSUMPTION_REQUIRED';
+  const gap_ids = ['axis'];
+  const enrichment_consumption = [{ gap_id: 'axis', section_heading: '结果' }];
+  const final_rejection = { code, gap_ids, enrichment_consumption, unknown_gap_ids: ['out-of-scope'] };
+  const h = await harness(t, { resultFor(runId, task) {
+    if (h.events.filter(({ event }) => event.kind === 'result').length > 1) return acceptedReceipt(runId, task);
+    throw Object.assign(new Error(code), { code, details: { recovery: { action: 'continuation-intent',
+      action_id: 'action-translate', ...final_rejection, native_fields_fingerprint: 'private' } } });
+  } });
+  const task = { task_id: 'translate', native_path: 'native/translate.json', source_view_path: 'translation/source.json',
+    translation_context_path: 'translation/context.json', progress_path: 'translation/progress.json' };
+  const runRoot = join(h.directory, 'run-a');
+  const sourceView = { sections: [{ id: 'main', heading: 'Main', paragraphs: ['Unchanged.'] }], knowledge_content: [] };
+  const draft = { sections: [{ id: 'main', heading: '结果', paragraphs: ['译文保留。'] }], knowledge_content: [],
+    enrichment_consumption: [{ gap_id: 'axis', section_heading: '错投' }, { gap_id: 'out-of-scope', section_heading: '结果' },
+      { gap_id: 'older', section_heading: '结果', metadata: 'preserve' }] };
+  const { prepareTranslationInputs, writeTranslationProgress } = await import(pathToFileURL(join(codeRoot, 'scripts/v3/reading-translation-progress.mjs')));
+  const { fingerprintV3Json } = await import(pathToFileURL(join(codeRoot, 'scripts/v3/semantic-package-validator.mjs')));
+  const { instructionPayload } = prepareTranslationInputs({ artifactRoot: runRoot, task, runId: 'run-a',
+    instructionProfile: 'configured-reading-2.4', payload: { source_view: sourceView, language: 'zh-CN' } });
+  const dispatch = await h.create('translation', task.task_id, { payload: instructionPayload, task });
+  const childID = 'ses_translation';
+  let binding = await h.prompt(dispatch, childID);
+  let roles = h.roles;
+  const tool = (operation, args = {}) => roles.operate({ binding, operation, args, context: h.context(childID, operation) });
+  const collect = async action_id => JSON.parse((await roles.operate({ binding: h.store.get(h.parentID), operation: 'collect', args: { action_id },
+    context: h.context(h.parentID, 'collect') })).content)[0];
+  await assert.rejects(tool('restore-translation-enrichment', { content: '[]' }), /APA_ROLE_OPERATION_DENIED/);
+  await writeFile(dispatch.output, JSON.stringify(draft));
+  const progress = writeTranslationProgress({ artifactRoot: runRoot, task, runId: 'run-a', sourceView, nativeOutput: draft });
+  const progressPath = join(runRoot, task.progress_path);
+  const progressBytes = await readFile(progressPath);
+  const { enrichment_consumption: previousConsumption, ...protectedDraft } = draft;
+  final_rejection.native_fields_fingerprint = fingerprintV3Json(protectedDraft);
+  await h.roles.after({ binding: h.store.get(h.parentID), event: { ...dispatch.event, status: 'completed', result: h.returnValue(childID) } });
+  h.sessions.set(childID, { ...h.sessions.get(childID), time: { idle: Date.now() + 1000 }, outcome: 'succeeded' });
+  const collected = await collect(dispatch.action.action_id);
+  assert.equal(collected.code, code);
+  assert.equal(collected.original_action_id, dispatch.action.action_id);
+  assert.equal(collected.next_operation, 'resume-role');
+  assert.deepEqual(collected.enrichment_consumption, enrichment_consumption);
+  assert.deepEqual(collected.unknown_gap_ids, ['out-of-scope']);
+  assert.equal(collected.native_fields_fingerprint, undefined);
+
+  const action = { ...dispatch.action, kind: 'continuation', original_action_id: dispatch.action.action_id, action_id: 'finalize-translation',
+    host_handle: childID, execution_id: 'finalize', arguments: { ...dispatch.action.arguments, prompt: 'Restore the metadata.', sessionID: childID } };
+  const parent = { ...h.store.get(h.parentID), pendingAction: action };
+  h.store.set(h.parentID, parent);
+  h.descriptors.set(action.action_id, { ...h.descriptors.get(dispatch.action.action_id), action, continuation: {
+    kind: 'continuation', task_id: task.task_id, execution_id: action.execution_id, action_id: action.action_id, handle: childID,
+    context: { translation_decision: { finalize_only: true, final_rejection }, translation_progress: progress },
+  } });
+  const event = { ...h.context(h.parentID, 'finalize'), tool: 'subagent', input: action.arguments };
+  await h.roles.before({ binding: parent, event });
+  const { translationFinalization, translationInput, ...originalScope } = binding.scope;
+  binding = await h.roles.onPrompt({ session: h.sessions.get(childID), parentBinding: parent,
+    event: { messageID: 'msg_finalize', prompt: { text: action.arguments.prompt } } });
+  // Restart with a legacy cached scope for the current continuation.
+  binding = { ...binding, scope: originalScope };
+  h.store.set(childID, binding);
+  const staleParent = h.store.get(h.parentID);
+  staleParent.roleDispatches.at(-1).scope = originalScope;
+  roles = h.setup();
+  const description = JSON.parse((await tool('describe-assignment')).content);
+  assert.deepEqual(description.writable_paths, []);
+  assert.deepEqual(description.translation_enrichment_repair.enrichment_consumption, enrichment_consumption);
+  assert.match(description.instructions, /restore-translation-enrichment/);
+  assert.equal(await roles.childInstructions(binding, fakeAgent), description.instructions);
+  await assert.rejects(tool('restore-translation-link', { content: '译文' }), /APA_ROLE_OPERATION_DENIED/);
+  await assert.rejects(tool('translation-checkpoint'), /APA_ROLE_TRANSLATION_FINALIZE_SCOPE/);
+  await assert.rejects(tool('restore-translation-enrichment', { content: JSON.stringify([{ gap_id: 'axis', section_heading: '错投' }]) }),
+    /APA_ROLE_TRANSLATION_ENRICHMENT_INVALID/);
+  await writeFile(dispatch.output, JSON.stringify({ ...draft, unrelated: 'tampered' }));
+  await assert.rejects(tool('restore-translation-enrichment', { content: JSON.stringify(enrichment_consumption) }),
+    /APA_ROLE_TRANSLATION_PROGRESS_CONFLICT/);
+  await writeFile(dispatch.output, JSON.stringify(draft));
+  assert.equal(JSON.parse((await tool('restore-translation-enrichment', { content: JSON.stringify(enrichment_consumption) })).content).status, 'updated');
+  assert.deepEqual(JSON.parse(await readFile(dispatch.output)), { ...protectedDraft, enrichment_consumption: [
+    ...enrichment_consumption, previousConsumption[2],
+  ] });
+  assert.deepEqual(await readFile(progressPath), progressBytes);
+  await h.roles.after({ binding: h.store.get(h.parentID), event: { ...event, status: 'completed', result: h.returnValue(childID) } });
+  assert.deepEqual(await collect(action.action_id), { action_id: action.action_id, status: 'accepted' });
+  assert.equal(h.events.filter(({ event }) => event.kind === 'result').length, 2);
 });
 
 test('Results sees the actual PDF page and renders a frozen resource only into its task tree', async t => {
@@ -195,17 +698,137 @@ test('Results sees the actual PDF page and renders a frozen resource only into i
   await mkdir(resultRoot, { recursive: true });
   const source = { id: 'figure', path: pdf, sha256: hash(bytes), byte_length: bytes.length };
   const task = await h.create('results', 'crop', { python, payload: { sources: [source], results_resources: { python,
-    resources_root: resultRoot, native_manifest_path: join(runRoot, 'native', 'results-resources.json') } } });
+    resources_root: resultRoot, figures_dir: 'Figures/run-a/', owned_manifest_path: join(runRoot, 'owned', 'resources.json'),
+    native_manifest_path: join(runRoot, 'native', 'results-resources.json') } } });
   const binding = await h.prompt(task, 'ses_result');
   const tool = (operation, args) => h.roles.operate({ binding, operation, args, context: h.context(binding.sessionID, operation) });
   const page = await tool('read-page', { source: source.id, page: 1 });
   assert.match(page.content[0].text, /BARS-27/);
   assert.match(page.content[1].uri, /^data:image\/png;base64,iVBOR/);
   const region = { path: '图板 A.png', id: 'a', page: 1, bbox: [54, 90, 103, 140] };
+  await assert.rejects(tool('render-regions', { source: source.id, page: 1, regions: [{ id: 'a', filename: region.path, rect: region.bbox }] }), /APA_ROLE_REGION_INVALID.*path.*page.*bbox/);
   const crop = JSON.parse((await tool('render-regions', { source: source.id, regions: [region] })).content);
   const image = await readFile(join(resultRoot, region.path));
   assert.equal(crop[0].sha256, hash(image));
   assert.equal(crop[0].source_sha256, source.sha256);
+  const manifest = { version: 'reading-resources-1.0', resources: [crop[0].resource] };
+  const { validateReadingResources } = await import(pathToFileURL(join(codeRoot, 'scripts/v3/reading-resources.mjs')));
+  validateReadingResources({ manifest, resourcesRoot: resultRoot, sources: [{ ...source, sha256: 'sha256:' + source.sha256 }], figuresDir: 'Figures/run-a/' });
+  const manifestPath = join(runRoot, 'native', 'results-resources.json');
+  const written = JSON.parse((await tool('write-output', { path: manifestPath, content: JSON.stringify(manifest) })).content);
+  const manifestBytes = await readFile(manifestPath);
+  assert.deepEqual(written.resource_manifest, { path: join(runRoot, 'owned', 'resources.json'), resources_root: resultRoot,
+    sha256: 'sha256:' + hash(manifestBytes), byte_length: manifestBytes.length });
   await assert.rejects(tool('render-regions', { source: source.id, regions: [{ ...region, path: '../outside.png' }] }), /APA_ROLE_RESULTS_SCOPE/);
   await assert.rejects(tool('read-page', { source: 'other', page: 1 }), /APA_ROLE_SOURCE_DENIED/);
+
+  const verification = await h.create('independent-verifier', 'local-review', { python,
+    payload: { review_scope: 'local', sources: [{ ...source, page: 1 }] } });
+  const verifier = await h.prompt(verification, 'ses_verifier');
+  const verify = (operation, args) => h.roles.operate({ binding: verifier, operation, args, context: h.context(verifier.sessionID, operation) });
+  assert.match((await verify('read-page', { source: source.id, page: 1 })).content[0].text, /BARS-27/);
+  await assert.rejects(verify('read-page', { source: source.id, page: 2 }), /APA_ROLE_SOURCE_DENIED/);
+  await assert.rejects(verify('render-regions', { source: source.id, regions: [region] }), /APA_ROLE_RESULTS_SCOPE/);
+});
+
+test('Integrator completes only matched visual metadata from the fingerprinted Results manifest', async t => {
+  const h = await harness(t);
+  const root = join(h.directory, 'run-a');
+  const resource = { id: 'fig-a', path: 'Figures/run-a/a.png', source_id: 'paper', locator: { kind: 'pdf-page', page: 3 } };
+  const manifestPath = join(root, 'science/results-resources.json');
+  const bytes = JSON.stringify({ version: 'reading-resources-1.0', resources: [resource] });
+  await mkdir(dirname(manifestPath), { recursive: true });
+  await writeFile(manifestPath, bytes);
+  const ref = { path: manifestPath, resources_root: join(root, 'resources/results'), sha256: 'sha256:' + hash(bytes), byte_length: Buffer.byteLength(bytes) };
+  const task = await h.create('integration', 'combine', { payload: { results_resources: { resource_manifest: ref } } });
+  const child = await h.prompt(task, 'ses_combine');
+  // Existing OpenCode children have the previous version's persisted scope.
+  delete child.scope.integrationManifest;
+  const sync = () => h.roles.operate({ binding: child, operation: 'sync-visual-handoff', context: h.context(child.sessionID, 'sync') });
+  const draft = { visual_handoff: { resource_manifest: ref }, decisions: ['original'], presentation: { visuals: [{ id: resource.id, path: resource.path, caption: 'retained' }] } };
+  await writeFile(task.output, JSON.stringify(draft));
+  assert.equal(JSON.parse((await sync()).content).status, 'updated');
+  const expected = structuredClone(draft);
+  Object.assign(expected.presentation.visuals[0], { source_id: resource.source_id, locator: resource.locator });
+  assert.deepEqual(JSON.parse(await readFile(task.output)), expected);
+  assert.equal(JSON.parse((await sync()).content).status, 'unchanged');
+  draft.presentation.visuals[0].path = 'Figures/other.png';
+  const mismatched = JSON.stringify(draft);
+  await writeFile(task.output, mismatched);
+  await assert.rejects(sync(), /APA_ROLE_VISUAL_IDENTITY_MISMATCH/);
+  assert.equal(await readFile(task.output, 'utf8'), mismatched);
+  await writeFile(manifestPath, bytes + ' ');
+  await assert.rejects(sync(), /APA_ROLE_RESULTS_MANIFEST_CHANGED/);
+});
+
+test('configured role instructions and exact read grants agree across the workflow', async t => {
+  const h = await harness(t);
+  const runRoot = join(h.directory, 'run-a');
+  const snapshot = join(h.directory, '.runtime', 'apa-code', '1'.repeat(64));
+  const candidateRoot = join(h.directory, 'candidate');
+  const fixture = async (root, path, data = '{}') => {
+    const file = join(root, path);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, data);
+    return file;
+  };
+  const contract = await fixture(snapshot, 'docs/apa-v3/current-contracts.md', 'frozen contract');
+  const layout = await fixture(snapshot, 'docs/apa-v3/reading-first-obsidian.md', 'frozen layout');
+  const notAssigned = await fixture(snapshot, 'docs/apa-v3/reading-session.md', 'unassigned');
+  const liveContract = await fixture(h.directory, 'docs/apa-v3/current-contracts.md', 'live contract');
+  const parse = await fixture(runRoot, 'parse/paper/content_list.json');
+  const foreignParse = await fixture(h.directory, 'other-run/parse/content_list.json');
+  const observation = await fixture(runRoot, 'science/accepted.json');
+  const readerView = await fixture(runRoot, 'reading/accepted.json');
+  const supportNote = await fixture(runRoot, 'review/support/knowledge.md');
+  const pollutingNote = await fixture(runRoot, 'review/support/neighbor.md');
+  const canvas = await fixture(candidateRoot, 'Figures/reading.canvas');
+  const foreignCanvas = await fixture(candidateRoot, 'Figures/adjacent.canvas');
+  const registry = await fixture(runRoot, 'science/registry.json');
+  const archivedMethod = await fixture(runRoot, 'recovery/official.html', 'archived source');
+  const adjacentMethod = await fixture(runRoot, 'recovery/other.html', 'another source');
+  const pdf = await fixture(h.directory, 'Clippings/paper.pdf', 'fixture PDF identity');
+  const supplement = await fixture(h.directory, 'Clippings/supplement.pdf', 'fixture PDF identity');
+  const source = { id: 'paper', path: pdf, sha256: hash('fixture PDF identity'), byte_length: Buffer.byteLength('fixture PDF identity') };
+  const source2 = { ...source, id: 'supplement', path: supplement };
+  const translationPaths = { source_view_path: 'translation/source.json', translation_context_path: 'translation/context.json', progress_path: 'translation/progress.json' };
+  const translation = await Promise.all(Object.values(translationPaths).map(path => fixture(runRoot, path)));
+  const canRead = (binding, path) => h.roles.authorize({ binding, event: {
+    ...h.context(binding.sessionID, 'read'), tool: 'read', input: { path },
+  } });
+  const cases = [
+    { role: 'evidence', payload: { sources: [source], parser_files: [parse, foreignParse] }, reads: [contract, parse], sourceIds: ['paper'] },
+    { role: 'methods', payload: { sources: [source], parser_files: [parse], committed_knowledge_registry: registry }, reads: [contract, parse, registry], sourceIds: ['paper'] },
+    { role: 'results', payload: { sources: [source], parser_files: [parse] }, reads: [contract, parse], sourceIds: ['paper'] },
+    { role: 'interpretation', payload: { sources: [source], parser_files: [parse, foreignParse] }, reads: [contract, parse] },
+    { role: 'scientific-reading', payload: {}, reads: [contract] },
+    { role: 'integration', payload: { committed_knowledge_registry: registry }, reads: [contract, layout, registry] },
+    { role: 'english-writer', payload: { sources: [source], handoff: { science_index: [{ path: observation }] } }, reads: [] },
+    { role: 'chinese-writer', payload: { sources: [source], handoff: { science_index: [{ path: observation }] } }, reads: [] },
+    { role: 'translation', task: translationPaths, payload: {}, reads: translation },
+    { role: 'reading-editor', payload: { view_receipts: [{ path: readerView }] }, reads: [readerView] },
+    { role: 'independent-verifier', payload: { review_scope: 'overall', handoff: { sources: [source] }, support_note_files: [{ path: supportNote }],
+      presentation: { generated_assets: [{ path: 'Figures/reading.canvas' }], assetPaths: ['Figures/reading.canvas', 'Figures/adjacent.canvas'] } },
+      reads: [supportNote, canvas], sourceIds: ['paper'] },
+    { role: 'independent-verifier', payload: { review_scope: 'local', sources: [source] }, reads: [], sourceIds: ['paper'] },
+    { role: 'methods', task: { source_root: 'recovery/methods' }, payload: { original_sources: [source, source2],
+      gaps: [{ source_kind: 'original_page', source_ids: ['paper'] }, { source_kind: 'official_method', source_ids: ['method'] }],
+      enrichment_policy: { sources: [{ id: 'method', kind: 'official_method', path: archivedMethod,
+        sha256: hash('archived source'), byte_length: Buffer.byteLength('archived source') }] } },
+      reads: [archivedMethod], sourceIds: ['paper'] },
+  ];
+  for (const [index, { role, payload, reads, task, sourceIds = [] }] of cases.entries()) {
+    const upstream = { receipt: { path: observation } };
+    const roleTask = await h.create(role, 'task-' + index, { snapshot, candidateRoot, payload: { ...payload, upstream: { evidence: upstream } }, task });
+    const binding = await h.prompt(roleTask, 'ses_scope' + index);
+    const expectedReads = [roleTask.instruction, observation, ...reads];
+    for (const path of expectedReads) assert.equal(await canRead(binding, path), true, role + ': ' + path);
+    for (const path of [contract, layout, notAssigned, liveContract, parse, foreignParse, registry, pdf, supplement, readerView, supportNote,
+      pollutingNote, canvas, foreignCanvas, archivedMethod, adjacentMethod, ...translation].filter(path => !expectedReads.includes(path))) {
+      assert.equal(await canRead(binding, path), false, role + ': ' + path);
+    }
+    assert.deepEqual(binding.scope.sources.map(item => item.id), sourceIds, role);
+    assert.deepEqual(binding.scope.referenceDocuments, reads.filter(file => file === contract || file === layout), role);
+    assert.equal(binding.scope.nativePath, roleTask.output, role);
+  }
 });

@@ -1,11 +1,11 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { copyFile, mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, symlink, unlink } from 'node:fs/promises';
+import { copyFile, cp, mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, symlink, unlink } from 'node:fs/promises';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { hostname, tmpdir } from 'node:os';
+import { basename, dirname, join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -16,6 +16,7 @@ import { createOwnedArtifactBroker, commitOwnedArtifact, readOwnedArtifact } fro
 import { readingFirstViewsFingerprint } from '../../scripts/v3/reading-first-editor.mjs';
 import { buildReadingSessionTasks } from '../../scripts/v3/reading-session-tasks.mjs';
 import { createReadingSession, resumeReadingSession, nextReadingAction as nextAction, recordReadingEvent, executeReadingExternalAction } from '../../scripts/v3/reading-session.mjs';
+import { readReadingSessionExecution } from '../../scripts/v3/reading-session-cli.mjs';
 import { originalLanguageFixture, originalLanguageFixtureViews, reviewedReadingFirstFixture, syntheticThresholdStages } from './helpers/reading-first-publication-source-fixtures.mjs';
 import { applyReadingFirstFixture, readingFirstPublicationFixture } from './helpers/reading-first-publication-fixtures.mjs';
 import { applyBilingualPublication } from '../../scripts/v3/phase22-publication.mjs';
@@ -26,6 +27,12 @@ import { writeTranslationProgress } from '../../scripts/v3/reading-translation-p
 import { createFrozenReading22, createFrozenReading23 } from './helpers/frozen-configured-reading.mjs';
 import { executeOpenCodeGoRole, OPENCODE_GO_ENDPOINT } from '../../scripts/v3/opencode-go-executor.mjs';
 import { executeOpenCodeGoResultsTool, normalizeOpenCodeGoVisualAssignment } from '../../scripts/v3/opencode-go-results.mjs';
+import { runRoleTool } from '../../scripts/opencode-apa-plugin/roles-tools.mjs';
+import { createRoles } from '../../scripts/opencode-apa-plugin/roles.mjs';
+import { hostFixture } from '../../scripts/opencode-apa-plugin/test/host-fixture.mjs';
+import { createBridge } from '../../scripts/opencode-apa-plugin/bridge.mjs';
+import { collectRuntimeEvidence } from '../../scripts/opencode-apa-plugin/bridge-preflight.mjs';
+import { deriveRoleScope } from '../../scripts/opencode-apa-plugin/roles-materials.mjs';
 
 const continuationCapability = () => ({ status: 'detected', method: 'ContinueTask target prompt', scope: 'current-session',
   evidence: [{ source: 'tool-schema', reference: 'synthetic ContinueTask schema' }], limitations: [],
@@ -58,6 +65,7 @@ const withEvidence = observation => {
   return { ...observation, evidence: { kind: 'raw', capture: 'direct', sha256, source_reference: path } };
 };
 const observe = (action, handle = 'host-' + action.action_id) => withEvidence({ action_id: action.action_id, run_id: action.run_id, input_fingerprint: action.input_fingerprint, port: action.port,
+  ...(action.host_action === 'subagent' ? {parent_session_id:'ses_postrun'} : {}),
   tool_call: { name: action.host_action, arguments: action.arguments }, raw_result_text: JSON.stringify({ agent_id: handle }) });
 
 async function configureNativeApiRoles(f, roles, { inheritedDefault = false } = {}) {
@@ -744,8 +752,11 @@ for (const { instructionProfile, retries } of [
   assert.equal(plan.recommended_additional_calls,2*retries);
 });
 
-async function startSyntheticDrafting(t, { codex = false, instructionProfile, useDefaultProfile = false, truncatedPaperId = false, externalWriter = false, externalTranslation = false, nativeApiRoles, sourceLanguage = 'en', sessionOptions = {}, prepareTemplate } = {}) {
+async function startSyntheticDrafting(t, { codex = false, opencodeFixture = false, instructionProfile, useDefaultProfile = false, truncatedPaperId = false, externalWriter = false, externalTranslation = false, nativeApiRoles, sourceLanguage = 'en', sessionOptions = {}, prepareTemplate } = {}) {
   const f = await configuredFixture(t, { systemTemp: true, codex });
+  const runId = sessionOptions.runId ?? f.options.runId;
+  f.options.scientificInput.identity.run_id = runId;
+  if (opencodeFixture) await configurePostrunHost(t,f,runId);
   const modelVariant = nativeApiRoles ? await configureNativeApiRoles(f, nativeApiRoles) : undefined;
   const choice = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'high', credential_env: 'APA_SYNTHETIC_TOKEN' };
   if (externalWriter || externalTranslation) {
@@ -761,11 +772,11 @@ async function startSyntheticDrafting(t, { codex = false, instructionProfile, us
   }
   const contentComplete = useDefaultProfile || instructionProfile === 'configured-reading-2.4';
   const template = contentComplete
-    ? await reviewedReadingFirstFixture(t, { instructionProfile: 'configured-reading-2.4', figurePath: 'Figures/run/figure.png' }) : await configuredSessionTemplate(t);
+    ? await reviewedReadingFirstFixture(t, { instructionProfile: 'configured-reading-2.4', figurePath: `Figures/${runId}/figure.png` }) : await configuredSessionTemplate(t);
   const scienceOverrides = prepareTemplate?.(template);
   const capability = continuationCapability();
   if (codex) Object.assign(capability.continuation, { tool: 'collaboration.followup_task', instruction_argument: 'message' });
-  f.profile.capabilities = { task_continuation: capability };
+  if (!opencodeFixture) f.profile.capabilities = { task_continuation: capability };
   if (truncatedPaperId) {
     f.options.scientificInput.identity.paper_id = 'pap_' + f.options.scientificInput.sources[0].sha256.slice(7, 37);
   }
@@ -775,9 +786,9 @@ async function startSyntheticDrafting(t, { codex = false, instructionProfile, us
     template.views = originalLanguageFixtureViews(template.views, template.presentationCatalog, sourceLanguage);
     template.editor.views_fingerprint = readingFirstViewsFingerprint(template.views);
   }
-  const runRoot = join(f.root, 'runs', 'run'), content = await scienceOutputs(f, {
+  const runRoot = join(f.root, 'runs', runId), content = await scienceOutputs(f, {
     ...(contentComplete ? originalLanguageFixture(template.presentationCatalog, sourceLanguage) : template.presentationCatalog), source_pdf: 'Clippings/paper.pdf',
-  });
+  }, runId);
   const resultEvent = (action, observation = observe(action)) => ({ kind: 'result', action_id: action.action_id, observation });
   const accept = async (currentSession, action, path, value) => {
     assert.equal(action.action, 'dispatch', JSON.stringify({ path, action }));
@@ -954,23 +965,39 @@ test('external Writer reads accepted science and advances through the original o
   assert.equal(next.summary.budget.total_used, 8);
 });
 
-for (const { sourceLanguage, correctCaption, nativeApi } of [
+for (const { sourceLanguage, correctCaption, nativeApi, metadataAfterStop, legacyTarget, reusedLanding, ambiguousLanding, conflictingSource } of [
   { sourceLanguage: 'en', correctCaption: false },
+  { sourceLanguage: 'en', correctCaption: false, metadataAfterStop: true },
+  { sourceLanguage: 'en', correctCaption: false, reusedLanding: true },
   { sourceLanguage: 'zh-CN', correctCaption: false },
   { sourceLanguage: 'en', correctCaption: true },
   { sourceLanguage: 'en', correctCaption: true, nativeApi: true },
-]) test(`2.4 source-only original-page chart handoff (${sourceLanguage}, ${correctCaption ? 'visual correction' : 'new chart knowledge'}${nativeApi ? ', native API' : ''})`, async t => {
+  { sourceLanguage: 'en', correctCaption: true, legacyTarget: 'title' },
+  { sourceLanguage: 'en', correctCaption: true, legacyTarget: 'general', ambiguousLanding: 'different' },
+  { sourceLanguage: 'en', correctCaption: true, legacyTarget: 'general', ambiguousLanding: 'same' },
+  { sourceLanguage: 'en', correctCaption: true, conflictingSource: true },
+]) test(`2.4 source-only original-page chart handoff (${sourceLanguage}, ${correctCaption ? 'visual correction' : 'new chart knowledge'}${nativeApi ? ', native API' : ''}${metadataAfterStop ? ', metadata after stop' : ''}${reusedLanding ? ', reused landing' : ''}${legacyTarget ? `, legacy ${legacyTarget} target` : ''}${ambiguousLanding ? `, ${ambiguousLanding} translated titles` : ''}${conflictingSource ? ', conflicting source' : ''})`, async t => {
+  const runId = reusedLanding ? 'postrun-reused-landing' : 'run';
   const { f, template, runRoot, session: start, accept, modelVariant } = await startSyntheticDrafting(t, {
     useDefaultProfile: true, sourceLanguage,
     ...(nativeApi ? { nativeApiRoles: ['results', 'english-writer'] } : {}),
-    sessionOptions: { maxTotalCalls: 16, ...(correctCaption ? { enrichmentPolicy: { sources: [], allow_targeted_methods: true } } : {}) },
+    sessionOptions: { runId, maxTotalCalls: 17, ...(correctCaption ? { enrichmentPolicy: { sources: [], allow_targeted_methods: true } } : {}) },
+    prepareTemplate: metadataAfterStop || reusedLanding || ambiguousLanding ? fixture => {
+      const views = ambiguousLanding === 'same' ? fixture.views : fixture.views.filter(view => view.language === sourceLanguage);
+      for (const view of views) view.sections.find(row => row.id === 'conclusion').heading = view.sections.find(row => row.id === 'findings').heading;
+    } : undefined,
   });
   let session = start;
   const targetLanguage = sourceLanguage === 'en' ? 'zh-CN' : 'en';
+  const partialRevision = sourceLanguage === 'en' && !correctCaption && !reusedLanding;
   const viewFor = language => template.views.find(view => view.language === language);
   const next = () => nextReadingAction(session);
   const submit = async (file, value, action) => accept(session, action ?? await next(), file, value);
   const packet = async action => JSON.parse((await readFile(action.arguments.prompt, 'utf8')).split('\n\n').at(-1));
+  const finishTranslationMetadata = action => recordReadingEvent(session, { kind: 'continuation-receipt', execution_id: action.execution_id,
+    observation: withEvidence({ execution_id: action.execution_id, action_id: action.action_id, agent_id: action.host_handle,
+      tool_call: { name: action.host_action, arguments: action.arguments },
+      raw_result_text: 'Original translation resumed to restore metadata.', status: 'observed' }) });
   const restart = async () => {
     session = await resumeReadingSession({ runRoot });
     await recordReadingEvent(session, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
@@ -983,12 +1010,16 @@ for (const { sourceLanguage, correctCaption, nativeApi } of [
   const [visual] = handoff.visuals;
   const imagePath = join(runRoot, 'resources', 'results', 'figure.png');
   const imageBytes = await readFile(imagePath);
+  const sourceSections = viewFor(sourceLanguage).sections;
+  const targets = legacyTarget === 'title' ? [sourceSections.find(row => row.id === 'findings').heading]
+    : legacyTarget === 'general' ? ['research report'] : ['findings'];
   const issue = {
     severity: 'material', kind: 'chart-type-coverage', detail: 'Identify the chart shown on the assigned original page.',
     repair_owner: 'science', affected_languages: ['en', 'zh-CN'],
-    repair_scope: { status: 'located', section_ids: ['findings'], knowledge_ids: correctCaption ? ['method'] : [], visual_ids: [visual.id], editor_fields: [] },
+    repair_scope: { status: 'located', section_ids: partialRevision || conflictingSource ? ['findings', 'conclusion'] : ['findings'],
+      knowledge_ids: correctCaption ? ['method'] : [], visual_ids: [visual.id], editor_fields: [] },
     scientific_gap: { id: 'chart-panel-f', question: 'How is intensity displayed?', impact: 'It controls interpretation.',
-      severity: 'material', owner_role: 'results', source_kind: 'original_page', source_ids: [visual.source_id], target_sections: ['findings'] },
+      severity: 'material', owner_role: 'results', source_kind: 'original_page', source_ids: [visual.source_id], target_sections: targets },
   };
   const first = await submit('review', { ...template.review, issues: [issue] });
   if (!correctCaption) {
@@ -1017,10 +1048,10 @@ for (const { sourceLanguage, correctCaption, nativeApi } of [
   }
   displayVisual.chart_types = [{ knowledge_id: chartId, label: chartLabel, panel: 'f', panel_label: panelLabel }];
   const sourceResult = originalLanguageFixture({
-    role: 'results', run_id: 'run', resolutions: [{ gap_id: issue.scientific_gap.id, classification: 'paper_fact', status: 'recovered',
+    role: 'results', run_id: runId, resolutions: [{ gap_id: issue.scientific_gap.id, classification: 'paper_fact', status: 'recovered',
       explanation: localized('Color encodes the measured intensity.', '颜色编码测得的强度。')[sourceLanguage],
       consequence: localized('Read intensity from the legend.', '按色标读取强度。')[sourceLanguage],
-      source_ids: [visual.source_id], target_sections: ['findings'] }],
+      source_ids: [visual.source_id], target_sections: targets }],
     visual_corrections: [{ visual_id: visual.id, source_id: visual.source_id, page: visual.locator.page,
       label: displayVisual.label, caption: displayVisual.caption, chart_types: displayVisual.chart_types }],
     ...(correctCaption ? {} : { chart_knowledge: display.knowledge.at(-1) }),
@@ -1044,7 +1075,12 @@ for (const { sourceLanguage, correctCaption, nativeApi } of [
   const revised = originalLanguageFixtureViews(template.views.map(view => {
     const result = structuredClone(view);
     delete result.knowledge_content;
-    result.enrichment_consumption = [{ gap_id: issue.scientific_gap.id, section_heading: view.sections.find(item => item.id === 'findings').heading }];
+    const landing = conflictingSource || ambiguousLanding === 'different' && view.language === targetLanguage ? 'conclusion' : 'findings';
+    result.enrichment_consumption = [{ gap_id: issue.scientific_gap.id, section_heading: view.sections.find(item => item.id === landing).heading }];
+    if (partialRevision) {
+      result.sections.find(row => row.id === 'findings').paragraphs[0] += localized(' Color encodes the measured intensity.', '颜色编码测得的强度。')[view.language];
+      result.sections.find(row => row.id === 'conclusion').paragraphs[0] += localized(' The conclusion depends on reading the color scale.', '结论依赖对色标的解读。')[view.language];
+    }
     return result;
   }), display, sourceLanguage);
   const writer = await next();
@@ -1062,7 +1098,7 @@ for (const { sourceLanguage, correctCaption, nativeApi } of [
   if (!correctCaption) assert.deepEqual(sourceView.knowledge_content.at(-1), { id: chartId, paragraphs: chartDefinition[sourceLanguage] });
   await submit(`${sourceLanguage}-r2`, sourceView, writer);
   const translation = await next();
-  const { translation_context_ref } = await packet(translation);
+  const { translation_context_ref, remaining_sections, remaining_knowledge, remaining_presentation_text, progress_checkpoint } = await packet(translation);
   const { translation_context: context } = JSON.parse(await readFile(translation_context_ref.path, 'utf8'));
   const chartAddress = `visuals/${visual.id}/chart_types/0/label`;
   assert.equal(context.presentation_text[chartAddress], chartLabel[sourceLanguage]);
@@ -1070,12 +1106,206 @@ for (const { sourceLanguage, correctCaption, nativeApi } of [
   assert.equal(context.presentation_text[panelAddress], panelLabel[sourceLanguage]);
   assert.equal(context.presentation_text[`visuals/${visual.id}/caption`], displayVisual.caption[sourceLanguage]);
   const targetView = revised.find(view => view.language === targetLanguage);
+  const validLanding = targetView.enrichment_consumption[0];
+  const gapId = validLanding.gap_id;
+  const wrongLanding = { gap_id: gapId, section_heading: targetView.sections.find(row => row.id === 'conclusion').heading };
   assert.equal(targetView.presentation_text[chartAddress], chartLabel[targetLanguage]);
   assert.equal(targetView.presentation_text[panelAddress], panelLabel[targetLanguage]);
   if (!correctCaption) assert.deepEqual(targetView.knowledge_content.at(-1), { id: chartId, paragraphs: chartDefinition[targetLanguage] });
-  await submit(`${targetLanguage}-r2`, targetView, translation);
+  if (partialRevision) {
+    assert.deepEqual(remaining_sections, ['findings', 'conclusion']);
+    assert.deepEqual(remaining_knowledge, [chartId]);
+    assert.ok(remaining_presentation_text.includes(chartAddress));
+    assert.ok(!remaining_presentation_text.includes(`visuals/${visual.id}/caption`));
+    const locked = targetView.sections.find(row => row.id === 'findings');
+    const nativeFile = join(runRoot, progress_checkpoint.native_path);
+    await recordReadingEvent(session, { kind: 'host_observation', action_id: translation.action_id, observation: observe(translation) });
+    await writeFile(nativeFile, JSON.stringify({ sections: [locked] }));
+    writeTranslationProgress({ artifactRoot: runRoot, runId: 'run',
+      task: { task_id: progress_checkpoint.task_id, progress_path: progress_checkpoint.progress_path,
+        translation_context_path: progress_checkpoint.context_path },
+      sourceView, nativeOutput: { sections: [locked] }, instructionProfile: 'configured-reading-2.4' });
+    await restart();
+    const partial = { ...targetView, sections: targetView.sections.filter(row=>row.id==='conclusion'),
+      knowledge_content: targetView.knowledge_content.filter(row=>remaining_knowledge.includes(row.id)),
+      presentation_text: Object.fromEntries(remaining_presentation_text.map(id=>[id,targetView.presentation_text[id]])) };
+    const progressFile = join(runRoot, progress_checkpoint.progress_path);
+    const savedProgress = await readFile(progressFile);
+    const outOfScope = structuredClone(locked);
+    outOfScope.paragraphs[0] += ' Unapproved edit to the locked fragment.';
+    const invalid = Buffer.from(JSON.stringify({ ...partial, sections: [...partial.sections, outOfScope] }));
+    await writeFile(nativeFile, invalid);
+    const result = { kind: 'result', action_id: translation.action_id, observation: observe(translation) };
+    await assert.rejects(() => recordReadingEvent(session, result), /READING_TRANSLATION_PROGRESS_RECONCILE/);
+    const intent = { kind: 'continuation-intent', action_id: translation.action_id,
+      execution_id: 'repair-locked-translation', message: 'Correct the rejected scoped translation.' };
+    const inconsistent = JSON.parse(savedProgress);
+    inconsistent.segment_archive.sections[0].paragraphs[0] += ' Altered progress.';
+    await writeFile(progressFile, JSON.stringify(inconsistent));
+    assert.equal((await recordReadingEvent(session, intent)).code, 'READING_TRANSLATION_PROGRESS_RECONCILE');
+    await writeFile(progressFile, savedProgress);
+    assert.equal((await recordReadingEvent(session, intent)).status, 'prepared');
+    assert.deepEqual(await readFile(nativeFile), invalid);
+    assert.deepEqual(await readFile(progressFile), savedProgress);
+    await restart();
+    const continuation = await next();
+    assert.equal(continuation.host_handle, 'host-' + translation.action_id);
+    assert.equal(continuation.original_action_id, translation.action_id);
+    const scope = JSON.parse(continuation.arguments.prompt.split('\n').at(-1));
+    assert.deepEqual(scope.locked_conflicts, { sections: [locked.id] });
+    assert.deepEqual(scope.remaining_sections, ['conclusion']);
+    const receipt = { kind: 'continuation-receipt', execution_id: continuation.execution_id,
+      observation: withEvidence({ execution_id: continuation.execution_id, action_id: continuation.action_id,
+        agent_id: continuation.host_handle, tool_call: { name: continuation.host_action, arguments: continuation.arguments },
+        raw_result_text: 'Corrected only the unaccepted translation fragments.', status: 'observed' }) };
+    await writeFile(nativeFile, Buffer.concat([invalid, Buffer.from('\n')]));
+    await assert.rejects(() => recordReadingEvent(session, receipt), /READING_TRANSLATION_PROGRESS_RECONCILE/);
+    await writeFile(nativeFile, invalid);
+    await recordReadingEvent(session, receipt);
+    await assert.rejects(() => recordReadingEvent(session, result), /READING_TRANSLATION_PROGRESS_RECONCILE/);
+    const { enrichment_consumption, ...omitted } = partial;
+    const metadataRejection = metadataAfterStop ? { ...omitted, enrichment_consumption: [wrongLanding] } : omitted;
+    await writeFile(nativeFile, JSON.stringify(metadataRejection));
+    const completed = writeTranslationProgress({ artifactRoot: runRoot, runId: 'run',
+      task: { task_id: progress_checkpoint.task_id, progress_path: progress_checkpoint.progress_path,
+        translation_context_path: progress_checkpoint.context_path },
+      sourceView, nativeOutput: metadataRejection, instructionProfile: 'configured-reading-2.4' });
+    assert.deepEqual(completed.remaining_sections, []);
+    const finalizeIntent = { ...intent, execution_id: 'finalize-missing-consumption', message: 'Complete the metadata.' };
+    if (metadataAfterStop) {
+      const stopped = await recordReadingEvent(session, { ...finalizeIntent, execution_id: 'inspect-complete' });
+      assert.equal(stopped.code, 'READING_TRANSLATION_RESULT_REQUIRED');
+    }
+    const code = 'READING_FIRST_ENRICHMENT_CONSUMPTION_REQUIRED';
+    await assert.rejects(() => recordReadingEvent(session, result), { code, recovery: {
+      action: 'continuation-intent', action_id: translation.action_id, code,
+      gap_ids: [gapId], enrichment_consumption,
+      ...(metadataAfterStop ? { misplaced_gap_ids: [gapId] } : { missing_gap_ids: [gapId] }),
+    } });
+    const completedProgress = await readFile(progressFile);
+    await restart();
+    const awaiting = await next();
+    assert.equal(awaiting.code, 'READING_TRANSLATION_FINALIZE_REQUIRED');
+    assert.equal((await recordReadingEvent(session, finalizeIntent)).status, 'prepared');
+    const finalize = await next();
+    assert.equal(finalize.original_action_id, translation.action_id);
+    assert.equal(finalize.host_handle, continuation.host_handle);
+    assert.equal(finalize.summary.budget.total_used, awaiting.summary.budget.total_used + 1);
+    const fixScope = JSON.parse(finalize.arguments.prompt.split('\n').at(-1));
+    assert.deepEqual(fixScope.enrichment_consumption, enrichment_consumption);
+    assert.match(finalize.arguments.prompt, /section_heading/);
+    await finishTranslationMetadata(finalize);
+    if (metadataAfterStop) {
+      await assert.rejects(() => recordReadingEvent(session, result), { code, recovery: {
+        action: 'reconcile', action_id: translation.action_id, code: 'READING_TRANSLATION_FINAL_INVALID',
+        final_rejection: { code, gap_ids: [gapId], enrichment_consumption, misplaced_gap_ids: [gapId] },
+        message: 'The original Translation has used its one finalization attempt. Latest validation code: ' + code,
+      } });
+      assert.equal((await next()).code, 'READING_TRANSLATION_FINAL_INVALID');
+      const blocked = await recordReadingEvent(session, { ...finalizeIntent, execution_id: 'second-metadata-finalize' });
+      assert.equal(blocked.code, 'READING_TRANSLATION_FINAL_INVALID');
+      assert.match(blocked.message, new RegExp(code));
+      assert.deepEqual(blocked.final_rejection.gap_ids, [issue.scientific_gap.id]);
+      return;
+    }
+    await writeFile(nativeFile, JSON.stringify({ ...partial, sections: partial.sections.map(row =>
+      ({ ...row, paragraphs: [...row.paragraphs, 'Unapproved edit.'] })) }));
+    await assert.rejects(() => recordReadingEvent(session, result), /READING_TRANSLATION_PROGRESS_RECONCILE/);
+    await submit(`${targetLanguage}-r2`, partial, translation);
+    assert.deepEqual(await readFile(progressFile), completedProgress);
+    const raw = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: `reading-${targetLanguage}-r2` });
+    assert.deepEqual(JSON.parse(raw.bytes), partial);
+    await restart();
+  } else if (reusedLanding) {
+    assert.ok(!remaining_sections.includes('findings'));
+    const partial = { ...targetView, sections: targetView.sections.filter(row => remaining_sections.includes(row.id)),
+      knowledge_content: targetView.knowledge_content.filter(row => remaining_knowledge.includes(row.id)),
+      presentation_text: Object.fromEntries(remaining_presentation_text.map(id => [id, targetView.presentation_text[id]])) };
+    const nativeFile = join(runRoot, progress_checkpoint.native_path);
+    const progressFile = join(runRoot, progress_checkpoint.progress_path);
+    const observation = observe(translation);
+    await recordReadingEvent(session, { kind: 'host_observation', action_id: translation.action_id, observation });
+    const wrong = { ...partial, enrichment_consumption: [wrongLanding] };
+    await writeFile(nativeFile, JSON.stringify(wrong));
+    writeTranslationProgress({ artifactRoot: runRoot, runId, sourceView, nativeOutput: wrong,
+      task: { task_id: progress_checkpoint.task_id, progress_path: progress_checkpoint.progress_path,
+        translation_context_path: progress_checkpoint.context_path }, instructionProfile: 'configured-reading-2.4' });
+    const result = { kind: 'result', action_id: translation.action_id, observation };
+    const code = 'READING_FIRST_ENRICHMENT_CONSUMPTION_REQUIRED';
+    const collect = (finalize) => collectPostrunFixtureRole({ session, root: f.root, runRoot, action: translation, event: result, finalize });
+    const [rejected] = await collect();
+    assert.equal(rejected.status, 'rejected');
+    assert.equal(rejected.code, code);
+    assert.equal(rejected.original_action_id, translation.action_id);
+    assert.deepEqual(rejected.gap_ids, [gapId]);
+    assert.deepEqual(rejected.enrichment_consumption, [validLanding]);
+    assert.deepEqual(rejected.misplaced_gap_ids, [gapId]);
+    const progressBytes = await readFile(progressFile);
+    await restart();
+    const awaiting = await next();
+    assert.equal((await recordReadingEvent(session, { kind: 'continuation-intent', action_id: translation.action_id,
+      execution_id: 'finalize-reused-landing', message: 'Correct the enrichment heading.' })).status, 'prepared');
+    const finalize = await next();
+    assert.equal(finalize.original_action_id, translation.action_id);
+    assert.equal(finalize.host_handle, 'host-' + translation.action_id);
+    assert.equal(finalize.summary.budget.total_used, awaiting.summary.budget.total_used + 1);
+    const scope = await postrunFixtureRoleScope(f.root, runRoot, finalize);
+    const update = await runRoleTool(scope, 'restore-translation-enrichment',
+      { directory: f.root, runId, content: JSON.stringify([validLanding]) }, async () => {});
+    assert.equal(JSON.parse(update.content).status, 'updated');
+    await finishTranslationMetadata(finalize);
+    assert.deepEqual(await collect(finalize), [{ action_id: finalize.action_id, status: 'accepted' }]);
+    assert.deepEqual(await readFile(progressFile), progressBytes);
+    const raw = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: `reading-${targetLanguage}-r2` });
+    const protectedFingerprint = ({ enrichment_consumption, ...view }) => createHash('sha256').update(JSON.stringify(view)).digest('hex');
+    const protectedSha = protectedFingerprint(wrong);
+    assert.equal(protectedFingerprint(JSON.parse(raw.bytes)), protectedSha);
+    t.diagnostic(`Reused finding ${gapId} protected fields SHA-256 ${protectedSha}, progress SHA-256 ${createHash('sha256').update(progressBytes).digest('hex')}, execution increment 1`);
+  } else if (conflictingSource) {
+    await assert.rejects(() => submit(`${targetLanguage}-r2`, targetView, translation), error => {
+      assert.equal(error.code, 'READING_FIRST_ENRICHMENT_SOURCE_CONFLICT');
+      assert.deepEqual(error.details, { gap_id: gapId, source_heading: sourceView.enrichment_consumption[0].section_heading,
+        source_section_ids: ['conclusion'], target_section_ids: ['findings'] });
+      assert.deepEqual(error.recovery, { action: 'reconcile', action_id: translation.action_id, code: error.code, ...error.details });
+      return true;
+    });
+    await restart();
+    const { summary, ...controllerAction } = await next();
+    assert.equal(controllerAction.code, 'READING_FIRST_ENRICHMENT_SOURCE_CONFLICT');
+    const blocked = await recordReadingEvent(session, { kind: 'continuation-intent', action_id: translation.action_id,
+      execution_id: 'translation-cannot-change-source', message: 'Try to repair the conflicting source contract.' });
+    assert.deepEqual(blocked, controllerAction);
+    assert.equal((await next()).summary.budget.total_used, summary.budget.total_used);
+    return;
+  } else {
+    if (legacyTarget === 'title') {
+      const unknown = { gap_id: 'other-gap', section_heading: validLanding.section_heading };
+      for (const [entries, diagnostic] of [
+        [[wrongLanding], { misplaced_gap_ids: [gapId] }],
+        [[validLanding, wrongLanding], { duplicate_gap_ids: [gapId] }],
+        [[validLanding, unknown], { unknown_gap_ids: ['other-gap'] }],
+      ]) {
+        const repairNeeded = !diagnostic.unknown_gap_ids;
+        await assert.rejects(() => submit(`${targetLanguage}-r2`, { ...targetView, enrichment_consumption: entries }, translation), {
+          code: 'READING_FIRST_ENRICHMENT_CONSUMPTION_REQUIRED', details: {
+            gap_ids: repairNeeded ? [gapId] : [], enrichment_consumption: repairNeeded ? [validLanding] : [], ...diagnostic,
+          },
+        });
+      }
+    }
+    if (ambiguousLanding === 'different') {
+      const heading = id => targetView.sections.find(row => row.id === id).heading;
+      const outside = { gap_id: gapId, section_heading: heading('limitations') };
+      await assert.rejects(() => submit(`${targetLanguage}-r2`, { ...targetView, enrichment_consumption: [outside] }, translation), {
+        code: 'READING_FIRST_ENRICHMENT_CONSUMPTION_REQUIRED', details: { gap_ids: [gapId], misplaced_gap_ids: [gapId],
+          enrichment_consumption: [{ gap_id: gapId, section_headings: [heading('findings'), heading('conclusion')] }] },
+      });
+    }
+    await submit(`${targetLanguage}-r2`, targetView, translation);
+  }
   let editor = await next(), editorFile = 'presentation-r2';
   const editorPacket = await packet(editor);
+  if (partialRevision) assert.deepEqual(editorPacket.views.find(view=>view.language===targetLanguage), targetView);
   assert.deepEqual(editorPacket.presentation.visuals[0].caption, displayVisual.caption);
   if (!correctCaption) assert.deepEqual(editorPacket.presentation.knowledge.find(item => item.id === chartId).title, chartLabel);
   const editorResult = { ...template.editor, views_fingerprint: readingFirstViewsFingerprint(revised) };
@@ -1126,6 +1356,10 @@ for (const { sourceLanguage, correctCaption, nativeApi } of [
     assert.ok(rendered.includes(`[${chartLabel[note.language]}](../methods/${encodeURIComponent(basename(support.path))}#`));
     assert.ok(rendered.includes(panelLabel[note.language]));
     assert.ok(rendered.includes(displayVisual.caption[note.language]));
+    if (partialRevision) {
+      assert.ok(rendered.includes(localized('Color encodes the measured intensity.', '颜色编码测得的强度。')[note.language]));
+      assert.ok(rendered.includes(localized('The conclusion depends on reading the color scale.', '结论依赖对色标的解读。')[note.language]));
+    }
     if (!correctCaption) assert.ok(supportText.includes(chartDefinition[note.language][0]));
   }
 });
@@ -1364,6 +1598,270 @@ test('2.4 rejected merged translation returns recovery on the original task with
   assert.equal(action.original_action_id, translation.action_id);
 });
 
+async function postrunFixtureRoleScope(directory, runRoot, action) {
+  const { manifest } = await readReadingSessionExecution(runRoot);
+  const control = join(runRoot, 'control');
+  const checkpoints = (await readdir(control)).filter(name => /^reading-checkpoint-\d+\.json$/.test(name))
+    .sort((a, b) => Number(/\d+/.exec(b)[0]) - Number(/\d+/.exec(a)[0]));
+  for (const name of checkpoints) {
+    const { state } = JSON.parse(await readFile(join(control, name)));
+    const entry = state.request_entries.find(row => row.request.emittedStep.action_id === (action.original_action_id ?? action.action_id));
+    if (!entry) continue;
+    const continuation = state.executionLedger.find(row => row.execution_id === action.execution_id);
+    if (action.execution_id && !continuation) continue;
+    return deriveRoleScope(directory, { runRoot, action, continuation, assignment: entry.request.task,
+      request: entry.request, payload: entry.payload, codeRoot: manifest.code_root, nodePath: process.execPath });
+  }
+  assert.fail('No recorded role action ' + action.action_id);
+}
+
+async function collectPostrunFixtureRole({ session, root, runRoot, action, event, finalize }) {
+  const directory = root, runId = action.run_id, sessionID = 'ses_parentfixture';
+  const childID = finalize?.host_handle ?? JSON.parse(event.observation.raw_result_text).agent_id;
+  const records = [];
+  for (const dispatched of [action, ...(finalize ? [finalize] : [])]) {
+    const scope = await postrunFixtureRoleScope(directory, runRoot, dispatched);
+    records.push({ action: dispatched, childID, scope, input: dispatched.arguments, parentID: sessionID,
+      admittedAt: 1, received: true, hostReturn: { raw: event.observation.raw_result_text } });
+  }
+  let binding = { kind: 'main', sessionID, runId, runRoot, roleDispatches: records };
+  const roles = createRoles({ directory,
+    loadBinding: async () => binding, updateBinding: async (_id, apply) => (binding = apply(binding)),
+    getSession: async () => ({ id: childID, parentID: sessionID, agent: action.arguments.agent, outcome: 'succeeded', time: { idle: 2 } }),
+    bridge: { async recordEvent(_binding, observed, { rawResult }) {
+      assert.equal(observed.action_id, event.action_id);
+      assert.equal(observed.observation.agent_id, childID);
+      assert.equal(observed.observation.tool_call.name, 'subagent');
+      assert.equal(event.observation.tool_call.name, action.host_action);
+      assert.deepEqual(observed.observation.tool_call.arguments, event.observation.tool_call.arguments);
+      assert.equal(rawResult, event.observation.raw_result_text);
+      // The fixture host has already recorded its own native observation on this run.
+      try { return await recordReadingEvent(session, event); }
+      catch (error) { if (error.recovery) error.details = { recovery: error.recovery }; throw error; }
+    } },
+  });
+  return JSON.parse((await roles.operate({ binding, operation: 'collect', args: { action_id: action.action_id } })).content);
+}
+
+for (const hasStop of [true, false, 'terminal']) test('a locked missing translation knowledge link can be finalized on the original action ' +
+  (hasStop === 'terminal' ? 'and reports exhausted correction scope' : hasStop ? 'after the controller checks progress' : 'on the first rejected collection'), async t => {
+  const { f, template, session, runRoot, resultEvent } = await startSyntheticDrafting(t, {
+    instructionProfile: 'configured-reading-2.4',
+    prepareTemplate(template) {
+      for (const view of template.views) {
+        const originalLanguage = view.language === 'en';
+        view.knowledge_content = [{ id: 'method', paragraphs: [originalLanguage ? 'A reusable procedure.' : '可复用的操作步骤。'],
+          application_section_ids: ['findings'] }];
+        const section = view.sections.find(row => row.id === 'findings');
+        section.paragraphs[0] += originalLanguage ? ' [Method](apa-knowledge:method)' : ' [方法](apa-knowledge:method)';
+      }
+    },
+  });
+  const translation = await nextReadingAction(session), event = resultEvent(translation);
+  await recordReadingEvent(session, { ...event, kind: 'host_observation' });
+  const { data } = JSON.parse(await readFile(join(runRoot, 'control', 'science-state.json'), 'utf8'));
+  const task = data.prepared.runControl.reading_first_binding.task_bindings['zh-CN'];
+  const nativePath = join(runRoot, task.native_path), progressPath = join(runRoot, task.progress_path);
+  const corrected = template.views[1], rejected = structuredClone(corrected);
+  const section = rejected.sections.find(row => row.id === 'findings');
+  section.paragraphs[0] = section.paragraphs[0].replace('[方法](apa-knowledge:method)', '方法');
+  // Simulate a checkpoint written before the link check was added.
+  const completed = writeTranslationProgress({ artifactRoot: runRoot, task, runId: 'run', sourceView: template.views[0], nativeOutput: corrected });
+  const oldManifest = JSON.parse(await readFile(progressPath, 'utf8'));
+  assert.ok(completed.completed_sections.findings);
+  oldManifest.completed_sections.findings.translation_fingerprint = 'sha256:' + createHash('sha256').update(JSON.stringify(section)).digest('hex');
+  await writeFile(progressPath, JSON.stringify(oldManifest));
+  await writeFile(nativePath, JSON.stringify(rejected));
+  const oldProgress = await readFile(progressPath);
+  const intent = { kind: 'continuation-intent', action_id: translation.action_id, execution_id: 'finalize-repair', message: 'Finalize the translation.' };
+  if (hasStop === true) {
+    const stopped = await recordReadingEvent(session, { ...intent, execution_id: 'inspect-complete' });
+    assert.equal(stopped.kind, 'accept-translation');
+    assert.equal(stopped.code, 'READING_TRANSLATION_RESULT_REQUIRED');
+  }
+  const code = 'RF_OBSIDIAN_KNOWLEDGE_APPLICATION_INVALID';
+  const [collected] = await collectPostrunFixtureRole({ session, root: f.root, runRoot, action: translation, event });
+  assert.deepEqual(collected, { status: 'rejected', code, action_id: translation.action_id, original_action_id: translation.action_id,
+    resumable: true, knowledge_id: 'method', section_id: 'findings', paragraph_index: 0, next_operation: 'resume-role' });
+  const restarted = await resumeReadingSession({ runRoot });
+  await recordReadingEvent(restarted, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+  const awaitingFinalize = await nextReadingAction(restarted);
+  assert.equal(awaitingFinalize.kind, 'accept-translation');
+  assert.equal(awaitingFinalize.code, 'READING_TRANSLATION_FINALIZE_REQUIRED');
+  assert.equal(awaitingFinalize.action_id, translation.action_id);
+  assert.equal((await recordReadingEvent(restarted, intent)).status, 'prepared');
+  const finalize = await nextReadingAction(restarted);
+  assert.equal(finalize.kind, 'continuation');
+  assert.equal(finalize.original_action_id, translation.action_id);
+  assert.match(finalize.arguments.prompt, /findings[\s\S]*apa-knowledge:method[\s\S]*translation-checkpoint/);
+  assert.equal(finalize.summary.budget.total_used, awaitingFinalize.summary.budget.total_used + 1);
+  const receipt = { kind: 'continuation-receipt', execution_id: finalize.execution_id,
+    observation: withEvidence({ execution_id: finalize.execution_id, action_id: finalize.action_id, agent_id: finalize.host_handle,
+      tool_call: { name: finalize.host_action, arguments: finalize.arguments }, raw_result_text: 'Exact translation link restored', status: 'observed' }) };
+  const edited = structuredClone(corrected);
+  edited.sections.find(row => row.id === 'findings').paragraphs[1] += ' 越界修改。';
+  await writeFile(nativePath, JSON.stringify(edited));
+  await assert.rejects(() => recordReadingEvent(restarted, receipt), /READING_TRANSLATION_PROGRESS_RECONCILE/);
+  await writeFile(nativePath, JSON.stringify(rejected));
+  const finalScope = await postrunFixtureRoleScope(f.root, runRoot, finalize);
+  if (hasStop !== 'terminal') {
+    const restored = await runRoleTool(finalScope, 'restore-translation-link', { directory: f.root, runId: translation.run_id, content: '方法' }, async () => {});
+    assert.equal(JSON.parse(restored.content).status, 'updated');
+    assert.deepEqual(JSON.parse(await readFile(nativePath)), corrected);
+  }
+  await recordReadingEvent(restarted, receipt);
+  const [outcome] = await collectPostrunFixtureRole({ session: restarted, root: f.root, runRoot, action: translation, event, finalize });
+  if (hasStop === 'terminal') {
+    assert.equal(outcome.code, 'READING_TRANSLATION_FINAL_INVALID');
+    assert.equal(outcome.terminal, true);
+    assert.deepEqual(outcome.final_rejection, { code });
+    assert.equal((await nextReadingAction(restarted)).code, 'READING_TRANSLATION_FINAL_INVALID');
+  } else assert.equal(outcome.status, 'accepted');
+  assert.deepEqual(await readFile(progressPath), oldProgress);
+  t.diagnostic(JSON.stringify({ rejected: collected.code, action_id: translation.action_id, continuation: finalize.execution_id,
+    protected_progress_sha256: createHash('sha256').update(oldProgress).digest('hex'), outcome: outcome.code ?? outcome.status }));
+});
+
+for (const needsBudget of [false, true]) test('a scoped Writer revision rejects unrelated edits, then accepts correction on the original handle'
+  + (needsBudget ? ' after a budget-only approval during an approved revision' : ''), async t => {
+  const { f, template, session, runRoot, accept, resultEvent } = await startSyntheticDrafting(t, {
+    useDefaultProfile: true, sessionOptions: { maxTotalCalls: needsBudget ? 14 : 15 },
+  });
+  await accept(session, await nextReadingAction(session), 'zh-CN', template.views[1]);
+  await accept(session, await nextReadingAction(session), 'presentation', template.editor);
+  await recordReadingEvent(session, { kind: 'render-assets', renderOptions: {} });
+  const base = template.views[0];
+  const sectionIds = ['findings', 'conclusion'];
+  assert.ok(sectionIds.every(id => base.sections.some(section => section.id === id)));
+  const outside = ['design', 'methods'].map(id => base.sections.find(section => section.id === id));
+  assert.ok(outside.every(Boolean));
+  const issue = {
+    severity: 'material', kind: 'claim-strength', detail: 'Narrow the result claim and its conclusion.',
+    repair_owner: 'writer', affected_languages: ['en', 'zh-CN'],
+    repair_scope: { status: 'located', section_ids: sectionIds, knowledge_ids: ['method'], visual_ids: [], editor_fields: [] },
+  };
+  const reviewAction = await nextReadingAction(session);
+  if (needsBudget) {
+    await recordReadingEvent(session, { ...resultEvent(reviewAction), kind: 'host_observation' });
+    await recordReadingEvent(session, { kind: 'continuation-intent', action_id: reviewAction.action_id,
+      execution_id: 'verifier-initial-followup', message: 'Complete the overall review on the original task.' });
+    const followup = await nextReadingAction(session);
+    await recordReadingEvent(session, {
+      kind: 'continuation-receipt', execution_id: followup.execution_id,
+      observation: withEvidence({ execution_id: followup.execution_id, action_id: followup.action_id, agent_id: followup.host_handle,
+        tool_call: { name: followup.host_action, arguments: followup.arguments }, raw_result_text: 'Overall review completed', status: 'observed' }),
+    });
+  }
+  await accept(session, reviewAction, 'review', { ...template.review, issues: [issue] });
+  if (needsBudget) {
+    const inspect = await recordReadingEvent(session, { kind: 'inspect-continuation' });
+    assert.equal(inspect.required_additional_calls, 1);
+    await recordReadingEvent(session, { kind: 'authorize-continuation', authorization: {
+      authorization_id: 'scoped-revision', reason: 'Approve the revision chain', checkpoint_fingerprint: inspect.checkpoint_fingerprint,
+      issue_ids: inspect.issue_ids, max_additional_calls: 1, max_additional_task_calls: 0, max_additional_review_rounds: 0,
+    } });
+  }
+  const action = await nextReadingAction(session);
+  const event = resultEvent(action);
+  const native = join(runRoot, 'native', 'en-r2.json');
+  const revised = structuredClone(base);
+  for (const section of revised.sections.filter(row => sectionIds.includes(row.id))) section.paragraphs[0] += ' The stated comparison supports this narrower result.';
+  const invalid = structuredClone(revised);
+  invalid.sections.find(row => row.id === outside[0].id).paragraphs[0] += ' Rewritten out of scope.';
+  const shortened = invalid.sections.find(row => row.id === outside[1].id);
+  shortened.paragraphs[0] = 'Unrelated methods abridged.';
+  const visual = invalid.placements.visuals[0];
+  visual.section_id = outside[0].id;
+  visual.after_paragraph = 0;
+  const instruction = action.arguments.prompt;
+  const instructionBytes = await readFile(instruction);
+  const scope = { nativePath:native, runRoot, reads:[native], writes:[native], codeRoot:fileURLToPath(new URL('../../', import.meta.url)),
+    nodePath:process.execPath, writerRevision:{ path:instruction, sha256:createHash('sha256').update(instructionBytes).digest('hex'), byte_length:instructionBytes.length } };
+  const roleTool = async (operation, value) => JSON.parse((await runRoleTool(scope, operation, {
+    directory:f.root, path:native, ...(value ? { content:JSON.stringify(value) } : {}),
+  }, async () => {})).content);
+  assert.equal((await roleTool('write-output', invalid)).status, 'written');
+  assert.equal((await roleTool('submit-output')).code, 'READING_FIRST_REPAIR_SCOPE_EXCEEDED');
+  const unsupportedApplication = structuredClone(revised);
+  unsupportedApplication.knowledge_content.find(item => item.id === 'method').application_section_ids = ['conclusion'];
+  const application = await roleTool('submit-output', unsupportedApplication);
+  assert.equal(application.code, 'RF_OBSIDIAN_KNOWLEDGE_APPLICATION_INVALID');
+  assert.equal(application.knowledge_id, 'method');
+  assert.deepEqual(application.section_ids, ['conclusion']);
+  assert.deepEqual(JSON.parse(await readFile(native, 'utf8')), invalid);
+  await recordReadingEvent(session, { ...event, kind: 'host_observation' });
+  const firstReceipt = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'reading-en' });
+  const code = 'READING_FIRST_REPAIR_SCOPE_EXCEEDED';
+  const rejectRevision = current => assert.rejects(() => recordReadingEvent(current, event), error => {
+    assert.equal(error.code, code);
+    assert.equal(error.recovery?.action_id, action.action_id);
+    assert.ok(error.recovery?.fields.includes('sections[' + outside[0].id + '].paragraphs[0]'));
+    assert.ok(error.recovery?.fields.includes('sections[' + outside[1].id + '].paragraphs[0]'));
+    assert.ok(error.recovery?.fields.some(field => field.startsWith('placements.visuals[' + visual.id + ']')));
+    return true;
+  });
+  await rejectRevision(session);
+  assert.equal(await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'reading-en-r2' }), null);
+  const restart = await resumeReadingSession({ runRoot });
+  await recordReadingEvent(restart, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+  await rejectRevision(restart);
+  const wait = await nextAction(restart);
+  assert.equal(wait.action, 'wait');
+  const executionId = 'retry-scoped-writer';
+  const intent = { kind: 'continuation-intent', action_id: action.action_id, execution_id: executionId, message: 'Correct the scoped Writer output.' };
+  let resumed = restart;
+  if (needsBudget) {
+    await assert.rejects(() => recordReadingEvent(restart, intent), /READING_FIRST_CALL_BUDGET_EXHAUSTED/);
+    const plan = await recordReadingEvent(restart, { kind: 'inspect-continuation' });
+    assert.equal(plan.can_continue, true, JSON.stringify(plan));
+    assert.equal(plan.retry.action_id, action.action_id);
+    assert.equal(plan.retry.handle, 'host-' + action.action_id);
+    assert.deepEqual(plan.remaining_task_keys, ['en-r2', 'zh-CN-r2', 'presentation-r2', 'review-r2']);
+    assert.equal(plan.required_additional_calls, 1);
+    assert.equal(plan.required_additional_task_calls, 0);
+    const authorization = {
+      authorization_id: 'scoped-writer-retry', reason: 'Approve the extra execution capacity',
+      checkpoint_fingerprint: plan.checkpoint_fingerprint, issue_ids: plan.issue_ids, retry_action_id: action.action_id,
+      max_additional_calls: 5, max_additional_task_calls: 0, max_additional_review_rounds: 0,
+    };
+    const approve = fields => recordReadingEvent(restart, { kind: 'authorize-continuation', authorization: { ...authorization, ...fields } });
+    await assert.rejects(() => approve({ max_additional_calls: 0 }), /READING_FIRST_CONTINUATION_BUDGET_INSUFFICIENT/);
+    await assert.rejects(() => approve({ retry_action_id: 'unrelated' }), /READING_FIRST_CONTINUATION_AUTHORIZATION_INVALID/);
+    await assert.rejects(() => approve({ max_additional_task_calls: 1 }), /READING_FIRST_CONTINUATION_AUTHORIZATION_INVALID/);
+    await assert.rejects(() => approve({ max_additional_review_rounds: 1 }), /READING_FIRST_CONTINUATION_AUTHORIZATION_INVALID/);
+    const approval = await approve();
+    assert.equal(approval.status, 'authorized');
+    assert.deepEqual(await approve(), approval);
+    resumed = await resumeReadingSession({ runRoot });
+    await recordReadingEvent(resumed, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+    const after = await nextAction(resumed);
+    assert.equal(after.action, 'wait');
+    assert.equal(after.summary.budget.total_used, wait.summary.budget.total_used);
+    assert.equal(after.summary.budget.total_limit, wait.summary.budget.total_limit + 5);
+  }
+  await recordReadingEvent(resumed, intent);
+  const continuation = await nextReadingAction(resumed);
+  assert.equal(continuation.original_action_id, action.action_id);
+  assert.equal(continuation.host_handle, 'host-' + action.action_id);
+  assert.ok(Object.values(continuation.arguments).some(value => typeof value === 'string' && value.includes(code)));
+  assert.equal(continuation.summary.budget.total_used, wait.summary.budget.total_used + 1);
+  assert.equal((await nextReadingAction(resumed)).action_id, continuation.action_id);
+  const submitted = await roleTool('submit-output', revised);
+  assert.equal(submitted.status, 'ready-for-collection');
+  assert.deepEqual(submitted.changed_fields, sectionIds.map(id => 'sections[' + id + '].paragraphs[0]'));
+  await recordReadingEvent(resumed, {
+    kind: 'continuation-receipt', execution_id: executionId,
+    observation: withEvidence({ execution_id: executionId, action_id: continuation.action_id, agent_id: continuation.host_handle,
+      tool_call: { name: continuation.host_action, arguments: continuation.arguments }, raw_result_text: 'Writer output corrected', status: 'observed' }),
+  });
+  const accepted = await recordReadingEvent(resumed, event);
+  assert.equal(accepted.status, 'revising');
+  assert.deepEqual(accepted.changed_fields, submitted.changed_fields);
+  assert.deepEqual((await recordReadingEvent(resumed, event)), accepted);
+  assert.deepEqual(await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'reading-en' }), firstReceipt);
+  assert.equal((await nextReadingAction(resumed)).summary.budget.total_used, continuation.summary.budget.total_used + 1);
+});
+
 test('Editor structural rejection provides a CLI and API continuation on the original action', async t => {
   const { f, template, session, runRoot, accept, resultEvent } = await startSyntheticDrafting(t);
   await accept(session, await nextReadingAction(session), 'zh-CN', template.views[1]);
@@ -1411,6 +1909,55 @@ test('Editor structural rejection provides a CLI and API continuation on the ori
       tool_call: { name: continuation.host_action, arguments: continuation.arguments }, raw_result_text: 'Editor output corrected', status: 'observed' }),
   });
   assert.equal((await recordReadingEvent(recovered, event)).status, 'pending_review');
+});
+
+test('Editor method ID rejection preserves the field and reason through CLI collection and original-role continuation', async t => {
+  const { f, template, session, runRoot, accept, resultEvent } = await startSyntheticDrafting(t, { useDefaultProfile: true });
+  await accept(session, await nextReadingAction(session), 'zh-CN', template.views[1]);
+  const editor = await nextReadingAction(session), event = resultEvent(editor);
+  await recordReadingEvent(session, { ...event, kind: 'host_observation' });
+  const queued = await nextAction(session);
+  const native = join(runRoot, 'native', 'presentation.json'), invalid = structuredClone(template.editor);
+  for (const language of ['en', 'zh-CN']) invalid.languages[language].methods[0].id = '1';
+  await writeFile(native, JSON.stringify(invalid));
+
+  const cli = fileURLToPath(new URL('../../scripts/v3/reading-session-cli.mjs', import.meta.url));
+  const input = join(f.root, 'editor-result.json'), runtime = join(f.root, 'runtime-evidence.json');
+  await writeFile(input, JSON.stringify(event));
+  await writeFile(runtime, JSON.stringify({ kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence }));
+  const code = 'READING_FIRST_EDITOR_METHOD_INVALID', field = 'languages.en.methods[0].id';
+  let validation;
+  await assert.rejects(() => promisify(execFile)(process.execPath, [cli, 'event', '--run-root', runRoot, '--input', input, '--runtime-input', runtime]), error => {
+    const result = JSON.parse(error.stderr);
+    assert.equal(result.code, code);
+    assert.equal(result.recovery.action, 'continuation-intent');
+    assert.equal(result.recovery.action_id, editor.action_id);
+    validation = result.recovery.validation;
+    assert.equal(validation?.field, field);
+    assert.match(validation.reason, /method-1/);
+    return true;
+  });
+  assert.equal(await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'reading-presentation' }), null);
+
+  const restored = await resumeReadingSession({ runRoot });
+  await recordReadingEvent(restored, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+  await assert.rejects(() => recordReadingEvent(restored, event), { code, recovery: { action: 'continuation-intent', action_id: editor.action_id, code, validation } });
+  assert.equal((await nextAction(restored)).summary.budget.total_used, queued.summary.budget.total_used);
+  const executionId = 'correct-editor-method-id';
+  await recordReadingEvent(restored, { kind: 'continuation-intent', action_id: editor.action_id, execution_id: executionId, message: 'Correct the original presentation.' });
+  const continuation = await nextReadingAction(restored);
+  assert.equal(continuation.original_action_id, editor.action_id);
+  assert.equal(continuation.host_handle, 'host-' + editor.action_id);
+  assert.ok(continuation.arguments.prompt.includes(field));
+  assert.ok(continuation.arguments.prompt.includes(validation.reason));
+  assert.equal(continuation.summary.budget.total_used, queued.summary.budget.total_used + 1);
+  await writeFile(native, JSON.stringify(template.editor));
+  await recordReadingEvent(restored, {
+    kind: 'continuation-receipt', execution_id: executionId,
+    observation: withEvidence({ execution_id: executionId, action_id: continuation.action_id, agent_id: continuation.host_handle,
+      tool_call: { name: continuation.host_action, arguments: continuation.arguments }, raw_result_text: 'Method ID corrected', status: 'observed' }),
+  });
+  assert.equal((await recordReadingEvent(restored, event)).status, 'pending_review');
 });
 
 
@@ -1709,7 +2256,11 @@ test('synthetic host runs both drafts, editor, candidate and review through the 
   await mkdir(unrelated);
   await writeFile(join(unrelated, 'keep.txt'), 'unrelated bytes');
   const controlRoot = join(runRoot, 'control');
-  const snapshots = async () => Promise.all((await readdir(controlRoot)).sort().map(async name => [name, await readFile(join(controlRoot, name))]));
+  const snapshots = async () => {
+    const entries = await readdir(controlRoot, { recursive: true, withFileTypes: true });
+    const files = entries.filter(entry => entry.isFile()).map(entry => relative(controlRoot, join(entry.parentPath, entry.name))).sort();
+    return Promise.all(files.map(async name => [name, await readFile(join(controlRoot, name))]));
+  };
   const controlBefore = await snapshots();
   const cli = fileURLToPath(new URL('../../scripts/v3/bilingual.mjs', import.meta.url));
   const { stdout, stderr } = await promisify(execFile)(process.execPath, [cli, 'publish', '--vault-root', f.root, '--run', 'run',
@@ -1777,6 +2328,52 @@ test('accepted result with failed checkpoint remains recoverable without redispa
   const accepted = await recordReadingEvent(session, { kind: 'result', action_id: action.action_id, observation });
   assert.ok(accepted.receipt);
   assert.equal((await nextReadingAction(session)).stage, 'reading');
+});
+
+test('large checkpoint history restores the original issued action within a bounded heap', async t => {
+  const { f, session, runRoot } = await startSyntheticDrafting(t, {
+    useDefaultProfile: true, sessionOptions: { maxControlCheckpoints: 84 },
+  });
+  const issued = await nextReadingAction(session);
+  assert.equal(issued.action, 'dispatch');
+  assert.equal(issued.summary.task.id, 'zh-CN');
+  const { data } = JSON.parse(await readFile(join(runRoot, 'control/science-state.json'), 'utf8'));
+  const broker = createOwnedArtifactBroker(data.brokerConfig);
+  const controls = data.brokerConfig.authorized_bindings.filter(row =>
+    /^control\/reading-checkpoint-\d+\.json$/.test(row.artifact_path));
+  let prior;
+  for (const row of controls) {
+    const record = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'reading-checkpoint-' + row.revision });
+    if (!record) break;
+    prior = record;
+  }
+  const { checkpoint_fingerprint, ...history } = JSON.parse(prior.bytes);
+  const initialLedger = history.state.executionLedger;
+  assert.equal(initialLedger.at(-1).status, 'issued');
+  assert.equal(initialLedger.at(-1).execution_id, issued.action_id);
+  history.state.reviewScopeNotes = [{ detail: 'x'.repeat(2 * 1024 * 1024) }];
+  for (const row of controls.slice(Number(prior.receipt.revision), Number(prior.receipt.revision) + 64)) {
+    history.state.reviewScopeNotes.push({ detail: row.revision });
+    await commitOwnedArtifact({ artifactRoot: runRoot, dispatchContext: broker.dispatchContext,
+      capability: broker.issueCapability({ runId: 'run', actorId: row.actor_id, role: row.role, artifactPath: row.artifact_path, revision: row.revision }),
+      artifact: { artifact_id: 'reading-checkpoint-' + row.revision, content: JSON.stringify({ ...history, checkpoint_fingerprint: readingRuntime.fingerprintReadingFirst(history) }) },
+      expectedRevision: row.revision });
+  }
+  const check = `
+    const api = await import(process.argv[1]);
+    const {runRoot, hostProfile, evidence} = JSON.parse(process.argv[2]);
+    const resumed = await api.resumeReadingSession({runRoot});
+    await api.recordReadingEvent(resumed, {kind:'runtime-evidence', hostProfile, evidence});
+    const pending = await api.nextReadingAction(resumed);
+    console.log(JSON.stringify({action:pending.action, action_id:pending.action_id, budget:pending.summary.budget}));
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath, ['--max-old-space-size=96', '--input-type=module', '--eval', check,
+    new URL('../../scripts/v3/reading-session.mjs', import.meta.url).href, JSON.stringify({runRoot,hostProfile:f.profile,evidence:f.evidence})]);
+  const pending = JSON.parse(stdout);
+  assert.equal(pending.action, 'reconcile');
+  assert.equal(pending.action_id, issued.action_id);
+  assert.equal(pending.budget.total_used, initialLedger.length);
+  assert.equal(pending.budget.total_limit, issued.summary.budget.total_limit);
 });
 
 test('new stage pauses require a fresh reply across repeated advancement and a restart', async t => {
@@ -2268,6 +2865,859 @@ for (const scenario of ['original-page', 'mixed', 'renderer-only']) test({
   assert.equal(source.recipe.checkpoint.state.executionLedger.length, 15);
   assert.equal(source.recipe.binding.enrichment_policy, undefined);
   await readingRuntime.restoreReadingFirstPublicationSource(source.recipe);
+});
+
+test('Results replaces only assigned chart panels and retires an unused chart node in the bilingual candidate', async t => {
+  const localized = (en, zh) => ({ en, 'zh-CN': zh });
+  const chart = (id, en, zh) => ({ id, kind: 'method', source_kind: 'method-background',
+    title: localized(en, zh), paragraphs: localized(['Read ' + en + '.'], ['读' + zh + '。']) });
+  const charts = [chart('old-range', 'Interval plot', '区间图'), chart('old-single', 'Stacked chart', '堆叠图'),
+    chart('correct-type', 'Grouped chart', '分组图')];
+  const chartType = (node, panel) => ({ knowledge_id: node.id, label: node.title, panel });
+  const { f, template, runRoot, session: start, accept } = await startSyntheticDrafting(t, {
+    useDefaultProfile: true,
+    sessionOptions: { includeRepairs: true, maxCalls: 8, maxTotalCalls: 16,
+      enrichmentPolicy: { sources: [], allow_targeted_methods: false } },
+    prepareTemplate({ presentationCatalog, views }) {
+      const [visual] = presentationCatalog.visuals;
+      visual.chart_types = [chartType(charts[0], 'b–e'), chartType(charts[1], 'f'), chartType(charts[2], 'a')];
+      presentationCatalog.knowledge.push(...charts);
+      for (const view of views) {
+        view.knowledge_content ??= [];
+        view.knowledge_content.push(...charts.map(node => ({
+          id: node.id, paragraphs: node.paragraphs[view.language],
+          ...('correct-type' !== node.id ? { application_section_ids: ['findings'] } : {}),
+        })));
+        const generalMethod = presentationCatalog.knowledge.find(node => node.id === 'method');
+        if (generalMethod && !view.knowledge_content.some(item => item.id === generalMethod.id)) {
+          view.knowledge_content.unshift({ id: generalMethod.id, paragraphs: generalMethod.paragraphs[view.language] });
+        }
+      }
+    },
+  });
+  let session = start;
+  const submit = async (key, value, action) => accept(session, action ?? await nextReadingAction(session), key, value);
+  const packet = async action => JSON.parse((await readFile(action.arguments.prompt, 'utf8')).split('\n\n').at(-1));
+  const priorCatalogue = structuredClone((await configuredSessionTemplate(t)).presentationCatalog);
+  priorCatalogue.source_pdf = 'Raw/prior-registered-chart.pdf';
+  priorCatalogue.visuals[0].path = 'Figures/prior-registered-chart/figure.png';
+  priorCatalogue.visuals[0].chart_types = [chartType(charts[1], 'f')];
+  priorCatalogue.knowledge.push(charts[1]);
+  const earlier = await readingFirstPublicationFixture(t, { vaultRoot: f.root, evidenceMode: 'actual',
+    generation: 'original-chart-registry', runId: 'run_' + 'f'.repeat(32), paperId: 'pap_' + 'f'.repeat(32),
+    presentation: priorCatalogue });
+  assert.equal((await applyBilingualPublication(applyReadingFirstFixture(earlier))).status, 'committed');
+  const registeredPath = join(f.root, earlier.candidate.supportNotes.find(row=>row.id==='old-single').path);
+  const registeredBytes = await readFile(registeredPath);
+  await submit('zh-CN', template.views[1]);
+  await submit('presentation', template.editor);
+  await recordReadingEvent(session, { kind: 'render-assets', renderOptions: {} });
+  const integration = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'integration' });
+  const [visual] = JSON.parse(integration.bytes.toString('utf8')).presentation.visuals;
+  const imagePath = join(runRoot, 'resources', 'results', 'figure.png');
+  const imageBytes = await readFile(imagePath);
+  const issue = {
+    severity: 'material', kind: 'visual-interpretation', detail: 'Update the chart registration for panels e and f.',
+    repair_owner: 'science', affected_languages: ['en', 'zh-CN'],
+    repair_scope: { status: 'located', section_ids: ['findings'], knowledge_ids: ['old-range','old-single'], visual_ids: [visual.id],
+      editor_fields: [], chart_panels: ['a', 'e', 'f'].map(panel => ({ visual_id: visual.id, panel })) },
+    scientific_gap: { id: 'assign-panels', question: 'Which chart types are used in e and f?', impact: 'Determines how the panels are read.',
+      severity: 'material', owner_role: 'results', source_kind: 'original_page', source_ids: [visual.source_id], target_sections: ['findings'] },
+  };
+  assert.equal((await submit('review', { ...template.review, issues: [issue] })).status, 'revision_required');
+  const results = await nextReadingAction(session);
+  const input = await packet(results);
+  const [example] = input.output_contract.visual_corrections;
+  assert.equal(example.visual_id, visual.id);
+  assert.equal(example.source_id, visual.source_id);
+  assert.equal(example.page, visual.locator.page);
+  assert.deepEqual(example.caption, visual.caption);
+  assert.deepEqual(example.chart_types, visual.chart_types);
+  const output = { run_id: 'run', role: 'results', resolutions: [{
+    gap_id: issue.scientific_gap.id, classification: 'paper_fact', status: 'recovered',
+    explanation: 'Physical page 1 confirms the existing grouping in a and shows grouped charts in panels e and f.',
+    consequence: 'Read each bar against the same origin.', target_sections: ['findings'], source_ids: [visual.source_id],
+    chart_registration: [{ visual_id: visual.id, panel: 'a', status: 'unchanged' }],
+  }] };
+  await assert.rejects(() => submit('enrich-late-results', output, results), {
+    code: 'READING_FIRST_CHART_REGISTRATION_REQUIRED',
+    details: { visual_id: visual.id, panels: ['e', 'f'] },
+  });
+  const fixedChartTypes = [chartType(charts[0], 'b–d'), chartType(charts[2], 'e,f'), chartType(charts[2], 'a')];
+  const correction = { visual_id: visual.id, source_id: visual.source_id, page: visual.locator.page, label: visual.label, caption: visual.caption,
+    chart_types: originalLanguageFixture(fixedChartTypes, 'en') };
+  const unrelated = structuredClone(correction);
+  unrelated.chart_types[0].panel = 'c–d';
+  await assert.rejects(() => submit('enrich-late-results', { ...output, visual_corrections: [unrelated] }, results), {
+    code: 'READING_FIRST_CHART_REGISTRATION_INVALID',
+  });
+  await submit('enrich-late-results', { ...output, visual_corrections: [correction] }, results);
+  session = await resumeReadingSession({ runRoot });
+  await recordReadingEvent(session, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+  const writer = await nextReadingAction(session);
+  const writerInput = await packet(writer);
+  assert.deepEqual(writerInput.handoff.presentation.visuals[0].chart_types, correction.chart_types);
+  assert.deepEqual(writerInput.handoff.presentation.knowledge.map(item => item.id), ['method','old-range','correct-type']);
+  const newSource = { ...writerInput.prior_view, enrichment_consumption: [{ gap_id: issue.scientific_gap.id,
+    section_heading: writerInput.prior_view.sections.find(section => section.id === 'findings').heading }] };
+  assert.deepEqual(newSource.knowledge_content.filter(row => ['old-range','correct-type'].includes(row.id))
+    .map(row => [row.id, row.application_section_ids]), [['old-range',['findings']],['correct-type',['findings']]]);
+  assert.equal(newSource.knowledge_content.some(row => row.id === 'old-single'), false);
+  const missingConsumption = structuredClone(newSource);
+  delete missingConsumption.enrichment_consumption;
+  await assert.rejects(() => submit('en-r2', missingConsumption, writer), error =>
+    error.code === 'READING_FIRST_ENRICHMENT_CONSUMPTION_REQUIRED'
+    && error.recovery?.gap_ids?.includes(issue.scientific_gap.id));
+  await submit('en-r2', newSource, writer);
+  const finalCatalogue = structuredClone(template.presentationCatalog);
+  finalCatalogue.visuals[0].chart_types = fixedChartTypes;
+  finalCatalogue.knowledge = finalCatalogue.knowledge.filter(row => row.id !== 'old-single');
+  const newTarget = structuredClone(template.views[1]);
+  newTarget.knowledge_content = newTarget.knowledge_content.filter(row => row.id !== 'old-single');
+  newTarget.knowledge_content.find(row => row.id === 'correct-type').application_section_ids = ['findings'];
+  newTarget.enrichment_consumption = [{ gap_id: issue.scientific_gap.id,
+    section_heading: newTarget.sections.find(section => section.id === 'findings').heading }];
+  delete newTarget.presentation_text;
+  const [, target] = originalLanguageFixtureViews([newSource,newTarget],finalCatalogue,'en');
+  const translation = await nextReadingAction(session);
+  const { translation_context_ref } = await packet(translation);
+  const { translation_context: context } = JSON.parse(await readFile(translation_context_ref.path, 'utf8'));
+  assert.equal(context.presentation_text[`visuals/${visual.id}/chart_types/1/label`], charts[2].title.en);
+  await submit('zh-CN-r2', target, translation);
+  const editor = await nextReadingAction(session);
+  const editorInput = await packet(editor);
+  assert.deepEqual(editorInput.presentation.visuals[0].chart_types, fixedChartTypes);
+  assert.deepEqual(editorInput.presentation.visuals[0].caption, template.presentationCatalog.visuals[0].caption);
+  await submit('presentation-r2', { ...template.editor, views_fingerprint: readingFirstViewsFingerprint([newSource,target]) }, editor);
+  assert.equal((await submit('review-r2', template.review)).status, 'reading_complete');
+  const complete = await nextReadingAction(session);
+  const source = await inspectReadingFirstPublicationSource(complete.publication_source);
+  assert.deepEqual(source.presentation.visuals[0].chart_types, fixedChartTypes);
+  assert.deepEqual(source.presentation.visuals[0].locator, visual.locator);
+  assert.deepEqual(await readFile(imagePath), imageBytes);
+  assert.deepEqual(await readFile(registeredPath), registeredBytes);
+  const allNotes = [...source.candidate.notes, ...source.candidate.supportNotes];
+  assert.ok(allNotes.every(note => !/Stacked chart|堆叠图/u.test(note.content)));
+  for (const note of source.candidate.notes) {
+    for (const node of [charts[0], charts[2]]) {
+      const support = source.candidate.supportNotes.find(row => row.id === node.id);
+      const target = support.path.split('/').at(-1);
+      assert.ok(decodeURI(note.content).includes(`[${node.title[note.language]}](../methods/${target}#`));
+    }
+  }
+});
+
+async function completedPostrunPublicationFixture(t, runId) {
+  const { f, template, session, runRoot, accept } = await startSyntheticDrafting(t, {
+    useDefaultProfile: true, opencodeFixture: true, sessionOptions: { runId },
+  });
+  await accept(session, await nextReadingAction(session), 'zh-CN', template.views[1]);
+  await accept(session, await nextReadingAction(session), 'presentation', template.editor);
+  await recordReadingEvent(session, { kind: 'render-assets', renderOptions: {} });
+  assert.equal((await accept(session, await nextReadingAction(session), 'review', template.review)).status, 'reading_complete');
+  const main = await postrunMainSession(t, f, runRoot);
+  // The regular next path records which reviewed candidate was visible before the user replied.
+  const complete = await main.step('next');
+  assert.equal(complete.status, 'reading_complete', JSON.stringify(complete));
+  return { f, runRoot, main };
+}
+
+test('OpenCode single-paper approve prepares in the same turn and resumes its interrupted queued approval', async t => {
+  const runId = 'run_fixture_publish_same_turn';
+  const { f, runRoot, main } = await completedPostrunPublicationFixture(t, runId);
+  await main.user('publication-batch', '全部发布');
+  await assert.rejects(main.step('approve'), { code: 'APA_OPENCODE_PUBLICATION_APPROVAL_REQUIRED' });
+  await main.user('publication-almost', '批准发布');
+  await assert.rejects(main.step('approve'), { code: 'APA_OPENCODE_PUBLICATION_APPROVAL_REQUIRED' });
+  for (const [id, amend] of [
+    ['other-paper', scope => ({ ...scope, run_id: 'run_other_paper' })],
+    ['revised-candidate', scope => ({ ...scope, basis: { ...scope.basis, candidate_fingerprint: 'sha256:' + '0'.repeat(64) } })],
+  ]) {
+    const before = main.binding().publicationScope;
+    main.update({ publicationScope: { ...before, scope: amend(before.scope) } });
+    await main.user(id, '发布。');
+    await assert.rejects(main.step('approve'), { code: 'APA_OPENCODE_PUBLICATION_APPROVAL_REQUIRED' });
+    await assert.rejects(main.step('approve'), { code: 'APA_OPENCODE_PUBLICATION_APPROVAL_REQUIRED' });
+    assert.equal(main.binding().publicationApproval, null);
+    assert.equal(main.binding().publicationProposal, null);
+    assert.equal(main.binding().publicationScope.afterMessageID, id);
+  }
+  await main.user('publication-same-turn', '确认发布。小问题留到发布后再处理。');
+  const prepared = await main.step('approve');
+  assert.equal(prepared.status, 'awaiting_approval');
+  assert.equal(prepared.business_writes, 0);
+  assert.equal(prepared.publishable, false);
+  assert.ok(prepared.file_count > prepared.files.length);
+  const { response_id } = prepared.response;
+  const read = main.host.toolDefinitions.get('apa_step').execute;
+  let offset, json = '';
+  do {
+    const page = JSON.parse((await read({ operation: 'read-response', response_id, offset },
+      { sessionID: main.sessionID, id: 'proposal-response', messageID: 'publication-same-turn', agent: 'main' })).content);
+    json += page.json_chunk;
+    offset = page.next_offset;
+  } while (offset !== undefined);
+  const inventory = JSON.parse(json);
+  assert.equal(inventory.files.length, prepared.file_count);
+  assert.deepEqual(inventory.hashes, prepared.hashes);
+  assert.deepEqual(inventory.counts, prepared.counts);
+  const beforeQueue = main.binding();
+  const scope = beforeQueue.publicationScope.scope;
+  main.update({ publicationApproval: { session_id: main.sessionID, run_id: runId, run_root: runRoot,
+    message_id: 'publication-same-turn', user_reply: '确认发布。小问题留到发布后再处理。',
+    authorization_id: 'stale-fixture-approval', proposal_sha256: 'sha256:' + '0'.repeat(64) } });
+  await assert.rejects(main.step('approve'), { code: 'APA_OPENCODE_PUBLICATION_PROPOSAL_CHANGED' });
+  assert.equal(main.binding().publicationApproval, null);
+  assert.equal(main.binding().publicationProposal, null);
+  assert.deepEqual(main.binding().publicationScope.scope, scope);
+  await assert.rejects(main.step('approve'), { code: 'APA_OPENCODE_PUBLICATION_APPROVAL_REQUIRED' });
+  await main.user('publication-replacement', '确认发布。小问题留到发布后再处理。');
+  const ready = await main.step('approve');
+  assert.equal(ready.status, 'awaiting_approval');
+  const phase = join(f.root, '.apa-v3', 'phase22'), commitPath = join(phase, 'COMMITTED.json');
+  const lock = join(phase, 'publication.lock');
+  const queuePath = join(f.root, '.runtime', 'apa-publication-queue', 'publication-queue.json');
+  assert.equal(await fs.promises.stat(commitPath).catch(err => err.code), 'ENOENT');
+  await mkdir(phase, { recursive: true });
+  const transaction_id = 'live-synthetic-publication-lock';
+  await writeFile(lock, JSON.stringify({ version: 1, pid: process.pid, host: hostname(),
+    transaction_id, token: 'live-test-lock', authority_hash: 'sha256:' + 'a'.repeat(64) }), { flag: 'wx' });
+  const interrupt = new AbortController();
+  const action = main.step('approve', { signal: interrupt.signal }).then(value => ({ value }), error => ({ error }));
+  try {
+    for (let attempt = 0; !main.binding().publicationWait && attempt < 100; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const waiting = main.binding().publicationWait;
+    assert.equal(waiting?.wait?.transaction_id, transaction_id, JSON.stringify(await Promise.race([action, Promise.resolve({ running: true })])));
+    assert.equal(waiting.wait.pid, process.pid);
+    assert.equal(waiting.proposal_sha256, ready.proposal_sha256);
+    const visible = JSON.parse((await main.host.toolDefinitions.get('apa_status').execute({}, { sessionID: main.sessionID })).content);
+    assert.equal(visible.status, 'reading_complete');
+    assert.deepEqual(visible.publication, waiting);
+    assert.equal(JSON.parse(await readFile(queuePath)).entries[0].status, 'queued');
+    assert.equal(await fs.promises.stat(commitPath).catch(err => err.code), 'ENOENT');
+    t.diagnostic(JSON.stringify({ pending: waiting, before_publication_writes: 0 }));
+  } finally {
+    interrupt.abort();
+    await unlink(lock);
+  }
+  assert.equal((await action).error?.name, 'AbortError');
+  await main.host.restart();
+  const published = await main.step('approve');
+  assert.equal(published.status, 'published', JSON.stringify(published));
+  const replay = await main.step('approve');
+  assert.equal(replay.generation, published.generation);
+  assert.equal(replay.authorization_id, published.authorization_id);
+  assert.equal(replay.proposal_sha256, ready.proposal_sha256);
+  assert.equal(replay.result_path, published.result_path);
+  const state = JSON.parse(await readFile(queuePath));
+  assert.equal(state.approvals.length, 1);
+  assert.equal(state.entries.length, 1);
+  assert.equal(state.approvals[0].authorization.user_reply, '确认发布。小问题留到发布后再处理。');
+  assert.deepEqual(await readdir(join(phase, 'generations')), [(JSON.parse(await readFile(commitPath))).generation_id]);
+  assert.equal(main.binding().lastAction.status, 'reading_complete');
+  const status = JSON.parse((await main.host.toolDefinitions.get('apa_status').execute({}, { sessionID: main.sessionID })).content);
+  assert.equal(status.status, 'reading_complete');
+  assert.equal(status.publication.status, 'published');
+  t.diagnostic(JSON.stringify({ authorization_id: replay.authorization_id, generation: replay.generation,
+    proposal: replay.proposal_sha256, result_path: replay.result_path }));
+});
+
+test('OpenCode single-paper approve requires a new user reply after an asset write leaves the exact plan', async t => {
+  const runId = 'run_fixture_publish_reapproval';
+  const { f, main } = await completedPostrunPublicationFixture(t, runId);
+  const phase = join(f.root, '.apa-v3', 'phase22');
+  const commitPath = join(phase, 'COMMITTED.json');
+  const queuePath = join(f.root, '.runtime', 'apa-publication-queue', 'publication-queue.json');
+  const initial = await main.step('prepare-publication');
+  assert.equal(initial.status, 'awaiting_approval');
+  main.history.push({ type: 'assistant', id: 'legacy-proposal-observation', content: [
+    { type: 'tool', name: 'apa_step', state: { status: 'completed', input: { operation: 'prepare-publication' },
+      content: JSON.stringify(initial) } },
+  ] });
+  main.update({ publicationScope: null });
+  const proposal = JSON.parse(await readFile(main.binding().publicationProposal));
+  const [entry] = proposal.proposal.entries;
+  const figure = entry.original.summary.files.find(row => row.kind === 'asset' && row.path.endsWith('.png'));
+  assert.ok(figure);
+  const registeredInput = entry.input.resources.find(row => row.path === figure.path);
+  assert.equal(registeredInput.sha256, figure.byte_sha256);
+  const figureTarget = join(f.root, figure.path);
+  await mkdir(dirname(figureTarget), { recursive: true });
+  await copyFile(registeredInput.source_path, figureTarget, fs.constants.COPYFILE_EXCL);
+  const readyBytes = await readFile(figureTarget);
+  const paperTarget = join(f.root, entry.original.summary.files.find(row => row.kind === 'paper').path);
+
+  await main.user('publication-before-rebase', '发布');
+  const legacy = await main.step('prepare-publication');
+  assert.equal(legacy.proposal_sha256, initial.proposal_sha256);
+  assert.equal(main.binding().publicationScope.afterMessageID, 'legacy-proposal-observation');
+  const refused = await main.step('approve');
+  assert.equal(refused.status, 'awaiting_reapproval', JSON.stringify(refused));
+  assert.equal(refused.error.code, 'RF_ONE_STEP_REBASE_SCOPE');
+  assert.equal(refused.detail.kind, 'asset');
+  assert.equal(refused.detail.path, figure.path);
+  const replay = await main.step('approve');
+  assert.equal(replay.status, 'awaiting_reapproval');
+  assert.equal(replay.authorization_id, refused.authorization_id);
+  assert.equal(replay.proposal_sha256, initial.proposal_sha256);
+  assert.deepEqual(replay.detail, refused.detail);
+  await assert.rejects(readFile(commitPath), { code: 'ENOENT' });
+  await assert.rejects(readFile(paperTarget), { code: 'ENOENT' });
+
+  const updated = await main.step('prepare-publication');
+  assert.equal(updated.status, 'awaiting_approval');
+  assert.equal(updated.file_count, initial.file_count - 1);
+  assert.notEqual(updated.proposal_sha256, initial.proposal_sha256);
+  assert.notEqual(updated.hashes.output_inventory_hash, initial.hashes.output_inventory_hash);
+  await assert.rejects(main.step('approve'), { code: 'APA_OPENCODE_PUBLICATION_APPROVAL_REQUIRED' });
+  await assert.rejects(readFile(commitPath), { code: 'ENOENT' });
+  await main.user('publication-after-rebase', '发布。');
+  const published = await main.step('approve');
+  assert.equal(published.status, 'published', JSON.stringify(published));
+  assert.notEqual(published.authorization_id, refused.authorization_id);
+  assert.equal(published.proposal_sha256, updated.proposal_sha256);
+  assert.deepEqual(await readFile(figureTarget), readyBytes);
+  assert.deepEqual(await readdir(join(phase, 'generations')), [published.generation]);
+  assert.equal(JSON.parse(await readFile(commitPath)).generation_id, published.generation);
+  const queue = JSON.parse(await readFile(queuePath));
+  assert.deepEqual(queue.approvals.map(item => item.authorization.authorization_id), [refused.authorization_id, published.authorization_id]);
+  assert.deepEqual(queue.entries.map(item => [item.status, item.authorization_id]), [['published', published.authorization_id]]);
+  t.diagnostic(JSON.stringify({ original_authorization_id: refused.authorization_id, original_proposal: initial.proposal_sha256,
+    code: refused.error.code, difference: { kind: refused.detail.kind, path: refused.detail.path }, old_writes: 0,
+    new_authorization_id: published.authorization_id, new_proposal: updated.proposal_sha256, generation: published.generation }));
+});
+
+async function postrunMainSession(t, f, runRoot) {
+  if (f.postrunMain) return f.postrunMain;
+  const directory = f.root;
+  const runId = basename(runRoot);
+  // Commands under the synthetic vault use the same modules as its captured runtime.
+  for (const folder of ['scripts','Schema','Templates','prompts','Ontology','docs']) {
+    await cp(join(process.cwd(),folder),join(directory,folder),{recursive:true,
+      filter:path=>basename(path)!=='node_modules' && basename(path)!=='__pycache__'});
+  }
+  const host = await hostFixture(t, { directory, publicationEvidenceMode:'synthetic' });
+  const sessionID = 'ses_postrun';
+  host.addSession(sessionID);
+  const history = [];
+  host.histories.set(sessionID, history);
+  const user = async (id, text) => {
+    await host.prompt(sessionID, id, { text });
+    history.push({ type:'user', id, text });
+  };
+  await user('activation', '用 APA 阅读 "'+join(directory, 'Clippings', 'paper.pdf')+'"');
+  const [key] = host.storage.keys();
+  const update = fields => host.storage.set(key, {...host.storage.get(key), ...fields});
+  update({runId, runRoot, activationConfirmed:true, state:'restricted'});
+  const step = async (operation, context={}) => JSON.parse((await host.toolDefinitions.get('apa_step').execute({operation},
+    {sessionID, id:'step-'+operation, messageID:history.at(-1).id, agent:'main',...context})).content);
+  return {step,user,update,host,history,sessionID,binding:()=>host.storage.get(key)};
+}
+
+async function configurePostrunHost(t, f, runId) {
+  const main = await postrunMainSession(t,f,join(f.root,'runs',runId));
+  f.postrunMain = main;
+  const model = {providerID:'fixture',id:'reader'};
+  const properties = Object.fromEntries(['agent','description','prompt','model','sessionID'].map(key=>[key,{type:'string'}]));
+  const hostContext = {model, tools:{subagent:{type:'object',required:['agent','description','prompt'],properties}}};
+  const ctx = main.host.context;
+  ctx.tool.list = async () => ['subagent','read','apa_reading_role'].map(id=>({id}));
+  ctx.agent = {list:async()=>[{id:'general',mode:'subagent'}]};
+  ctx.model = {list:async()=>[model]};
+  main.update({hostContext});
+  main.host.addSession(main.sessionID,{model});
+  const path = join(f.root,'config','apa.local.json');
+  const config = JSON.parse(await readFile(path));
+  config.host = {name:'opencode',dispatch:{tool:'subagent',instruction_argument:'prompt',task_name_argument:'description',
+    model_argument:'model',effort_argument:null,fresh_context:null,fixed_arguments:{agent:'general'},
+    result_handle:{source:'text',pattern:'"agent_id":"([^"]+)"'}}};
+  const choice = {mode:'follow-main'};
+  config.models.science = choice;
+  for (const role of Object.keys(config.models.roles)) config.models.roles[role] = choice;
+  config.parser.python = (await promisify(execFile)('python',['-c','import sys; print(sys.executable)'])).stdout.trim();
+  await writeFile(path,JSON.stringify(config));
+  const runtime = await collectRuntimeEvidence({directory:f.root,binding:main.binding(),
+    host:{ctx,hostContext,getSession:async()=>main.host.sessions.get(main.sessionID)},prepared:f.options});
+  f.profile = f.options.hostProfile = runtime.hostProfile;
+  f.evidence = f.options.evidence = runtime.evidence;
+  f.options.sessionContext = {model:'fixture/reader',effort:null};
+}
+
+async function postrunTranslationRepair(t, {session,runRoot,runId,source,target,action}) {
+  const event = {action_id:action.action_id, observation:observe(action)};
+  await recordReadingEvent(session, {...event,kind:'host_observation'});
+  const data = JSON.parse(await readFile(join(runRoot,'control','science-state.json'))).data;
+  const directory = data.prepared.runControl.reading_first_binding.configured_setup.knowledge_registry.vault_root;
+  const bridge = createBridge({directory});
+  const {assignment:task} = await bridge.inspectAction({runRoot,runId},action);
+  const payload = JSON.parse((await readFile(action.arguments.prompt,'utf8')).split('\n\n').at(-1));
+  const draft = {...target, sections:target.sections.filter(row=>payload.remaining_sections.includes(row.id)),
+    knowledge_content:target.knowledge_content.filter(row=>payload.remaining_knowledge.includes(row.id)),
+    presentation_text:Object.fromEntries(payload.remaining_presentation_text.map(id=>[id,target.presentation_text[id]]))};
+  const missing = draft.enrichment_consumption[0];
+  draft.enrichment_consumption = draft.enrichment_consumption.slice(1);
+  const nativePath = join(runRoot,task.native_path);
+  await writeFile(nativePath,JSON.stringify(draft));
+  writeTranslationProgress({artifactRoot:runRoot,runId,task,sourceView:source,nativeOutput:draft,instructionProfile:'configured-reading-2.4'});
+  const protectedHash = async () => {
+    const {enrichment_consumption,...fields} = JSON.parse(await readFile(nativePath));
+    const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+    return {fields_sha256:sha(JSON.stringify(fields)),progress_sha256:sha(await readFile(join(runRoot,task.progress_path)))};
+  };
+  const before = await protectedHash();
+  const collect = finalize => collectPostrunFixtureRole({session, root:directory, runRoot, action, event:{...event,kind:'result'}, finalize});
+  const [rejected] = await collect();
+  assert.equal(rejected.code,'READING_FIRST_ENRICHMENT_CONSUMPTION_REQUIRED');
+  assert.ok(rejected.gap_ids.includes(missing.gap_id));
+  assert.equal(rejected.next_operation,'resume-role');
+  await recordReadingEvent(session,{kind:'continuation-intent',action_id:action.action_id,
+    execution_id:'postrun-translation-finalize',message:'Restore the missing consumption record.'});
+  const finalize = await nextReadingAction(session);
+  assert.equal(finalize.host_handle,'host-'+action.action_id);
+  const descriptor = await bridge.inspectAction({runId,runRoot},finalize);
+  const scope = await deriveRoleScope(directory,descriptor);
+  const receipt = JSON.parse((await runRoleTool(scope,'restore-translation-enrichment',
+    {directory,runId,content:JSON.stringify([missing])},async()=>{})).content);
+  assert.equal(receipt.status,'updated',JSON.stringify(receipt));
+  await recordReadingEvent(session,{kind:'continuation-receipt',execution_id:finalize.execution_id,
+    observation:withEvidence({execution_id:finalize.execution_id,action_id:finalize.action_id,agent_id:finalize.host_handle,
+      tool_call:{name:finalize.host_action,arguments:finalize.arguments},raw_result_text:'Restored translation metadata',status:'observed'})});
+  const [accepted] = await collect(finalize);
+  assert.equal(accepted.status,'accepted');
+  assert.deepEqual(await protectedHash(),before);
+  t.diagnostic(JSON.stringify({translation_action:action.action_id,finalize:finalize.execution_id,...before}));
+}
+
+async function postrunPublish(t, main, root, complete) {
+  assert.equal((await main.step('next')).status,complete.status);
+  const prepared = await main.step('prepare-publication');
+  assert.equal(prepared.status,'awaiting_approval',JSON.stringify(prepared));
+  const proposal = JSON.parse(await readFile(main.binding().publicationProposal));
+  const rows = proposal.proposal.entries[0].original.summary.publication_tool_bindings.runtime
+    .filter(row=>basename(row.path)==='reading-scoped-presentation-text.mjs');
+  assert.equal(rows.length,1);
+  const [row] = rows;
+  const control = JSON.parse(await readFile(join(main.binding().runRoot,'control','science-state.json')));
+  const snapshot = control.data.prepared.runControl.reading_first_binding.configured_setup.runtime_binding;
+  assert.equal(row.path,join(snapshot.repo_root,'scripts','v3','reading-scoped-presentation-text.mjs'));
+  const bytes = await readFile(row.path);
+  assert.equal(row.byte_length,bytes.length);
+  assert.equal(row.sha256,'sha256:'+createHash('sha256').update(bytes).digest('hex'));
+  const pointer = join(root,'.apa-v3','phase22','COMMITTED.json');
+  await assert.rejects(()=>readFile(pointer),{code:'ENOENT'});
+  await main.user('publication','发布');
+  const published = await main.step('approve');
+  const commit = JSON.parse(await readFile(pointer));
+  const generations = await readdir(join(root,'.apa-v3','phase22','generations'));
+  assert.equal(published.status,'published',JSON.stringify(published));
+  assert.deepEqual(generations,[commit.generation_id]);
+  t.diagnostic(JSON.stringify({authorization_id:published.authorization_id,generation:commit.generation_id,
+    proposal:prepared.proposal_sha256,hashes:prepared.hashes,counts:prepared.counts,file_count:prepared.file_count,runtime_module:row}));
+}
+
+for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor', 'explicit-extra-window', 'retry-editor-across-windows', 'registered-extra-window', 'postrun-plugin', 'postrun-minimum']) test('2.4 continues multiple located original-page Results gaps ('+scenario+')', async t => {
+  const minimum = scenario === 'postrun-minimum';
+  const plugin = scenario === 'postrun-plugin' || minimum;
+  const runId = plugin ? 'run_postrun_synthetic' : 'run';
+  const retryAcrossWindows=scenario==='retry-editor-across-windows';
+  const registeredExtra=scenario==='registered-extra-window' || plugin;
+  const registered=scenario==='registered-retry-editor' || registeredExtra;
+  const retryEditor=scenario==='retry-editor' || scenario==='registered-retry-editor' || retryAcrossWindows;
+  const extraWindow=scenario==='explicit-extra-window' || retryAcrossWindows || registeredExtra;
+  const maxTotalCalls=plugin ? 36 : registeredExtra ? 17 : retryAcrossWindows ? 22 : extraWindow ? 20 : registered ? 17 : 16;
+  const {f, template, runRoot, session:start, accept} = await startSyntheticDrafting(t, {
+    instructionProfile: 'configured-reading-2.4',
+    opencodeFixture:plugin,
+    sessionOptions: {runId,includeRepairs:registered,maxCalls:8,maxTotalCalls,
+      ...(registered ? {enrichmentPolicy:{sources:[],allow_targeted_methods:false}} : {})},
+    prepareTemplate({presentationCatalog, views}) {
+      const second=structuredClone(presentationCatalog.visuals[0]);
+      Object.assign(second,{id:'fig-second',path:`Figures/${runId}/figure-second.png`,label:{en:'Fig. 2','zh-CN':'Figure 2'}});
+      presentationCatalog.visuals.push(second);
+      for (const view of views) view.placements.visuals.push({...view.placements.visuals[0],id:second.id});
+      if (registeredExtra) {
+        const [first]=presentationCatalog.visuals;
+        first.caption={en:'Panels a–b; a, old distribution; b, single model. Panel summary compiled from the registered Results figure index.',
+          'zh-CN':'面板 a–b；a，旧分布；b，单模型。面板摘要据已登记的结果图索引汇编。'};
+        first.chart_types=[{knowledge_id:'method',panel:'a, b',label:{en:'old distribution and single model','zh-CN':'旧分布与单模型'}}];
+      }
+      if (extraWindow) return { evidence:{author_claims:[{id:'abstract-claim',claim:'The abstract describes the comparison.',status:'supported',attribution:'author_interpretation',
+        sources:[{source_id:'paper',locator:{kind:'pdf-page',page:1}}]}]} };
+    },
+  });
+  let session=start;
+  const next=()=>nextReadingAction(session);
+  const submit=async (key,value,action)=>accept(session,action ?? await next(),key,value);
+  const packet=async action=>JSON.parse((await readFile(action.arguments.prompt,'utf8')).split('\n\n').at(-1));
+  const restart=async ()=>{
+    session=await resumeReadingSession({runRoot});
+    await recordReadingEvent(session,{kind:'runtime-evidence',hostProfile:f.profile,evidence:f.evidence});
+  };
+  await submit('zh-CN',template.views[1]);
+  await submit('presentation',template.editor);
+  await recordReadingEvent(session,{kind:'render-assets',renderOptions:{}});
+  const integration=await readOwnedArtifact({artifactRoot:runRoot,artifactId:'integration'});
+  const catalog=JSON.parse(integration.bytes).presentation;
+  const issues=catalog.visuals.map(visual=>({
+    severity:'material',kind:'result-comparison',detail:'Confirm the comparison displayed in '+visual.id+'.',
+    repair_owner:'science',affected_languages:['en','zh-CN'],
+    repair_scope:{status:'located',section_ids:['findings'],knowledge_ids:[],visual_ids:[visual.id],editor_fields:[],
+      ...(registeredExtra ? {chart_panels:[{visual_id:visual.id,panel:'a'},{visual_id:visual.id,panel:'b'}]} : {})},
+    scientific_gap:{id:'verify-'+visual.id,question:'Which comparison is displayed in '+visual.id+'?',
+      impact:'May change the result.',severity:'material',owner_role:'results',
+      source_kind:'original_page',source_ids:[visual.source_id],target_sections:['findings']},
+  }));
+  issues.push({severity:'material',kind:'writing',detail:'Clarify the scope of the conclusion.',repair_owner:'writer',
+    repair_scope:{status:'located',section_ids:['findings'],knowledge_ids:[],visual_ids:[],editor_fields:[]}});
+  const scope=issues.slice(0,2).map((issue,index)=>({issue_id:'issue-'+(index+1),gap_id:issue.scientific_gap.id,
+    source_ids:issue.scientific_gap.source_ids,visual_ids:issue.repair_scope.visual_ids}));
+  assert.equal((await submit('review',{...template.review,issues})).status,registered ? 'revision_required' : 'completed_with_limits');
+  if (!registered) {
+    assert.equal((await next()).status,'completed_with_limits');
+    const plan=await recordReadingEvent(session,{kind:'inspect-continuation'});
+    assert.equal(plan.can_continue,true,JSON.stringify(plan));
+    assert.deepEqual(plan.issue_ids,['issue-1','issue-2','issue-3']);
+    assert.deepEqual(plan.remaining_task_keys,['enrich-late-results','en-r2','zh-CN-r2','presentation-r2','review-r2']);
+    assert.equal(plan.required_additional_calls,0);
+    assert.equal(plan.includes_local_review,true);
+    assert.deepEqual(plan.original_page_results_repair,scope);
+    const authorization={authorization_id:'results-corrections',reason:'Verify located gaps in the registered original PDF.',
+      checkpoint_fingerprint:plan.checkpoint_fingerprint,issue_ids:plan.issue_ids,max_additional_calls:0,max_additional_review_rounds:0};
+    const authorize=changes=>recordReadingEvent(session,{kind:'authorize-continuation',authorization:{...authorization,...changes}});
+    await assert.rejects(()=>authorize({}), /CONTINUATION_SCIENCE_SCOPE_UNAUTHORIZED/);
+    await assert.rejects(()=>authorize({original_page_results_repair:scope.slice(0,1)}), /ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
+    await assert.rejects(()=>authorize({original_page_results_repair:scope,max_additional_calls:1}), /ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
+    assert.equal((await authorize({original_page_results_repair:scope})).status,'authorized');
+  }
+  await restart();
+
+  const results=await next();
+  assert.equal(results.summary.task.id,'enrich-late-results');
+  assert.match(results.arguments.prompt,/enrich-late-results\.txt$/);
+  const input=await packet(results);
+  if (!registered) assert.deepEqual(input.original_page_results_repair.scope,scope);
+  assert.deepEqual(input.original_sources.map(source=>source.id),scope[0].source_ids);
+  assert.equal(input.enrichment_policy.allow_targeted_methods,false);
+  const resolutions=issues.slice(0,2).map(({scientific_gap:gap,repair_scope:repairScope})=>({gap_id:gap.id,classification:'paper_fact',status:'recovered',
+    explanation:'Physical page 1 shows the authorized comparison.',consequence:'Use the original comparison.',
+    target_sections:gap.target_sections,source_ids:gap.source_ids,
+    ...(registeredExtra ? {chart_registration:repairScope.chart_panels.map(row=>({...row,status:'unchanged'}))} : {})}));
+  const output={run_id:runId,role:'results',resolutions};
+  if (!registered) {
+    const wrongPage={...output,visual_corrections:[{visual_id:catalog.visuals[0].id,source_id:catalog.visuals[0].source_id,page:2}]};
+    await assert.rejects(()=>submit('enrich-late-results',wrongPage,results),/ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
+  }
+  await submit('enrich-late-results',output,results);
+  await restart();
+
+  const writer=await next();
+  assert.equal(writer.summary.task.id,'en-r2');
+  assert.deepEqual((await packet(writer)).enrichment_context.resolutions,resolutions);
+  const revised=template.views.map(view=>({...view,enrichment_consumption:resolutions.map(answer=>({gap_id:answer.gap_id,
+    section_heading:view.sections.find(item=>item.id==='findings').heading}))}));
+  if (retryEditor) {
+    for (const view of revised) {
+      const findings=view.sections.find(item=>item.id==='findings');
+      findings.paragraphs[0]+=view.language==='en' ? ' The original pages confirm the revised comparison.' : '原页核对确认修订后的比较。';
+    }
+  }
+  await submit('en-r2',revised[0],writer);
+  const translation=await next();
+  assert.equal(translation.summary.task.id,'zh-CN-r2');
+  await submit('zh-CN-r2',revised[1],translation);
+  const editor=await next();
+  const updatedEditor={...template.editor,views_fingerprint:readingFirstViewsFingerprint(revised)};
+  const recordRetry=async current=>recordReadingEvent(session,{kind:'continuation-receipt',execution_id:current.execution_id,
+    observation:withEvidence({execution_id:current.execution_id,action_id:current.action_id,agent_id:current.host_handle,
+      tool_call:{name:current.host_action,arguments:current.arguments},raw_result_text:'Synthetic Editor returned',status:'observed'})});
+  const collectRetry=current=>recordReadingEvent(session,{kind:'accept-editor-repair',execution_id:current.execution_id,settled:true});
+  let firstEditorRetry;
+  if (retryEditor) {
+    const rejected={...updatedEditor,outside_scope:true};
+    const rejection=await submit('presentation-r2',rejected,editor);
+    assert.equal(rejection.status,'completed_with_limits');
+    assert.equal(rejection.rejection.reason,'READING_FIRST_REPAIR_SCOPE_EXCEEDED');
+    const rejectedArtifact=await readOwnedArtifact({artifactRoot:runRoot,artifactId:rejection.receipt.artifact_id});
+    assert.deepEqual(JSON.parse(rejectedArtifact.bytes),rejected);
+    await restart();
+    let retry=await next();
+    assert.equal(retry.action,'dispatch');
+    assert.equal(retry.kind,'continuation');
+    assert.equal(retry.original_action_id,editor.action_id);
+    assert.equal(retry.host_handle,'host-'+editor.action_id);
+    assert.equal(retry.arguments.target,retry.host_handle);
+    assert.match(retry.arguments.prompt,/Start from prior_editor/);
+    assert.equal(retry.editor_repair_output,'native/presentation-r2-retry-1.json');
+    assert.equal((await next()).code,'HOST_CONTINUATION_OUTCOME_UNKNOWN');
+    await recordRetry(retry);
+    const wait=await next();
+    assert.equal(wait.action,'wait');
+    assert.equal(wait.kind,'editor-retry');
+    assert.equal(wait.execution_id,retry.execution_id);
+    const waitingPlan=await recordReadingEvent(session,{kind:'inspect-continuation'});
+    assert.equal(waitingPlan.can_continue,false);
+    assert.equal(waitingPlan.reason,'READING_SESSION_EDITOR_RETRY_AWAITS_COLLECTION');
+    const manual=await recordReadingEvent(session,{kind:'continuation-intent',action_id:editor.action_id,
+      execution_id:'early-retry',message:'This must wait for the running editor.'});
+    assert.equal(manual.execution_id,retry.execution_id);
+    if (registered) {
+      // A completed host call without a usable output stays charged. A second try must use a new file.
+      const firstRetry=retry;
+      const missing=await collectRetry(firstRetry);
+      assert.equal(missing.code,'READING_SESSION_EDITOR_RETRY_OUTPUT_MISSING');
+      await restart();
+      assert.deepEqual(await collectRetry(firstRetry),missing);
+      retry=await next();
+      assert.equal(retry.host_handle,firstRetry.host_handle);
+      assert.notEqual(retry.execution_id,firstRetry.execution_id);
+      assert.equal(retry.editor_repair_output,'native/presentation-r2-retry-2.json');
+      assert.match(retry.arguments.prompt,/READING_SESSION_EDITOR_RETRY_OUTPUT_MISSING/);
+      await recordRetry(retry);
+    }
+    await writeFile(join(runRoot,retry.editor_repair_output),JSON.stringify(updatedEditor));
+    // Even a valid file is merely a draft while the latest child is still running.
+    assert.equal((await next()).action,'wait');
+    await restart();
+    assert.equal((await next()).execution_id,retry.execution_id);
+    await assert.rejects(()=>recordReadingEvent(session,{kind:'accept-editor-repair',execution_id:retry.execution_id}),/READING_SESSION_CONTINUATION_INVALID/);
+    const accepted=await collectRetry(retry);
+    assert.equal(accepted.status,'pending_review');
+    assert.deepEqual(await collectRetry(retry),accepted);
+    firstEditorRetry={retry,accepted};
+    assert.deepEqual((await readOwnedArtifact({artifactRoot:runRoot,artifactId:rejection.receipt.artifact_id})).bytes,rejectedArtifact.bytes);
+  } else await submit('presentation-r2',updatedEditor,editor);
+  const verifier=await next();
+  const reviewInput=await packet(verifier);
+  assert.equal(reviewInput.review_scope,'local');
+  if (retryEditor) {
+    assert.ok(reviewInput.presentation.notes.some(note=>note.content.includes('The original pages confirm the revised comparison.')));
+    assert.ok(reviewInput.presentation.notes.some(note=>note.content.includes('原页核对确认修订后的比较。')));
+  }
+  assert.equal(verifier.summary.budget.total_limit,maxTotalCalls);
+  const totalUsed=registered && retryEditor ? 17 : retryEditor ? 16 : 15;
+  assert.equal(verifier.summary.budget.total_used,totalUsed);
+  if (extraWindow) {
+    const newIssues=issues.slice(0,2).map(({scientific_gap,...issue})=>({...issue,detail:'Check the remaining comparison for '+issue.repair_scope.visual_ids[0],
+      ...(registeredExtra ? {repair_scope:{...issue.repair_scope,chart_panels:issue.repair_scope.chart_panels.slice(0,1)}} : {})}));
+    const abstractSection=revised[0].sections.find(row=>row.module_id==='abstract');
+    newIssues.unshift({severity:'material',kind:'source-fidelity',repair_owner:'writer',detail:'Check the author abstract on physical page 1.',
+      repair_scope:{status:'located',section_ids:[abstractSection.id],knowledge_ids:[],visual_ids:[],editor_fields:[]}});
+    const sourceRef=page=>({source_id:'paper',locator:{kind:'pdf-page',page}});
+    const limitSection=revised[0].sections.find(row=>row.module_id==='limitations').id;
+    newIssues[2].repair_scope={...newIssues[2].repair_scope,section_ids:['findings',limitSection]};
+    const method=template.review.key_nodes.find(node=>node.kind==='method_application');
+    const keyNodes=[...template.review.key_nodes.filter(node=>node!==method),
+      {...method,section_ids:[...method.section_ids,'findings'],source_refs:[sourceRef(2)]},
+      {...method,section_ids:[...method.section_ids,limitSection],source_refs:[sourceRef(3)]}];
+    if (plugin) {
+      await recordReadingEvent(session, {kind:'host_observation', action_id:verifier.action_id, observation:observe(verifier)});
+      for (let i=0; i<19; i++) {
+        const intent = await recordReadingEvent(session, {kind:'continuation-intent', action_id:verifier.action_id,
+          execution_id:'fixture-review-fragment-'+i, message:'Continue the assigned review.'});
+        assert.equal(intent.status,'prepared',JSON.stringify(intent));
+        const continuation = await next();
+        assert.equal(continuation.action,'dispatch',JSON.stringify(continuation));
+        await recordRetry(continuation);
+      }
+    }
+    assert.equal((await submit('review-r2',{...template.review,key_nodes:keyNodes,issues:newIssues},verifier)).status,'completed_with_limits');
+    await restart();
+    const terminal=await next();
+    assert.equal(terminal.status,'completed_with_limits');
+    assert.equal(terminal.summary.budget.total_used,plugin ? 34 : totalUsed);
+    const extra=await recordReadingEvent(session,{kind:'inspect-continuation'});
+    assert.equal(extra.can_continue,true,JSON.stringify(extra));
+    assert.deepEqual(extra.remaining_task_keys,['enrich-late-results-r3','en-r3','zh-CN-r3','presentation-r3','review-r3']);
+    assert.deepEqual(extra.tasks.map(task=>task.role),['results','english-writer','translation','reading-editor','independent-verifier']);
+    assert.equal(extra.required_additional_calls,registeredExtra ? 3 : 0);
+    assert.equal(extra.required_additional_task_calls,4);
+    assert.equal(extra.max_additional_review_rounds,1);
+    const approvedScope=extra.original_page_results_repair;
+    assert.equal(approvedScope.length,3);
+    assert.deepEqual(approvedScope.map(item=>item.source_refs),registeredExtra
+      ? [[sourceRef(1)],[sourceRef(1)],[sourceRef(1)]] : [[sourceRef(1)],[sourceRef(1),sourceRef(2)],[sourceRef(1),sourceRef(2)]]);
+    if (registeredExtra) assert.deepEqual(approvedScope.slice(1).map(item=>item.chart_panels),newIssues.slice(1).map(issue=>issue.repair_scope.chart_panels));
+    assert.deepEqual(approvedScope[0].visual_ids,[]);
+    assert.equal(extra.issues[0].repair_owner,'writer');
+    const localApproval={authorization_id:'second-local-window', reason:'Approve Results checks plus one extra local review.',
+      checkpoint_fingerprint:extra.checkpoint_fingerprint,issue_ids:extra.issue_ids,max_additional_calls:registeredExtra ? 3 : 0,
+      max_additional_task_calls:4,max_additional_review_rounds:1,original_page_results_repair:approvedScope};
+    const approve=changes=>recordReadingEvent(session,{kind:'authorize-continuation',authorization:{...localApproval,...changes}});
+    await assert.rejects(()=>approve({max_additional_task_calls:3}),/AUTHORIZATION_INVALID/);
+    await assert.rejects(()=>approve({max_additional_review_rounds:0}),/SCIENCE_SCOPE_UNAUTHORIZED/);
+    await assert.rejects(()=>approve({original_page_results_repair:approvedScope.slice(1)}),/ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
+    if (registeredExtra) {
+      await assert.rejects(()=>approve({max_additional_calls:2}),/BUDGET_INSUFFICIENT/);
+      const expanded=structuredClone(approvedScope);
+      expanded[1].chart_panels.push({visual_id:catalog.visuals[0].id,panel:'b'});
+      await assert.rejects(()=>approve({original_page_results_repair:expanded}),/ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
+    }
+    assert.equal((await next()).summary.budget.total_used,plugin ? 34 : totalUsed);
+    let main;
+    if (plugin) {
+      main = await postrunMainSession(t, f, runRoot);
+      const offered = await main.step('inspect-continuation');
+      assert.equal(offered.kind, 'select-continuation-limit', JSON.stringify(offered));
+      assert.equal(offered.minimum_total_limit,39);
+      const limit = minimum ? 39 : 43;
+      const selectionMessage = minimum ? 'selection-minimum' : 'selection';
+      const approvalMessage = minimum ? 'approval-minimum' : 'approval';
+      await main.user(selectionMessage, `总上限 ${limit}`);
+      const selected = await main.step('inspect-continuation');
+      assert.match(selected.proposal, /^sha256:[a-f0-9]{64}$/);
+      await main.user(approvalMessage, selected.approval_reply);
+      const approved = await main.step('authorize-continuation');
+      assert.equal(approved.status,'authorized',JSON.stringify(approved));
+      t.diagnostic(JSON.stringify({selection_message:selectionMessage,selected_limit:limit,continuation_proposal:selected.proposal,
+        approval_message:approvalMessage,authorization_id:approved.authorization_id,cost:selected.cost}));
+      if (minimum) {
+        await restart();
+        const {budget} = await recordReadingEvent(session,{kind:'inspect-continuation'});
+        assert.deepEqual([budget.total_used,budget.original_total_limit,budget.total_limit,budget.additional_limit],[34,36,39,3]);
+        const control = join(runRoot,'control');
+        const checkpointNames = (await readdir(control)).filter(name=>/^reading-checkpoint-\d+\.json$/.test(name))
+          .sort((a,b)=>Number(/\d+/.exec(b)[0])-Number(/\d+/.exec(a)[0]));
+        const {state,checkpoint_fingerprint} = JSON.parse(await readFile(join(control,checkpointNames[0])));
+        const matches = state.continuationAuthorizations.filter(row=>row.authorization.authorization_id===approved.authorization_id);
+        assert.equal(matches.length,1);
+        const [recorded] = matches;
+        assert.deepEqual(recorded.authorization,{...localApproval,authorization_id:approved.authorization_id,reason:selected.approval_reply});
+        assert.deepEqual(recorded.required_keys,extra.remaining_task_keys);
+        assert.equal(recorded.additional_task_calls,4);
+        assert.equal(recorded.baseline_execution_count,34);
+        assert.equal(state.executionLedger.length,34);
+        const prior = await readOwnedArtifact({artifactRoot:runRoot,artifactId:recorded.prior_checkpoint.artifact_id});
+        assert.equal(JSON.parse(prior.bytes).checkpoint_fingerprint,extra.checkpoint_fingerprint);
+        assert.deepEqual(await main.step('authorize-continuation'),approved);
+        t.diagnostic(JSON.stringify({checkpoint:checkpoint_fingerprint,prior_checkpoint:extra.checkpoint_fingerprint,budget,
+          ledger_length:state.executionLedger.length,authorization_id:approved.authorization_id,count:matches.length,
+          additional_task_calls:recorded.additional_task_calls,extra_rounds:recorded.authorization.max_additional_review_rounds}));
+        return;
+      }
+    } else assert.equal((await approve({})).status,'authorized');
+    await restart();
+    const newer=await next(), newInput=await packet(newer);
+    assert.equal(newer.summary.task.id,'enrich-late-results-r3');
+    assert.deepEqual(newInput.original_page_results_repair.scope,approvedScope);
+    const newerResults=newInput.gaps.map(gap=>({gap_id:gap.id,classification:'paper_fact',status:'recovered',
+      explanation:'The assigned page supports this revised explanation.',consequence:'Read the source accurately.',
+      target_sections:gap.target_sections,source_ids:gap.source_ids,source_refs:approvedScope.find(row=>row.gap_id===gap.id).source_refs,
+      ...(approvedScope.find(row=>row.gap_id===gap.id).chart_panels ? {chart_registration:approvedScope.find(row=>row.gap_id===gap.id).chart_panels.map(row=>({...row,status:'unchanged'}))} : {})}));
+    if (plugin) {
+      newerResults[1].explanation = 'The error axis increases upwards. Lower error indicates better performance. The green marker is approximately 2.0234.';
+      newerResults[2].explanation = 'Each category has one aggregate bar per model. The separate proportion panel increases along the horizontal axis.';
+    }
+    const badRef=structuredClone(newerResults);
+    badRef[0].source_refs[0].locator.page=3;
+    await assert.rejects(()=>submit('enrich-late-results-r3',{run_id:runId,role:'results',resolutions:badRef},newer),/ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
+    const revisedPresentation=structuredClone(template.presentationCatalog);
+    const output={run_id:runId,role:'results',resolutions:newerResults};
+    if (registeredExtra) {
+      const [first,second]=revisedPresentation.visuals;
+      const finding=revisedPresentation.map.findings.find(row=>row.section_id==='findings');
+      const [summary,chartLabel,findingLabel]=[ `visuals/${first.id}/caption`, `visuals/${first.id}/chart_types/0/label`, `map/findings/${finding.id}/label` ];
+      const available=newInput.chart_registration.presentation_text_targets;
+      const correction=(address,after)=>{
+        const {gap_id,visual_id,panel,before}=available.find(row=>row.visual_id===first.id && row.address===address);
+        return {gap_id,visual_id,panel,address,before,after};
+      };
+      const corrections=[correction(summary,'grouped averages'),correction(chartLabel,'grouped averages'),
+        correction(findingLabel,'The source finding has been corrected')];
+      assert.ok(!available.some(row=>row.address===`visuals/${second.id}/caption`));
+      await assert.rejects(()=>submit('enrich-late-results-r3',{...output,presentation_text_corrections:[
+        {...corrections[0],before:'single model'},
+      ]},newer),/SCOPED_PRESENTATION_TEXT_INVALID/);
+      output.presentation_text_corrections=corrections;
+      first.caption.en=first.caption.en.replace('old distribution','grouped averages');
+      first.caption['zh-CN']=first.caption['zh-CN'].replace('旧分布','分组均值');
+      first.chart_types[0].label={en:'grouped averages and single model','zh-CN':'分组均值与单模型'};
+      finding.label={en:'The source finding has been corrected','zh-CN':'已修正原始发现'};
+    }
+    await submit('enrich-late-results-r3',output,newer);
+    await restart();
+    const v3=revised.map(view=>({...view,enrichment_consumption:[...resolutions,...newerResults].map(answer=>({gap_id:answer.gap_id,
+      section_heading:view.sections.find(item=>item.id===answer.target_sections[0]).heading}))}));
+    if (registeredExtra) v3[1]=originalLanguageFixtureViews(v3,revisedPresentation,'en')[1];
+    await submit('en-r3',v3[0]);
+    if (plugin) await postrunTranslationRepair(t, {session,runRoot,runId,source:v3[0],target:v3[1],action:await next()});
+    else await submit('zh-CN-r3',v3[1]);
+    const latestEditor={...template.editor,views_fingerprint:readingFirstViewsFingerprint(v3)};
+    if (retryAcrossWindows) {
+      const roundThreeEditor=await next();
+      const invalid=structuredClone(latestEditor);
+      invalid.argument.question.text.en='Q'.repeat(241);
+      invalid.argument.conclusion.text.en='C'.repeat(301);
+      invalid.argument.claims[0].evidence['zh-CN']='证'.repeat(131);
+      const rejection=await submit('presentation-r3',invalid,roundThreeEditor);
+      assert.equal(rejection.rejection.reason,'READING_FIRST_REPAIR_SCOPE_EXCEEDED');
+      assert.deepEqual(rejection.rejection.fields,['argument.question.text.en']);
+      await restart();
+      const inspected=await recordReadingEvent(session,{kind:'inspect-continuation'});
+      assert.equal(inspected.reason,'READING_FIRST_EDITOR_RETRY_AVAILABLE');
+      assert.equal(inspected.editor_retry.action_id,roundThreeEditor.action_id);
+      assert.deepEqual(inspected.editor_retry.scope_fields,['argument.question.text.en']);
+      const evidenceField='argument.claims['+invalid.argument.claims[0].id+'].evidence.zh-CN';
+      assert.deepEqual(inspected.editor_retry.validation.map(({field})=>field),['argument.conclusion.text.en',evidenceField]);
+      const retry=await next();
+      assert.equal(retry.action,'dispatch');
+      assert.equal(retry.original_action_id,roundThreeEditor.action_id);
+      assert.equal(retry.host_handle,'host-'+roundThreeEditor.action_id);
+      assert.equal(retry.editor_repair_output,'native/presentation-r3-retry-1.json');
+      assert.match(retry.arguments.prompt,/Revert these out-of-scope changes to prior_editor: argument\.question\.text\.en/);
+      assert.match(retry.arguments.prompt,/evidence\.zh-CN","language":"zh-CN","actual_length":131,"max_length":130/);
+      await recordRetry(retry);
+      await restart();
+      assert.equal((await next()).execution_id,retry.execution_id);
+      await writeFile(join(runRoot,retry.editor_repair_output),JSON.stringify(latestEditor));
+      assert.equal((await collectRetry(retry)).status,'pending_review');
+      await restart();
+      assert.deepEqual(await collectRetry(firstEditorRetry.retry),firstEditorRetry.accepted);
+    } else if (plugin) {
+      const editorAction = await next();
+      const accepted = await packet(editorAction);
+      assert.equal(accepted.views_fingerprint,readingFirstViewsFingerprint(accepted.views));
+      await submit('presentation-r3',{...latestEditor,views_fingerprint:accepted.views_fingerprint},editorAction);
+    } else await submit('presentation-r3',latestEditor);
+    const extraVerifier=await next(), extraInput=await packet(extraVerifier);
+    assert.equal(extraInput.review_scope,'local');
+    assert.deepEqual(extraInput.review_source_refs,registeredExtra ? [sourceRef(1)] : [sourceRef(1),sourceRef(2)]);
+    assert.equal(extraVerifier.summary.budget.total_used,plugin ? 40 : maxTotalCalls+(registeredExtra ? 3 : 0));
+    assert.equal(extraVerifier.summary.budget.total_limit,maxTotalCalls+(plugin ? 7 : registeredExtra ? 3 : 0));
+    const finalReview = plugin ? {...template.review,issues:[
+      {severity:'minor',kind:'figure-wording',detail:'Distinguish increasing axis values from decreasing error as the preferred direction.'},
+      {severity:'minor',kind:'figure-reading',detail:'Label the value read from the green marker as approximate.'},
+      {severity:'minor',kind:'figure-wording',detail:'Identify the horizontal proportion axis.'},
+    ]} : template.review;
+    assert.equal((await submit('review-r3',finalReview,extraVerifier)).status,'reading_complete');
+    await restart();
+    const complete=await next();
+    assert.equal(complete.status,'reading_complete');
+    if (registeredExtra) {
+      const source=await inspectReadingFirstPublicationSource(complete.publication_source);
+      assert.deepEqual(source.presentation.visuals[0].caption,revisedPresentation.visuals[0].caption);
+      assert.deepEqual(source.presentation.visuals[0].chart_types,revisedPresentation.visuals[0].chart_types);
+      assert.deepEqual(source.presentation.map.findings,revisedPresentation.map.findings);
+      const [en,zh]=['en','zh-CN'].map(language=>source.candidate.notes.find(note=>note.language===language).content);
+      assert.match(en,/grouped averages and single model/);
+      assert.match(en,/a, grouped averages; b, single model/);
+      assert.match(en,/The source finding has been corrected/);
+      assert.match(zh,/分组均值与单模型/);
+      assert.match(zh,/a，分组均值；b，单模型/);
+      assert.match(zh,/已修正原始发现/);
+      if (plugin) await postrunPublish(t, main, f.root, complete);
+    }
+    assert.equal((await readOwnedArtifact({artifactRoot:runRoot,artifactId:'reading-review-r2'})).receipt.role,'independent-verifier');
+    return;
+  }
+  assert.equal((await submit('review-r2',template.review,verifier)).status,'reading_complete');
+  await restart();
+  const complete=await next();
+  assert.equal(complete.status,'reading_complete');
+  assert.equal(complete.summary.budget.total_used,totalUsed);
+  assert.deepEqual((await readOwnedArtifact({artifactRoot:runRoot,artifactId:'integration'})).bytes,integration.bytes);
+  assert.deepEqual(JSON.parse(await readFile(join(runRoot,'reading/review.json'),'utf8')).issues,issues);
 });
 
 for (const scenario of ['controller','verifier','missing-science','explicit-id']) test('unroutable review retains original bytes: '+scenario,async t=>{

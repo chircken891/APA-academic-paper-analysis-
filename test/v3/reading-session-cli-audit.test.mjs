@@ -547,3 +547,44 @@ test('CLI requires precise rebind before acknowledging a boundary in a frozen CL
  assert.equal(methods.role, 'methods');
  assert.equal(methods.summary.budget.total_used, 2);
 });
+
+test('CLI can inspect and apply an exact rebind while the frozen controller cannot restore', async t => {
+ const f = await boundaryFixture(t);
+ const checkout = await copiedRuntime(f);
+ const cli = join(checkout, 'scripts/v3/reading-session-cli.mjs');
+ const module = join(checkout, 'scripts/v3/reading-session.mjs');
+ const repaired = await readFile(module, 'utf8');
+ const frozen = repaired.replace('  const science = await restoreScienceController({ statePath, prepared, tasks, payloads, brokerConfig });',
+  "  fail('SYNTHETIC_FROZEN_RESTORE_FAILED');");
+ assert.notEqual(repaired, frozen);
+ await writeFile(module, frozen);
+ const issued = await f.create(cli);
+ assert.equal(issued.role, 'evidence');
+ await writeFile(module, repaired);
+ const next = () => f.run(process.execPath, [cli, 'next', '--run-root', f.runRoot, '--export-dir', f.exportDir, '--runtime-input', f.runtimeInput]);
+ await assert.rejects(next(), { stderr: /SYNTHETIC_FROZEN_RESTORE_FAILED/ });
+ const invoke = async event => {
+  const processCall = f.run(process.execPath, [cli, 'event', '--run-root', f.runRoot, '--input', '-', '--runtime-input', f.runtimeInput]);
+  processCall.child.stdin.end(JSON.stringify(event));
+  return JSON.parse((await processCall).stdout);
+ };
+ const before = await ownedBytes(f);
+ const { current_snapshot_hash, ...scope } = await invoke({ kind: 'inspect-runtime-rebind' });
+ assert.match(current_snapshot_hash, /^sha256:[a-f0-9]{64}$/);
+ assert.deepEqual(scope.changed_files.map(file => file.path), ['scripts/v3/reading-session.mjs']);
+ assert.deepEqual(await ownedBytes(f), before);
+ const evidence = Buffer.from('Synthetic registered evidence');
+ const evidencePath = join(f.root, 'rebind-evidence.txt');
+ await writeFile(evidencePath, evidence);
+ const approval = { ...scope, run_id: 'run', authorization_id: 'fixture-rebind',
+  test_evidence: [{ path: evidencePath, sha256: digest(evidence), byte_length: evidence.length }] };
+ await assert.rejects(invoke({ kind: 'rebind', approval: { ...approval, checkpoint_fingerprint: digest('another checkpoint') } }), { stderr: /READING_SESSION_APPROVAL_INVALID/ });
+ assert.deepEqual(await ownedBytes(f), before);
+ const rebound = await invoke({ kind: 'rebind', approval });
+ assert.equal(rebound.code, 'READING_SESSION_RUNTIME_RESTART_REQUIRED');
+ assert.equal(rebound.runtime_fingerprint, approval.current_runtime_fingerprint);
+ const resumed = JSON.parse((await next()).stdout);
+ assert.equal(resumed.action, 'reconcile');
+ assert.equal(resumed.action_id, issued.action_id);
+ assert.equal(resumed.summary.budget.total_used, issued.summary.budget.total_used);
+});

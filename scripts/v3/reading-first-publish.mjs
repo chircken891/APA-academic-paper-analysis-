@@ -36,14 +36,23 @@ function matchesPublicationCount(text, count) {
   return (tens ? digits.indexOf(tens) : 1) * 10 + (ones ? digits.indexOf(ones) : 0) === count;
 }
 
-export function isReadingFirstPublicationAuthorization(authorization, count = 1) {
-  const reply = authorization?.user_reply;
-  if (typeof authorization?.authorization_id !== 'string' || !authorization.authorization_id.trim() || typeof reply !== 'string') return false;
+function publicationInstruction(reply) {
+  if (typeof reply !== 'string') return undefined;
   const [command, ...followup] = reply.trim().replace(/[。！!]$/u, '').split(/[。！!]/u).map(part => part.trim());
   // Only recognize instructions for recording or fixing existing issues after publication.
   const followupInstruction = /^(?:记录(?:各篇?|每篇)?笔记的?残留问题(?:[，,]\s*发布后(?:直接)?修改(?:正式)?笔记)?|(?:小|轻微)问题(?:留到|放到)发布后(?:再(?:处理|修改|修复))?|发布后(?:直接)?修改(?:正式)?笔记)$/u;
-  if (!followup.every(part => followupInstruction.test(part))) return false;
-  const instruction = command.replace(/^(?:请|确认|同意)?(?:做好必要修复后[，,]?\s*)?/u, '');
+  if (!followup.every(part => followupInstruction.test(part))) return undefined;
+  return command.replace(/^(?:请|确认|同意)?(?:做好必要修复后[，,]?\s*)?/u, '');
+}
+
+export function isSingleReadingFirstPublicationReply(reply) {
+  return ['发布', '发布并覆盖'].includes(publicationInstruction(reply));
+}
+
+export function isReadingFirstPublicationAuthorization(authorization, count = 1) {
+  if (typeof authorization?.authorization_id !== 'string' || !authorization.authorization_id.trim()) return false;
+  const instruction = publicationInstruction(authorization.user_reply);
+  if (instruction === undefined) return false;
   if (count === 1 && ['发布', '发布并覆盖'].includes(instruction)) return true;
   if (/^(?:全部发布|发布所有未发布的?笔记)$/u.test(instruction)) return true;
   const batch = /^([1-9][0-9]*|[一二三四五六七八九两]|[二三四五六七八九]?十[一二三四五六七八九]?)\s*篇\s*全部发布$/u.exec(instruction);

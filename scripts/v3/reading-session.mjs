@@ -3,11 +3,13 @@ import { statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { inspectApaConfig, checkHostProfile, evaluateReadingPreflight, resolveApaConfig } from '../lib/apa-config.mjs';
 import { isActiveReadingRole } from '../lib/reading-preflight.mjs';
 import { CODEX_HOST_DISPATCH, createConfiguredApaRoleModelPolicy, validateApaRoleModelPolicy, validHostDispatch, OPENCODE_GO_BACKEND, validExternalApiBudget } from '../apa-model-policy.mjs';
 import { prepareConfiguredReading, configuredScienceVisualAssignment, getConfiguredReadingDispatchArguments, materializeConfiguredReadingCandidate, DEFAULT_CONFIGURED_INSTRUCTION_PROFILE } from './configured-reading.mjs';
 import { continuationParentSessionCode, resolveHostContinuation } from '../lib/apa-host-capabilities.mjs';
+import { isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
 import { buildReadingActionSummary } from './reading-action-summary.mjs';
 import { readBatchRun, updateBatchCheckpoint, writeBatchCheckpoint } from './reading-batch-summary.mjs';
 import { readCommittedReadingFirstKnowledgeRegistry } from './reading-first-knowledge-registry.mjs';
@@ -15,7 +17,7 @@ import { assertReadingFirstRegisteredSourcesCurrent } from './reading-first-publ
 import { readingFirstUsedMethodSources } from './reading-first-runtime.mjs';
 import { recordReadingFirstPaperIdentityCorrection } from './reading-first-runtime.mjs';
 import { assertReadingSourceOutputPath, assertReadingSourceUnchanged, READ_ONLY_SOURCE_ACCESS, readRegisteredSourceMatchMetadata } from './reading-source-policy.mjs';
-import { checkTranslationProgress, evaluateTranslationContinuation } from './reading-translation-progress.mjs';
+import { checkTranslationProgress, evaluateTranslationContinuation, findTranslationKnowledgeLinkIssue, inspectTranslationLockedConflict } from './reading-translation-progress.mjs';
 import { getScienceBudgetSummary, getSciencePendingContinuations, getScienceContinuation, reserveScienceContinuation, markScienceContinuationDispatched, recordScienceContinuationReceipt, recordScienceComputerControlObservation, getScienceComputerControlReport } from './science-controller.mjs';
 import { assertReadingBindingCurrent, getReadingBudgetSummary, getReadingPendingContinuations, reserveReadingContinuation, markReadingContinuationDispatched, recordReadingContinuationReceipt } from './reading-first-runtime.mjs';
 import { buildReadingSessionTasks } from './reading-session-tasks.mjs';
@@ -30,8 +32,10 @@ import { closeReadingRuntimeRun, cleanupReadingRuntimeRun, readReadingRuntimeTer
 import { prepareReadingSessionExecution, readReadingSessionExecution, retryReadingSessionCleanup } from './reading-session-cli.mjs';
 import { createOwnedArtifactBroker, commitOwnedArtifact, readOwnedArtifact } from './owned-artifact-store.mjs';
 import { recoverReadingFirstRejectedEditor, authorizeReadingFirstContinuation, inspectReadingFirstContinuation, annotateReadingFirstReviewScope, inspectReadingFirstSavedCandidate, registerReadingFirstUserRevision, finalizeReadingFirstUserRevision, retainReviewedReadingFirstCandidate, recordReadingFirstKnowledgeIdentityResolution, recordReadingFirstRendererKnowledgeRepair, recordReadingFirstResourceRepair, getReadingFirstRenderedResources } from './reading-first-runtime.mjs';
+import { inspectReadingFirstEditorRetry, acceptReadingFirstEditorRetry, readingFirstEditorRetryAcceptances } from './reading-first-runtime.mjs';
 import { createScienceController, restoreScienceController, getScienceState, prepareScienceRequests, getScienceRequest, recordScienceDispatchIntent, recordScienceHostObservation, acceptScienceResult, createScienceHandoff, getScienceCompactionReminder } from './science-controller.mjs';
-import { fingerprintReadingFirst, restoreReadingFirstRuntime, snapshotReadingFirstRuntime, getReadingFirstPendingRequests, getReadingFirstState, recordReadingFirstRequestEvent, getReadingFirstRequestEvents, acceptReadingFirstResult, createReadingFirstEnrichmentRequests, createReadingFirstDraftRequests, createReadingFirstPresentationRequest, createReadingFirstReviewRequest, createReadingFirstRevisionRequests, validateReadingFirstRenderRepair, getReadingCompactionReminder, captureReadingFirstPublicationSource, inspectReadingFirstHostTransfer, setReadingFirstHostTransfer } from './reading-first-runtime.mjs';
+import { candidateInventoryIdentity } from './reading-candidate-rendering.mjs';
+import { compactReadingFirstCheckpoint, fingerprintReadingFirst, restoreReadingFirstRuntime, snapshotReadingFirstRuntime, getReadingFirstPendingRequests, getReadingFirstState, recordReadingFirstRequestEvent, getReadingFirstRequestEvents, acceptReadingFirstResult, createReadingFirstEnrichmentRequests, createReadingFirstDraftRequests, createReadingFirstPresentationRequest, createReadingFirstReviewRequest, createReadingFirstRevisionRequests, validateReadingFirstRenderRepair, getReadingCompactionReminder, captureReadingFirstPublicationSource, inspectReadingFirstHostTransfer, setReadingFirstHostTransfer } from './reading-first-runtime.mjs';
 
 const sessions = new WeakMap();
 const delegatedSessions = new WeakMap();
@@ -44,6 +48,9 @@ const clone = value => structuredClone(value);
 const validRenderOptions = value => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => ['targetRegistry', 'existingTargets', 'knowledgeRegistry'].includes(key));
 const same = (a, b) => fingerprintReadingFirst(a) === fingerprintReadingFirst(b);
 const stateOf = session => { const state = sessions.get(session); if (!state) fail('READING_SESSION_REQUIRED'); return state; };
+const translationKnowledgeApplicationError = 'RF_OBSIDIAN_KNOWLEDGE_APPLICATION_INVALID';
+const translationEnrichmentError = 'READING_FIRST_ENRICHMENT_CONSUMPTION_REQUIRED';
+const translationEnrichmentSourceConflict = 'READING_FIRST_ENRICHMENT_SOURCE_CONFLICT';
 // These output checks run before acceptReadingFirstResult commits or consumes the task.
 const resumableResultCodes = new Set([
   'READING_FIRST_EDITOR_SCHEMA_INVALID',
@@ -66,10 +73,13 @@ const resumableResultCodes = new Set([
   'READING_FIRST_EDITOR_ARGUMENT_PATH_INVALID',
   'READING_FIRST_VIEW_INVALID',
   'READING_FIRST_VIEW_LAYOUT_INVALID',
+  'READING_FIRST_REPAIR_SCOPE_EXCEEDED',
   'READING_FIRST_TRANSLATION_STRUCTURE_INVALID',
-  'READING_FIRST_ENRICHMENT_CONSUMPTION_REQUIRED',
+  translationEnrichmentError,
+  'READING_FIRST_CHART_REGISTRATION_REQUIRED',
+  'READING_FIRST_CHART_REGISTRATION_INVALID',
   'RF_OBSIDIAN_KNOWLEDGE_CONTENT_INVALID',
-  'RF_OBSIDIAN_KNOWLEDGE_APPLICATION_INVALID',
+  translationKnowledgeApplicationError,
   'READING_FIRST_REVIEW_INVALID',
 ]);
 const capability = (state, task) => state.broker.issueCapability({ runId: state.prepared.runControl.run_id, actorId: task.owner_actor_id, role: task.role, artifactPath: task.artifact_path, revision: task.revision });
@@ -124,9 +134,12 @@ function withSessionConsumer(state, work) {
 async function runtimeCheckpointBasis(state) {
   const science = await readBoundScienceState(state.prepared.paths.runRoot);
   const receipts = [];
+  let missing = false;
   for (const task of state.checkpoints) {
     const found = await existingControl(state, task);
-    if (found) receipts.push({ path: task.artifact_path, sha256: found.receipt.sha256 });
+    if (!found) { missing = true; continue; }
+    if (missing) fail('READING_SESSION_CHECKPOINT_CONFLICT');
+    receipts.push({ path: task.artifact_path, sha256: found.receipt.sha256 });
   }
   return { science: science.fingerprint, receipts };
 }
@@ -191,6 +204,13 @@ async function readControllerSessionMetadata(state, pendingCheckpoint) {
       || !validCompactionHistory(latest?.compaction_pauses, value.compaction_pauses, runId)) fail('READING_SESSION_METADATA_CONFLICT', { path });
     if (latest?.host_transfer && (!value.host_transfer || !same(latest.host_transfer, value.host_transfer))) fail('READING_SESSION_METADATA_CONFLICT', { path });
     if (value.host_transfer && !latest?.host_transfer) await verifySavedHostTransfer(state, value.host_transfer);
+    const priorEditorRejections = latest?.editor_retry_rejections ?? [];
+    const editorRejections = value.editor_retry_rejections ?? [];
+    if (!Array.isArray(editorRejections) || editorRejections.length < priorEditorRejections.length
+      || editorRejections.length > priorEditorRejections.length + 1
+      || editorRejections.some(row => !text(row?.execution_id) || row.result?.status !== 'rejected' || !text(row.result.code))
+      || new Set(editorRejections.map(row => row.execution_id)).size !== editorRejections.length
+      || priorEditorRejections.some((row, index) => !same(row, editorRejections[index]))) fail('READING_SESSION_METADATA_CONFLICT', { path });
     const item = value.approvals[previousApprovals.length];
     if (value.approvals.length > previousApprovals.length) {
       if (!item?.previous || !item.current || !item.approval || !same(item.previous, manifest)
@@ -219,6 +239,7 @@ async function readSessionMetadata(state) {
   state.renderOptions = latest?.render_options === undefined ? undefined : clone(latest.render_options);
   state.rendererRepairReady = latest?.renderer_repair_ready === true;
   state.translationStop = clone(latest?.translation_stop ?? null);
+  state.editorRetryRejections = clone(latest?.editor_retry_rejections ?? []);
   state.hostTransfer = clone(latest?.host_transfer ?? null);
   state.compactionPauses = clone(latest?.compaction_pauses ?? []);
 }
@@ -280,6 +301,7 @@ function sessionMetadata(state, approvals = state.approvals) {
   return { schema_version: 'reading-session-state-2.2', run_id: state.prepared.runControl.run_id, approvals: clone(approvals),
     ...(state.renderOptions !== undefined ? { render_options: clone(state.renderOptions) } : {}), renderer_repair_ready: state.rendererRepairReady === true, ...(state.translationStop ? { translation_stop: clone(state.translationStop) } : {}),
     ...(state.hostTransfer ? { host_transfer: clone(state.hostTransfer) } : {}),
+    ...(state.editorRetryRejections?.length ? { editor_retry_rejections: clone(state.editorRetryRejections) } : {}),
     ...(state.compactionPauses?.length ? { compaction_pauses: clone(state.compactionPauses) } : {}) };
 }
 
@@ -397,10 +419,17 @@ async function sealInitialPreflight(state) {
 const checkpointBindings = (brokerConfig, runId, actorId) => brokerConfig.authorized_bindings.filter(row => row.run_id === runId && row.actor_id === actorId && row.role === 'control' && /^control\/reading-checkpoint-\d+\.json$/.test(row.artifact_path)).map(row => ({ artifact_id: `reading-checkpoint-${row.revision}`, artifact_path: row.artifact_path, revision: row.revision, owner_actor_id: actorId, role: 'control' })).sort((a, b) => Number(a.revision) - Number(b.revision));
 function extendsSnapshot(later, earlier) {
   const a = later.state, b = earlier.state;
+  // The checkpoint fingerprint already validated these JSON values. Equal inventory
+  // rows are common and need no repeated canonical serialization.
+  const equal = (left, right) => isDeepStrictEqual(left, right) || same(left, right);
   if (a.callsUsed < b.callsUsed || a.reviews < b.reviews) return false;
   if (b.reviewExtension && (!a.reviewExtension || !same(a.reviewExtension,b.reviewExtension))) return false;
   if ((b.continuationAuthorizations ?? []).some((row,index)=>!a.continuationAuthorizations?.[index] || !same(a.continuationAuthorizations[index],row))) return false;
   if (b.repairContinuation && (!a.repairContinuation || !same(a.repairContinuation,b.repairContinuation))) return false;
+  const editorRetryAcceptances = readingFirstEditorRetryAcceptances(a);
+  const priorEditorRetryAcceptances = readingFirstEditorRetryAcceptances(b);
+  if (editorRetryAcceptances.length < priorEditorRetryAcceptances.length
+    || priorEditorRetryAcceptances.some((row, index) => !equal(row, editorRetryAcceptances[index]))) return false;
   if (b.resourceRepair && (!a.resourceRepair || !same(a.resourceRepair, b.resourceRepair))) return false;
   if (b.paperIdentityCorrection && (!a.paperIdentityCorrection || !same(a.paperIdentityCorrection, b.paperIdentityCorrection))) return false;
   if (b.rendererKnowledgeResolutions && (!a.rendererKnowledgeResolutions || !same(a.rendererKnowledgeResolutions, b.rendererKnowledgeResolutions))) return false;
@@ -416,7 +445,8 @@ function extendsSnapshot(later, earlier) {
   }
   for (const key of ['observations', 'requestLog', 'enrichmentRecords', 'enrichmentSources', 'repairRecoveries', 'reviewScopeNotes', 'candidateInventories', 'user_revisions', 'userRevisionChecks', 'userRevisionWithdrawals', 'knowledgeIdentityResolutions']) {
     const left = a[key] ?? [], right = b[key] ?? [];
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length < right.length || right.some((item, index) => !same(item, left[index]))) return false;
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length < right.length || right.some((item, index) =>
+      !equal(item, left[index]) && (key !== 'candidateInventories' || !equal(candidateInventoryIdentity(item), candidateInventoryIdentity(left[index]))))) return false;
   }
   const acceptedReviews = snapshot => snapshot.request_entries.filter(entry => entry.consumed && entry.request.task.role === 'independent-verifier').length;
   if (acceptedReviews(a) === acceptedReviews(b) && b.review && (!a.review || !same(a.review, b.review))) return false;
@@ -479,11 +509,18 @@ async function archiveUnreceiptedRebind(state, reference) {
   await unlink(source);
 }
 
+function sameCheckpointContent(left, right) {
+  if (left.checkpoint_fingerprint === right.checkpoint_fingerprint) return true;
+  const normalized = ({checkpoint_fingerprint, state, ...header}) => ({...header, state: {...state,
+    ...(state.candidateInventories ? {candidateInventories: state.candidateInventories.map(candidateInventoryIdentity)} : {})}});
+  return same(normalized(left), normalized(right));
+}
+
 async function saveReading(state, snapshot = snapshotReadingFirstRuntime(state.reading)) {
   const task = state.checkpoints[state.nextCheckpoint];
   if (!task) fail('CONTROL_CHECKPOINT_CAPACITY');
   let receipt;
-  try { receipt = await commitControl(state, task, snapshot); }
+  try { receipt = await commitControl(state, task, compactReadingFirstCheckpoint(state.reading, snapshot)); }
   catch (error) { state.poisoned = true; throw error; }
   state.nextCheckpoint++; state.checkpointReceipt = receipt; return receipt;
 }
@@ -552,10 +589,10 @@ export async function resumeReadingSession({ runRoot, readOnly = false, inspectP
   return execution.consumerHeld ? resume() : withReadingRuntimeConsumer(execution, resume);
 }
 
-async function resumeSession({ runRoot, readOnly, inspectPause }, execution) {
+async function resumeSession({ runRoot, readOnly, inspectPause, maintenanceOnly = false }, execution) {
   if (!text(runRoot) || !isAbsolute(runRoot)) fail('READING_SESSION_ROOT_INVALID');
   const root = resolve(runRoot), statePath = controlPath(root);
-  const envelope = JSON.parse(await readFile(statePath, 'utf8'));
+  const envelope = maintenanceOnly ? await readBoundScienceState(root) : JSON.parse(await readFile(statePath, 'utf8'));
   const data = envelope.data;
   if (!data?.prepared || resolve(data.prepared.paths.runRoot) !== root) fail('READING_SESSION_STATE_INVALID');
   const { prepared, tasks, brokerConfig, payloads = {} } = data;
@@ -583,7 +620,7 @@ async function resumeSession({ runRoot, readOnly, inspectPause }, execution) {
       else await registerReadingRuntimeSnapshotReference({ ...location, manifest: state.runtimeBinding, expectedFingerprint: reference.fingerprint });
     }
   }
-  if (state.runtimeRestartRequired) return wrap(state);
+  if (maintenanceOnly || state.runtimeRestartRequired) return wrap(state);
   const drift = runtimeInspection(state);
   if (drift.status === 'drift') { state.resumed = true; return wrap(state); }
   const last = state.approvals.at(-1);
@@ -617,23 +654,25 @@ async function resumeSession({ runRoot, readOnly, inspectPause }, execution) {
     if (transferred.controller) { state.reading = transferred.controller; state.handoff = transferred.handoff; state.broker = transferred.broker; state.checkpointReceipt = transferred.checkpointReceipt; }
     else {
       state.handoff = transferred.handoff; state.broker = transferred.broker; state.checkpointReceipt = transferred.checkpointReceipt;
-      const candidates = [{ receipt: state.checkpointReceipt, snapshot: JSON.parse((await readOwnedArtifact({ artifactRoot: root, artifactId: state.checkpointReceipt.artifact_id })).bytes) }];
-      let gap = false;
-      for (let i = 3; i < checkpoints.length; i++) {
+      // Checkpoints repeat large inventories. Validate them in order without retaining the full history.
+      let latest, gap = false;
+      for (let i = 2; i < checkpoints.length; i++) {
         const found = await existingControl(state, checkpoints[i]);
         if (!found) { gap = true; continue; }
-        if (gap) fail('READING_SESSION_CHECKPOINT_CONFLICT');
-        candidates.push({ receipt: found.receipt, snapshot: JSON.parse(found.bytes) }); state.nextCheckpoint = i + 1;
-      }
-      let latest = candidates[0];
-      for (const candidate of candidates) {
+        if (gap || i === 2 && !same(found.receipt, state.checkpointReceipt)) fail('READING_SESSION_CHECKPOINT_CONFLICT');
+        const candidate = { receipt: found.receipt, snapshot: JSON.parse(found.bytes) };
         const restored = await restoreReadingFirstRuntime({ handoff: state.handoff, runControl: transferred.runControl, checkpointReceipt: candidate.receipt });
-        if (!restored.ok) fail(restored.errors[0].code);
+        if (!restored.ok) fail(restored.errors[0].code, restored.errors[0].details);
         candidate.controller = restored.controller;
-        const forward = extendsSnapshot(candidate.snapshot, latest.snapshot), backward = extendsSnapshot(latest.snapshot, candidate.snapshot);
-        if (!forward && !backward || forward && backward && !same(candidate.snapshot, latest.snapshot)) fail('READING_SESSION_CHECKPOINT_CONFLICT');
-        if (forward) latest = candidate;
+        if (!latest) latest = candidate;
+        else {
+          const forward = extendsSnapshot(candidate.snapshot, latest.snapshot), backward = extendsSnapshot(latest.snapshot, candidate.snapshot);
+          if (!forward && !backward || forward && backward && !sameCheckpointContent(candidate.snapshot, latest.snapshot)) fail('READING_SESSION_CHECKPOINT_CONFLICT');
+          if (forward) latest = candidate;
+        }
+        state.nextCheckpoint = i + 1;
       }
+      if (!latest) fail('READING_SESSION_CHECKPOINT_CONFLICT');
       state.checkpointReceipt = latest.receipt; state.reading = latest.controller;
       const reviewEntry = [...latest.snapshot.state.request_entries].reverse().find(entry => entry.request.task.role === 'independent-verifier' && entry.payload?.presentation);
       if (reviewEntry) state.reviewedPresentation = clone(reviewEntry.payload.presentation);
@@ -892,6 +931,78 @@ export async function nextReadingAction(session, { ackCompactionBoundary, pauseR
   }));
 }
 
+const editorRetryRejection = (state, executionId) => state.editorRetryRejections?.find(row => row.execution_id === executionId)?.result;
+function latestUnacceptedEditorRetry(snapshot) {
+  const row = snapshot.executionLedger?.findLast(item =>
+    item.task_id === snapshot.rejection?.task_id && item.context?.editor_repair_output);
+  if (row && !readingFirstEditorRetryAcceptances(snapshot).some(item => item.execution_id === row.execution_id)) return row;
+}
+const waitForEditorRetry = row => ({ action: 'wait', kind: 'editor-retry', stage: 'reading', status: 'revising',
+  action_id: row.action_id, original_action_id: row.context.continuation_request.action_id,
+  execution_id: row.execution_id, host_handle: row.handle });
+function pendingEditorCollection(state) {
+  if (!state.reading) return;
+  const snapshot = snapshotReadingFirstRuntime(state.reading).state;
+  const row = latestUnacceptedEditorRetry(snapshot);
+  if (row && !editorRetryRejection(state, row.execution_id)) return row;
+}
+
+async function acceptSessionEditorRetry(state, event) {
+  if (!state.reading || state.preflight.status !== 'pass') fail('READING_SESSION_RECOVERY_PREFLIGHT_REQUIRED');
+  const { execution_id: executionId, settled, host_outcome: hostOutcome } = event;
+  if (!text(executionId) || settled !== true || hostOutcome !== undefined && hostOutcome !== 'incomplete') fail('READING_SESSION_CONTINUATION_INVALID');
+  const snapshot = snapshotReadingFirstRuntime(state.reading).state;
+  const accepted = readingFirstEditorRetryAcceptances(snapshot).find(row => row.execution_id === executionId);
+  if (accepted) return clone(accepted.result);
+  const rejected = editorRetryRejection(state, executionId);
+  if (rejected) return clone(rejected);
+  const row = latestUnacceptedEditorRetry(snapshot);
+  if (row?.execution_id !== executionId || row.status !== 'observed' || row.receipt?.status !== 'observed') fail('READING_SESSION_CONTINUATION_INVALID');
+  if (state.nextCheckpoint >= state.checkpoints.length - 1) return checkpointCapacity();
+  let result;
+  if (hostOutcome === 'incomplete') result = { status: 'rejected', code: 'READING_SESSION_EDITOR_RETRY_HOST_INCOMPLETE' };
+  else {
+    const output = await lstat(join(state.prepared.paths.runRoot, row.context.editor_repair_output)).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    result = output ? await acceptReadingFirstEditorRetry({ controller: state.reading, executionId })
+      : { status: 'rejected', code: 'READING_SESSION_EDITOR_RETRY_OUTPUT_MISSING' };
+  }
+  if (result.status === 'pending_review') {
+    await saveReading(state);
+    state.presentation = null;
+  } else if (result.status === 'rejected') {
+    if (!availableSessionSlots(state)) return checkpointCapacity();
+    state.editorRetryRejections = [...(state.editorRetryRejections ?? []), { execution_id: executionId, result: clone(result) }];
+    await saveSessionMetadata(state);
+  }
+  return result;
+}
+
+async function continueRejectedEditor(state) {
+  const snapshot = snapshotReadingFirstRuntime(state.reading).state;
+  const previous = latestUnacceptedEditorRetry(snapshot);
+  const rejection = previous && editorRetryRejection(state, previous.execution_id);
+  // A host dispatch receipt can arrive while the child is still writing the output.
+  if (previous && !rejection) return waitForEditorRetry(previous);
+  const retry = inspectReadingFirstEditorRetry({ controller: state.reading });
+  if (!retry) {
+    if (rejection && getReadingBudgetSummary({ controller: state.reading }).remaining_total < 2) {
+      return { action: 'reconcile', code: 'READING_FIRST_CALL_BUDGET_EXHAUSTED',
+        action_id: previous.context.continuation_request.action_id,
+        message: 'The rejected Editor needs one continuation and the local review needs one reserved execution.' };
+    }
+    return;
+  }
+  if (state.nextCheckpoint >= state.checkpoints.length - 4) return checkpointCapacity();
+  return continuationIntent(state, {
+    action_id: retry.action_id, execution_id: randomUUID(),
+    message: rejection ? 'Previous retry was rejected: ' + rejection.code + '\n'
+      + JSON.stringify({ fields: rejection.fields ?? [], scope_fields: rejection.scope_fields, validation: rejection.validation })
+      : 'Correct the rejected Reading Editor submission within the existing review scope.',
+  });
+}
+
 async function nextSessionAction(session, reply) {
   const state = stateOf(session);
   const blocker = sessionBlocker(state);
@@ -900,8 +1011,8 @@ async function nextSessionAction(session, reply) {
     const { action_id, decision, final_rejection } = state.translationStop;
     const entry = final_rejection && snapshotReadingFirstRuntime(state.reading).state.request_entries.find(row => row.request.emittedStep.action_id === action_id);
     const finalizations = entry ? finalizeContinuations(state, entry.request.task.task_id) : [];
-    if (!finalizations.length) return decision.action === 'complete' ? { ...clone(decision), action: 'provide-input', kind: 'accept-translation' } : clone(decision);
-    if (finalizations.length !== 1 || finalizations[0].status !== 'prepared') return { action: 'reconcile', code: 'READING_TRANSLATION_FINAL_INVALID', action_id };
+    if (!finalizations.length) return decision.action === 'complete' ? translationAcceptanceAction(state.translationStop) : clone(decision);
+    if (finalizations.length !== 1 || finalizations[0].status !== 'prepared') return translationFinalInvalid(action_id, final_rejection);
     if (state.nextSessionCheckpoint >= state.sessionCheckpoints.length) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
     // The reading checkpoint reserved this execution before the stop could be cleared.
     state.translationStop = null;
@@ -924,6 +1035,7 @@ async function nextSessionAction(session, reply) {
     } else await markScienceContinuationDispatched({ controller: state.science, executionId: continuation.execution_id });
     return { action: 'dispatch', kind: 'continuation', stage, execution_id: continuation.execution_id, action_id: continuation.action_id,
       original_action_id: continuation.context?.continuation_request?.action_id, host_handle: continuation.handle,
+      ...(continuation.context?.editor_repair_output ? { editor_repair_output: continuation.context.editor_repair_output } : {}),
       host_action: continuation.tool, arguments: continuation.arguments, run_id: state.prepared.runControl.run_id };
   }
   if (!state.reading) {
@@ -973,7 +1085,12 @@ async function nextSessionAction(session, reply) {
     return {action:'reconcile',code:continuation.can_continue ? 'READING_FIRST_CALL_BUDGET_EXHAUSTED' : continuation.reason,continuation};
   }
   if (current.status === 'review_unroutable') return { action:'provide-input', kind:'review-scope', routing:current.routing };
-  if (current.status === 'completed_with_limits') return { action: 'complete', status: current.status, publishable: false,continuation:await inspectContinuation() };
+  if (current.status === 'completed_with_limits') {
+    const recovery = await continueRejectedEditor(state);
+    if (recovery?.recorded) return nextSessionAction(session, reply);
+    if (recovery) return recovery;
+    return { action: 'complete', status: current.status, publishable: false, continuation: await inspectContinuation() };
+  }
   if (current.status === 'reading_complete') {
     if (!state.presentation && state.reviewedPresentation) {
       if (!state.resources || !state.renderOptions) return { action: 'provide-input', kind: 'render-assets' };
@@ -1086,13 +1203,58 @@ async function nextSessionAction(session, reply) {
   return { action: 'dispatch', stage: 'reading', ...intent, input_fingerprint: request.emittedStep.input_fingerprint, run_id: state.prepared.runControl.run_id, port: request.emittedStep.port };
 }
 
-async function readingProgress(state, entry, expectedCompleted) {
-  let nativeOutput;
-  try { nativeOutput = JSON.parse(await readFile(join(state.prepared.paths.runRoot, entry.request.task.native_path), 'utf8')); }
-  catch (error) { if (error.code !== 'ENOENT') throw Object.assign(new Error('READING_TRANSLATION_PROGRESS_RECONCILE'), { code: 'READING_TRANSLATION_PROGRESS_RECONCILE' }); }
-  return checkTranslationProgress({ artifactRoot: state.prepared.paths.runRoot, task: entry.request.task, runId: state.prepared.runControl.run_id,
+function translationAcceptanceAction({ action_id, decision, final_rejection }) {
+  return { ...clone(decision), action: 'provide-input', kind: 'accept-translation', action_id,
+    code: final_rejection ? 'READING_TRANSLATION_FINALIZE_REQUIRED' : 'READING_TRANSLATION_RESULT_REQUIRED',
+    ...(final_rejection?.code === translationEnrichmentError ? { final_rejection: publicTranslationRejection(final_rejection) } : {}),
+    message: final_rejection
+      ? 'The controller must resume the original Translation task once to correct the rejected final draft.'
+      : 'The controller must collect the original Translation result for validation.' };
+}
+
+function publicTranslationRejection({ native_fields_fingerprint, ...diagnostic }) {
+  return diagnostic;
+}
+
+function translationFinalInvalid(action_id, final_rejection) {
+  return { action: 'reconcile', code: 'READING_TRANSLATION_FINAL_INVALID', action_id,
+    ...(final_rejection ? {
+      final_rejection: publicTranslationRejection(final_rejection),
+      message: 'The original Translation has used its one finalization attempt. Latest validation code: ' + final_rejection.code,
+    } : {}) };
+}
+
+async function readNativeTranslation(state, entry) {
+  try {
+    const bytes = await readFile(join(state.prepared.paths.runRoot, entry.request.task.native_path));
+    return { nativeOutput: JSON.parse(bytes.toString('utf8')),
+      nativeOutputFingerprint: 'sha256:' + createHash('sha256').update(bytes).digest('hex') };
+  } catch (error) { if (error.code !== 'ENOENT') fail('READING_TRANSLATION_PROGRESS_RECONCILE'); }
+  return {};
+}
+
+async function translationProgressOptions(state, entry) {
+  return { artifactRoot: state.prepared.paths.runRoot, task: entry.request.task, runId: state.prepared.runControl.run_id,
     instructionProfile: state.prepared.runControl.reading_first_binding.configured_setup?.instruction_profile,
-    sourceView: entry.payload.source_view, nativeOutput, expectedCompleted });
+    sourceView: entry.payload.source_view, input: entry.request.packet.backend.configuration.translation_inputs,
+    ...await readNativeTranslation(state, entry) };
+}
+
+async function inspectFinalTranslationKnowledgeRejection(state, actionId, knowledgeId) {
+  const profile = state.prepared.runControl.reading_first_binding.configured_setup?.instruction_profile;
+  if (!isContentCompleteReadingProfile(profile) || !text(knowledgeId)) return;
+  const entry = snapshotReadingFirstRuntime(state.reading).state.request_entries.find(row => row.request.emittedStep.action_id === actionId);
+  if (!entry) return;
+  const { nativeOutput } = await readNativeTranslation(state, entry);
+  const sourceView = entry.payload.source_view;
+  const issue = findTranslationKnowledgeLinkIssue({ sourceView, nativeOutput, knowledgeId });
+  if (!issue) return;
+  const progress = checkTranslationProgress({ artifactRoot: state.prepared.paths.runRoot, task: entry.request.task,
+    runId: state.prepared.runControl.run_id, instructionProfile: profile, sourceView, nativeOutput });
+  const decision = evaluateTranslationContinuation({ progress });
+  if (decision.action === 'complete' && progress.completed_sections[issue.section_id]) {
+    return { decision, finalRejection: { code: translationKnowledgeApplicationError, ...issue } };
+  }
 }
 
 async function continuationIntent(state, event) {
@@ -1107,13 +1269,20 @@ async function continuationIntent(state, event) {
   }
   const continuation = state.hostProfile?.capabilities?.task_continuation?.continuation;
   const requiresParentSession = continuation?.requires_same_parent_session === true;
-  let handle, taskId, role, entry, progress, translationDecision, scopeOutput, originalDispatchArguments, originalParentSessionId;
+  let handle, taskId, role, entry, progress, translationDecision, translationRecovery, scopeOutput, editorRetry, originalDispatchArguments, originalParentSessionId;
   if (state.reading) {
     entry = snapshotReadingFirstRuntime(state.reading).state.request_entries.find(row => row.request.emittedStep.action_id === event.action_id);
     if (entry?.request.emittedStep.port === OPENCODE_GO_BACKEND) fail('READING_EXTERNAL_API_LOCAL_RECOVERY_REQUIRED');
     const current=getReadingFirstState(state.reading);
     if (current.status==='review_unroutable' && entry?.consumed && entry.request.task.role==='independent-verifier') scopeOutput='native/'+entry.request.task.task_id+'-scope.json';
-    if (!entry || (entry.consumed && !scopeOutput) || !entry.events?.host_observation
+    if (current.status === 'completed_with_limits' && entry?.consumed && entry.request.task.role === 'reading-editor') {
+      const previous = pendingEditorCollection(state);
+      if (previous?.context.continuation_request.action_id === event.action_id) {
+        return waitForEditorRetry(previous);
+      }
+      editorRetry = inspectReadingFirstEditorRetry({ controller: state.reading, actionId: event.action_id });
+    }
+    if (!entry || (entry.consumed && !scopeOutput && !editorRetry) || !entry.events?.host_observation
       || entry.events.host_observation.payload?.status === 'outcome_unknown') fail('READING_SESSION_CONTINUATION_INVALID');
     const observed = ingestObservedRunStep({ packet: entry.request.packet, emittedStep: entry.request.emittedStep,
       run: { run_id: state.prepared.runControl.run_id }, observation: entry.events.host_observation.payload });
@@ -1148,26 +1317,62 @@ async function continuationIntent(state, event) {
     const routing=getReadingFirstState(state.reading).routing;
     message+='\nSupply only the missing fields for these existing issue IDs. Preserve the original review file and all scientific judgments. Write an array of {issue_id, fields} to '+join(state.prepared.paths.runRoot,scopeOutput)+'\n'+JSON.stringify(routing);
   }
+  if (editorRetry) message += '\n' + editorRetry.feedback + '\nOutput file: ' + join(state.prepared.paths.runRoot, editorRetry.native_path);
+  const revisionRejection = Object.entries(entry?.events ?? {}).findLast(([key]) => key.startsWith('revision_rejection:'))?.[1].payload;
+  if (revisionRejection) {
+    const { code, fields, gap_ids, knowledge_id, section_ids, visual_id, panels, validation } = revisionRejection;
+    message += '\nThe previous output was rejected. Correct the original output using these frozen validation diagnostics:\n'
+      + JSON.stringify({ code, fields, gap_ids, knowledge_id, section_ids, visual_id, panels, validation });
+    if (validation) message += '\nApply the method-index rule to all affected entries in both languages before submitting.';
+  }
   if (entry?.request.task.role === 'translation') {
-    try { progress = await readingProgress(state, entry); }
-    catch (error) { if (error.message === 'READING_TRANSLATION_PROGRESS_RECONCILE') return { action: 'reconcile', code: error.message, action_id: event.action_id }; throw error; }
+    const sourceConflict = state.translationStop?.action_id === event.action_id ? state.translationStop.decision : undefined;
+    if (sourceConflict?.code === translationEnrichmentSourceConflict) return clone(sourceConflict);
+    const finalized = finalizeContinuations(state, taskId).at(-1);
+    const previousRejection = finalized?.context.translation_decision.final_rejection;
+    if (previousRejection?.code === translationEnrichmentError) {
+      return translationFinalInvalid(event.action_id, state.translationStop?.final_rejection ?? previousRejection);
+    }
+    let options;
+    try {
+      options = await translationProgressOptions(state, entry);
+      progress = checkTranslationProgress(options);
+    } catch (error) {
+      if (error.message !== 'READING_TRANSLATION_PROGRESS_RECONCILE') throw error;
+      const conflict = options && inspectTranslationLockedConflict(options);
+      if (!conflict) return { action: 'reconcile', code: error.message, action_id: event.action_id };
+      progress = conflict.progress;
+      translationRecovery = { locked_conflicts: conflict.lockedConflicts, native_output_fingerprint: options.nativeOutputFingerprint };
+      message += '\nThe previous revision conflicts with locked translation fragments. Omit every locked fragment from the owned output. Keep valid edits and checkpoint the corrected output.';
+    }
     const rows = (snapshotReadingFirstRuntime(state.reading).state.executionLedger ?? []).filter(row => row.kind === 'continuation' && row.task_id === taskId && row.status === 'observed');
     translationDecision = evaluateTranslationContinuation({ progress, previousProgress: rows.at(-1)?.context?.translation_progress, priorUnknownZeroProgress: rows.filter(row => row.context?.translation_decision?.unknown_zero_progress_retry).length, stopReason: event.stop_reason });
     // A complete manifest whose final output was rejected allows one finalize-only continuation.
-    const rejection = translationDecision.action === 'complete' && state.translationStop?.action_id === event.action_id ? state.translationStop.final_rejection : undefined;
+    const rejection = !translationRecovery && translationDecision.action === 'complete' && state.translationStop?.action_id === event.action_id ? state.translationStop.final_rejection : undefined;
     if (rejection) {
-      if (finalizeContinuations(state, taskId).length) return { action: 'reconcile', code: 'READING_TRANSLATION_FINAL_INVALID', action_id: event.action_id };
+      if (finalized) return translationFinalInvalid(event.action_id, rejection);
       translationDecision = { ...translationDecision, finalize_only: true, final_rejection: clone(rejection) };
       message += '\nThe previous final output was rejected (' + rejection.code + '). Validate and finalize the complete original output JSON.';
-    } else if (translationDecision.action !== 'continue') {
+    } else if (translationDecision.action !== 'continue' && !(translationRecovery && translationDecision.action === 'complete')) {
       state.translationStop = { action_id: event.action_id, execution_id: event.execution_id, decision: clone(translationDecision), stop_reason: clone(event.stop_reason ?? { kind: 'unknown' }) };
       await saveSessionMetadata(state);
-      return translationDecision.action === 'complete' ? { ...translationDecision, action: 'provide-input', kind: 'accept-translation' } : translationDecision;
+      return translationDecision.action === 'complete' ? translationAcceptanceAction(state.translationStop) : translationDecision;
     }
+    const scopedLink = rejection?.code === translationKnowledgeApplicationError && text(rejection.knowledge_id);
+    const scopedEnrichment = rejection?.code === translationEnrichmentError;
     message += '\nRead the original frozen input references from ' + entry.request.instruction_file.path
-      + '. Preserve every completed translation fragment. Translate only the following remaining IDs, then finalize and validate the complete original output JSON.\n'
+      + (scopedLink
+        ? '. In section ' + rejection.section_id + ', paragraph ' + (rejection.paragraph_index + 1) + ', restore the source Markdown link target apa-knowledge:' + rejection.knowledge_id
+          + ' around the corresponding existing translated label. If the host provides restore-translation-link, call it with that exact translated label. Preserve every character of the translated text and all other fields. Write only the original translation output JSON and do not call translation-checkpoint or rewrite the progress manifest.\n'
+        : scopedEnrichment
+          ? '. Modify only the top-level enrichment_consumption array in the existing owned JSON. Submit one entry for each listed gap_id using the specified section_heading exactly, or choose the existing translated heading that incorporates the resolution from section_headings. If the host provides restore-translation-enrichment, send those entries as a JSON array in content. The tool removes the listed unknown or malformed entries. Preserve every other field and the progress manifest. Do not call translation-checkpoint.\n'
+          : translationRecovery
+            ? '. Submit the view metadata and only the following remaining IDs. The Controller adds the immutable locked fragments. Keep enrichment_consumption gap IDs and their exact translated section headings from the accepted source view.\n'
+            : '. Preserve every completed translation fragment. Translate only the following remaining IDs, then finalize and validate the complete original output JSON.\n')
       + JSON.stringify({ remaining_sections: progress.remaining_sections, remaining_knowledge: progress.remaining_knowledge,
         ...(progress.remaining_presentation_text === undefined ? {} : { remaining_presentation_text: progress.remaining_presentation_text }),
+        ...(translationRecovery ? { locked_conflicts: translationRecovery.locked_conflicts } : {}),
+        ...(scopedEnrichment ? publicTranslationRejection(rejection) : {}),
         progress_path: join(state.prepared.paths.runRoot, entry.request.task.progress_path), source_fingerprint: progress.source_fingerprint });
   }
   const transfer = entry?.request.packet.backend.configuration.host_transfer_authorization_id;
@@ -1180,7 +1385,9 @@ async function continuationIntent(state, event) {
   const input = { executionId: event.execution_id, actionId: `${event.action_id}:continuation:${event.execution_id}`, handle, tool: host.host_action,
     arguments: host.arguments, context: { continuation_request: requestIdentity, host_evidence: host.evidence,
       ...(requiresParentSession ? { parent_session_id: originalParentSessionId } : {}), ...(scopeOutput ? {review_scope_output:scopeOutput} : {}),
-      ...(progress ? { translation_progress: progress } : {}), ...(translationDecision ? { translation_decision: translationDecision, stop_reason: clone(event.stop_reason ?? { kind: 'unknown' }) } : {}) } };
+      ...(editorRetry ? { editor_repair_output: editorRetry.native_path } : {}),
+      ...(progress ? { translation_progress: progress } : {}), ...(translationRecovery ? { translation_recovery: translationRecovery } : {}),
+      ...(translationDecision ? { translation_decision: translationDecision, stop_reason: clone(event.stop_reason ?? { kind: 'unknown' }) } : {}) } };
   let row;
   if (state.reading) {
     if (state.nextCheckpoint >= state.checkpoints.length - 3) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
@@ -1198,7 +1405,17 @@ async function continuationReceipt(state, event) {
   if (!row) fail('READING_SESSION_CONTINUATION_INVALID');
   if (row.context?.translation_progress && event.observation.status === 'observed') {
     const entry = snapshotReadingFirstRuntime(state.reading).state.request_entries.find(item => item.request.task.task_id === row.task_id);
-    await readingProgress(state, entry, row.context.translation_progress);
+    const { translation_decision: decision, translation_progress: expectedCompleted, translation_recovery: recovery } = row.context;
+    const options = await translationProgressOptions(state, entry);
+    try { checkTranslationProgress({ ...options, expectedCompleted, finalRejection: decision?.finalize_only ? decision.final_rejection : undefined }); }
+    catch (error) {
+      if (error.message !== 'READING_TRANSLATION_PROGRESS_RECONCILE' || !recovery
+        || options.nativeOutputFingerprint !== recovery.native_output_fingerprint) throw error;
+      // A native host can acknowledge the handle before the child replaces the rejected output.
+      const conflict = inspectTranslationLockedConflict(options);
+      if (conflict?.progress.progress_fingerprint !== expectedCompleted.progress_fingerprint
+        || !isDeepStrictEqual(conflict?.lockedConflicts, recovery.locked_conflicts)) throw error;
+    }
   }
   if (!state.reading) return recordScienceContinuationReceipt({ controller: state.science, executionId: event.execution_id, receipt: event.observation });
   if (state.nextCheckpoint >= state.checkpoints.length - 1) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
@@ -1331,6 +1548,21 @@ async function inspectRuntimeRebind(state) {
     checkpoint_fingerprint: await runtimeCheckpoint(state), changed_files: describeReadingRuntimeChanges(previous, current), current_snapshot_hash: current.snapshot_hash };
 }
 
+/** Inspect or apply an exact runtime approval without restoring any reading controller. */
+export async function maintainReadingRuntimeBinding(execution, event) {
+  const inspection = event?.kind === 'inspect-runtime-rebind';
+  if ((!inspection && event?.kind !== 'rebind') || !snapshotBinding(execution?.manifest)
+    || resolve(execution.manifest.source_code_root) !== CODE_ROOT) fail('READING_SESSION_RUNTIME_REBIND_UNAVAILABLE');
+  return withReadingRuntimeConsumer(execution, async () => {
+    if (await readReadingRuntimeTerminal(execution)) fail('READING_SESSION_TERMINATED');
+    const session = await resumeSession({ runRoot: execution.runRoot, readOnly: inspection, maintenanceOnly: true }, { ...execution, consumerHeld: true });
+    const state = stateOf(session);
+    if (state.runtimeRestartRequired) fail('READING_SESSION_RUNTIME_RESTART_REQUIRED');
+    runtimeInspection(state);
+    return inspection ? inspectRuntimeRebind(state) : rebindRuntime(state, event.approval);
+  });
+}
+
 async function inspectHostTransfer(state) {
   if (!state.reading) fail('READING_SESSION_HOST_TRANSFER_UNAVAILABLE');
   if (state.hostTransfer) return { can_transfer: false, reason: 'READING_SESSION_HOST_TRANSFER_ALREADY_RECORDED',
@@ -1413,7 +1645,7 @@ async function terminateRuntime(state, event) {
   const hostRunning = reading
     ? snapshotReadingFirstRuntime(state.reading).state.request_entries.some(entry => entry.events?.intent && !entry.consumed)
     : Object.values(getScienceState(state.science).roles).some(role => ['outcome_unknown', 'observed'].includes(role.status));
-  if (hostRunning || pendingContinuations(state).some(row => row.status !== 'prepared')) fail('READING_SESSION_TERMINAL_HOST_ACTIVE');
+  if (hostRunning || pendingEditorCollection(state) || pendingContinuations(state).some(row => row.status !== 'prepared')) fail('READING_SESSION_TERMINAL_HOST_ACTIVE');
   return closeReadingRuntimeRun({ ...runtimeLocation(state), manifest: state.runtimeBinding, consumerHeld: true, deferCleanup: true,
     terminal: { status: event.kind === 'terminate' ? 'terminated' : 'completed_with_limits', authorization_id: event.authorization_id, user_reply: event.user_reply } });
 }
@@ -1485,10 +1717,14 @@ async function recordSessionEvent(session, event = {}) {
   }
   if (event.kind === 'inspect-continuation') {
     if (!state.reading) fail('READING_SESSION_RECOVERY_PREFLIGHT_REQUIRED');
+    const currentEditor = pendingEditorCollection(state);
+    if (currentEditor) return { ...waitForEditorRetry(currentEditor), can_continue: false, reason: 'READING_SESSION_EDITOR_RETRY_AWAITS_COLLECTION' };
     return inspectReadingFirstContinuation({controller:state.reading,checkpointReceipt:state.checkpointReceipt,originalPageChartRepair:event.original_page_chart_repair});
   }
   if (event.kind === 'authorize-continuation') {
     if (!state.reading || state.preflight.status!=='pass') fail('READING_SESSION_RECOVERY_PREFLIGHT_REQUIRED');
+    const currentEditor = pendingEditorCollection(state);
+    if (currentEditor) return waitForEditorRetry(currentEditor);
     const before=snapshotReadingFirstRuntime(state.reading);
     if (state.nextCheckpoint>=state.checkpoints.length-1 && !before.state.continuationAuthorizations?.some(row=>row.authorization.authorization_id===event.authorization?.authorization_id)) return {action:'reconcile',code:'CONTROL_CHECKPOINT_CAPACITY'};
     const result=await authorizeReadingFirstContinuation({controller:state.reading,checkpointReceipt:state.checkpointReceipt,authorization:event.authorization});
@@ -1505,6 +1741,7 @@ async function recordSessionEvent(session, event = {}) {
     state.presentation=null;
     return result;
   }
+  if (event.kind === 'accept-editor-repair') return acceptSessionEditorRetry(state, event);
   if (event.kind === 'knowledge-identity-resolution') {
     if (!state.reading || state.preflight.status !== 'pass') fail('READING_SESSION_RECOVERY_PREFLIGHT_REQUIRED');
     if (state.nextCheckpoint >= state.checkpoints.length - 1) return { action: 'reconcile', code: 'CONTROL_CHECKPOINT_CAPACITY' };
@@ -1608,17 +1845,76 @@ async function recordSessionEvent(session, event = {}) {
   try { result = await acceptReadingFirstResult({ controller: state.reading, request, observation: payload, capability: () => capability(state, request.task), terminalCheckpoint: snapshot => saveReading(state, snapshot) }); }
   catch (error) {
     const stopped = state.translationStop?.action_id === event.action_id && state.translationStop.decision?.action === 'complete';
-    const finalized = finalizeContinuations(state, request.task.task_id).at(-1);
-    // Only a rejected final translation body spends the single finalize-only continuation.
+    const translation = request.task.role === 'translation';
+    const finalized = translation ? finalizeContinuations(state, request.task.task_id).at(-1) : undefined;
     const code = error.code ?? error.message, content = /^READING_FIRST_(?:VIEW|TRANSLATION)_/.test(code);
-    const translationFinal = request.task.role === 'translation' && (stopped || finalized);
-    const repeated = stopped && state.translationStop.final_rejection !== undefined && same(state.translationStop.final_rejection, { code });
-    if (translationFinal && content && !repeated) {
-      state.translationStop = { ...(stopped ? state.translationStop : { action_id: event.action_id, execution_id: finalized.execution_id, decision: clone(finalized.context.translation_decision), stop_reason: { kind: 'unknown' } }), final_rejection: { code } };
+    let decision = stopped ? state.translationStop.decision : finalized?.context.translation_decision;
+    let finalRejection = content ? { code } : undefined;
+    if (translation && code === translationEnrichmentError) {
+      finalRejection = { code, ...error.details, native_fields_fingerprint: error.translationFieldsFingerprint };
+      if (!decision && !finalized) {
+        try {
+          const entry = snapshotReadingFirstRuntime(state.reading).state.request_entries.find(item => item.request.emittedStep.action_id === event.action_id);
+          const options = await translationProgressOptions(state, entry);
+          decision = evaluateTranslationContinuation({ progress: checkTranslationProgress(options) });
+        } catch (cause) { error.cause ??= cause; }
+      }
+    }
+    if (finalized?.context.translation_decision.final_rejection?.code === translationEnrichmentError
+      && ['READING_FIRST_REPAIR_SCOPE_EXCEEDED', 'READING_TRANSLATION_PROGRESS_RECONCILE'].includes(code)) {
+      finalRejection = { code, ...error.details };
+    }
+    if (translation && code === translationKnowledgeApplicationError) {
+      if (finalized) finalRejection = { code };
+      else {
+        const repair = await inspectFinalTranslationKnowledgeRejection(state, event.action_id, error.knowledge_id).catch(cause => { error.cause ??= cause; });
+        if (repair) {
+          decision = repair.decision;
+          finalRejection = repair.finalRejection;
+        }
+      }
+    }
+    const translationFinal = translation && decision?.action === 'complete';
+    const repeated = stopped && finalRejection && state.translationStop.final_rejection !== undefined && same(state.translationStop.final_rejection, finalRejection);
+    if (translationFinal && finalRejection && !repeated) {
+      state.translationStop = { ...(stopped ? state.translationStop : { action_id: event.action_id,
+        ...(finalized ? { execution_id: finalized.execution_id } : {}), decision: clone(decision), stop_reason: { kind: 'unknown' } }), final_rejection: finalRejection };
       try { await saveSessionMetadata(state); }
       catch (saveError) { error.cause = saveError; }
     }
-    if (!translationFinal && resumableResultCodes.has(code)) error.recovery = { action: 'continuation-intent', action_id: event.action_id, code };
+    const scopedRecovery = finalRejection?.knowledge_id || finalRejection?.code === translationEnrichmentError;
+    if (translation && code === translationEnrichmentSourceConflict) {
+      error.recovery = { action: 'reconcile', action_id: event.action_id, code, ...error.details };
+      if (!state.translationStop?.decision || !same(state.translationStop.decision, error.recovery)) {
+        state.translationStop = { action_id: event.action_id, decision: clone(error.recovery) };
+        try { await saveSessionMetadata(state); }
+        catch (saveError) { error.cause ??= saveError; }
+      }
+    } else if (translationFinal && finalized && finalRejection) {
+      error.recovery = translationFinalInvalid(event.action_id, finalRejection);
+    } else if ((!translationFinal || scopedRecovery) && resumableResultCodes.has(code)) {
+      error.recovery = { action: 'continuation-intent', action_id: event.action_id, code, ...(scopedRecovery ? publicTranslationRejection(finalRejection) : {}) };
+      const attempt = error.writerRevision ?? error.resultsChartRepair ?? error.editorValidation;
+      if (attempt) {
+        const diagnostic = { ...error.recovery,
+          ...(error.writerRevision ? { writer_revision:true } : {}),
+          ...(error.resultsChartRepair ? { results_chart_repair:true } : {}),
+          ...(error.editorValidation ? { validation:attempt.validation } : {}),
+          ...(Array.isArray(error.details?.fields) ? { fields: error.details.fields } : {}),
+          ...(Array.isArray(error.details?.gap_ids) ? { gap_ids: error.details.gap_ids } : {}),
+          ...(text(error.knowledge_id) ? { knowledge_id:error.knowledge_id } : {}),
+          ...(Array.isArray(attempt.section_ids) ? { section_ids:attempt.section_ids } : {}),
+          ...(text(error.details?.visual_id) ? { visual_id:error.details.visual_id } : {}),
+          ...(Array.isArray(error.details?.panels) ? { panels:error.details.panels } : {}),
+        };
+        error.recovery = diagnostic;
+        const eventKey = 'revision_rejection:' + attempt.sha256;
+        if (!prior[eventKey]) {
+          recordReadingFirstRequestEvent({ controller:state.reading, request, eventKey, payload:{...diagnostic, ...attempt} });
+          await saveReading(state);
+        }
+      }
+    }
     throw error;
   }
   if (result.checkpoint_required === false && result.status === 'completed_with_limits') return result;

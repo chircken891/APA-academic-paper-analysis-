@@ -150,6 +150,10 @@ async function run() {
     || Object.keys(options).some(key => !['run-root', 'action-id', 'runtime-input'].includes(key)))) fail('READING_CLI_EXTERNAL_INPUT_INVALID');
   const bytes = command === 'create' ? await inputBytes(options.input) : null;
   const input = bytes && JSON.parse(bytes.toString('utf8'));
+  // Maintenance can recover a run whose frozen reading controller cannot load its checkpoint.
+  const eventBytes = command === 'event' && !options['raw-result'] && !options.source && !options['export-dir']
+    ? await inputBytes(options.input) : null;
+  const event = eventBytes && JSON.parse(eventBytes.toString('utf8'));
   const execution = command === 'create'
     ? await prepareReadingSessionExecution(input)
     : await readReadingSessionExecution(options['run-root']);
@@ -159,13 +163,23 @@ async function run() {
       return;
     }
     if (command !== 'event' || options['runtime-input'] || options['raw-result'] || options.source) fail('READING_SESSION_TERMINATED');
-    const event = JSON.parse((await inputBytes(options.input)).toString('utf8'));
-    const result = await retryReadingSessionCleanup(execution, event);
+    const result = await retryReadingSessionCleanup(execution, event ?? JSON.parse((await inputBytes(options.input)).toString('utf8')));
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     return;
   }
   if (execution) {
     if (process.env.APA_READING_CLI_SNAPSHOT && process.env.APA_READING_CLI_SNAPSHOT !== execution.manifest.fingerprint) fail('READING_SESSION_RUNTIME_RESTART_REQUIRED');
+    if (['inspect-runtime-rebind', 'rebind'].includes(event?.kind) && resolve(execution.manifest.source_code_root) === CODE_ROOT) {
+      if (Object.keys(options).some(key => !['run-root', 'input', 'runtime-input'].includes(key))) fail('READING_CLI_ARGUMENT_INVALID');
+      if (options['runtime-input']) {
+        const runtime = JSON.parse((await inputBytes(options['runtime-input'])).toString('utf8'));
+        if (runtime?.kind !== 'runtime-evidence') fail('READING_CLI_RUNTIME_INPUT_INVALID');
+      }
+      const { maintainReadingRuntimeBinding } = await import('./reading-session.mjs');
+      const result = await maintainReadingRuntimeBinding(execution, event);
+      process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      return;
+    }
     if (command === 'create') {
       const { verifyReadingRuntimeSnapshot } = await import('./reading-runtime-snapshot.mjs');
       verifyReadingRuntimeSnapshot(execution);
@@ -177,13 +191,14 @@ async function run() {
         if (ackCompactionBoundary !== undefined && snapshotCli.READING_CLI_COMPACTION_ACK_PROFILE !== READING_CLI_COMPACTION_ACK_PROFILE) fail('READING_CLI_COMPACTION_ACK_REBIND_REQUIRED');
         if ((replyInput !== undefined || command === 'inspect-pause') && snapshotCli.READING_CLI_PAUSE_REPLY_PROFILE !== READING_CLI_PAUSE_REPLY_PROFILE) fail('READING_CLI_PAUSE_REPLY_UNSUPPORTED');
       }
-      const snapshotInput = execution.instructionProfile !== undefined && input.instructionProfile === undefined
-        ? Buffer.from(JSON.stringify({ ...input, instructionProfile: execution.instructionProfile })) : bytes;
+      const snapshotInput = eventBytes && (!options.input || options.input === '-') ? eventBytes
+        : execution.instructionProfile !== undefined && input?.instructionProfile === undefined && command === 'create'
+          ? Buffer.from(JSON.stringify({ ...input, instructionProfile: execution.instructionProfile })) : bytes;
       await launchSnapshot({ execution, command, options, bytes: snapshotInput });
       return;
     }
   }
-  const execute = () => executeCommand({ command, options, input, execution, inspection });
+  const execute = () => executeCommand({ command, options, input, execution, inspection, event });
   const { withReadingRuntimeConsumer } = execution ? await import('./reading-runtime-cleanup.mjs') : {};
   const result = execution ? await withReadingRuntimeConsumer(execution, execute) : await execute();
   process.stdout.write(JSON.stringify(result,null,2)+'\n');
@@ -226,7 +241,7 @@ async function launchSnapshot({ execution, command, options, bytes }) {
   process.stdout.write(output);
 }
 
-async function executeCommand({ command, options, input, execution, inspection }) {
+async function executeCommand({ command, options, input, execution, inspection, event: cachedEvent }) {
   const { readReadingRuntimeTerminal, registerReadingRuntimeCleanupFiles } = execution ? await import('./reading-runtime-cleanup.mjs') : {};
   if (execution && await readReadingRuntimeTerminal(execution)) fail('READING_SESSION_TERMINATED');
   const { assertReadingSessionOutputPath, createReadingSession, resumeReadingSession, nextReadingAction, recordReadingEvent, executeReadingExternalAction, inspectReadingPause } = await import('./reading-session.mjs');
@@ -266,7 +281,7 @@ async function executeCommand({ command, options, input, execution, inspection }
   } else if (inspection) {
     result=await recordReadingEvent(session,{kind:command,...(options.revision ? {revision:Number(options.revision)} : {})});
   } else if (command === 'event') {
-    const event=JSON.parse((await inputBytes(options.input)).toString('utf8'));
+    const event=cachedEvent ?? JSON.parse((await inputBytes(options.input)).toString('utf8'));
     if (options['raw-result'] && options.source) throw new Error('READING_CLI_EVIDENCE_CONFLICT');
     if (options['raw-result']) {
       if (!options['export-dir'] || options['raw-result'] === '-' && (!options.input || options.input === '-')) throw new Error('READING_CLI_EVIDENCE_INPUT_INVALID');

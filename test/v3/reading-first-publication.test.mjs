@@ -581,7 +581,8 @@ test('rebased publication preserves manual content, binds its derivation and rej
   await applyBilingualPublication(applyReadingFirstFixture(f));
   const g = await reviewedReadingFirstFixture(t, { currentRegistryRoot: f.vaultRoot,
     runId: 'run_' + 'e'.repeat(32), paperId: 'pap_' + 'e'.repeat(32),
-    title: { en: 'Rebased reading', 'zh-CN': '变基论文' } });
+    title: { en: 'Rebased reading', 'zh-CN': '变基论文' },
+    knowledgeAliases: { en: ['SyntheticMethodAlias'], 'zh-CN': ['合成别名'] } });
   const source = await captureReadingFirstPublicationSource({ controller: g.controller, presentation: g.candidate });
   const target = join(f.vaultRoot, g.candidate.supportNotes[0].path);
   const original = await readFile(target, 'utf8');

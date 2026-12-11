@@ -4,6 +4,7 @@ import { chmod, link, lstat, mkdir, readFile, readdir, realpath, rename, rmdir, 
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { readCandidateRendering } from './reading-candidate-rendering.mjs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { assertReadingSourceOutputPath, READ_ONLY_SOURCE_ACCESS } from './reading-source-policy.mjs';
 import { listReadingRuntimeSnapshotReferences, readReadingRuntimeSnapshotReference, readReadingRuntimeTestEvidencePath,
@@ -406,6 +407,14 @@ async function archiveControllerEvidence(ctx, controller) {
       || !await inspectPath(ctx.runRoot, path, 'file')) fail('READING_RUNTIME_HOST_RECORD_INVALID', { path });
     const checkpoint = await readFile(path);
     if (!verifiedBytes(checkpoint, receipt)) fail('READING_RUNTIME_HOST_RECORD_INVALID', { path });
+    const seen = new Set();
+    for (const row of JSON.parse(checkpoint).state?.candidateInventories ?? []) {
+      if (!Object.hasOwn(row, 'rendering_ref')) continue;
+      const bytes = readCandidateRendering(ctx.runRoot, row.rendering_ref);
+      if (seen.has(row.rendering_ref.path)) continue;
+      seen.add(row.rendering_ref.path);
+      archives.push(await archive(ctx, join(ctx.runRoot, row.rendering_ref.path), bytes, 'candidate-rendering'));
+    }
     archives.push(await archive(ctx, path, checkpoint, 'reading-host-record'),
       await archive(ctx, receiptPath, receiptBytes, 'reading-host-receipt'));
     break;

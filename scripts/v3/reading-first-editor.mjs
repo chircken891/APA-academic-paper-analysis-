@@ -10,13 +10,18 @@ const text = value => typeof value === 'string' && !!value.trim();
 const fail = (suffix, details) => { throw Object.assign(new Error('READING_FIRST_EDITOR_' + suffix), {code:'READING_FIRST_EDITOR_' + suffix, ...(details ? {details} : {})}); };
 const argumentFail = (suffix, details) => fail('ARGUMENT_' + suffix, details);
 
-function argumentText(value, enMax, zhMax, optional = false) {
+function argumentText(onInvalid, value, enMax, zhMax, field, optional = false) {
   if (optional && value?.en === '' && value?.['zh-CN'] === '') return;
-  for (const [language, max] of [['en', enMax], ['zh-CN', zhMax]]) {
+  for (const [language, max_length] of [['en', enMax], ['zh-CN', zhMax]]) {
     const line = value?.[language];
-    if (!text(line) || [...line].length > max || /[\r\n]/u.test(line)) argumentFail('TEXT_INVALID');
+    const actual_length=typeof line==='string' ? [...line].length : null;
+    if (!text(line) || actual_length > max_length || /[\r\n]/u.test(line)) {
+      onInvalid({field:field+'.'+language,language,actual_length,max_length});
+    }
   }
 }
+
+const validateArgumentText=argumentText.bind(null, details=>argumentFail('TEXT_INVALID',details));
 
 function walkArgumentMap(id, graph, visited, active = new Set()) {
   if (active.has(id)) argumentFail('CYCLE');
@@ -41,7 +46,7 @@ function argumentPathExists(graph, start, target) {
   return false;
 }
 
-function validateResearchStages(stageMap, { map, argument, sections, findings }) {
+function validateResearchStages(stageMap, { map, argument, sections, findings, checkText }) {
   const { stages, transitions, step_text: stepText, finding_text: findingText } = stageMap ?? {};
   if (!Array.isArray(stages) || !Array.isArray(transitions)) argumentFail('INVALID');
   const steps = new Set((map?.steps ?? []).map(node => node.id));
@@ -49,11 +54,11 @@ function validateResearchStages(stageMap, { map, argument, sections, findings })
   for (const node of [...(map?.steps ?? []), ...(map?.findings ?? [])]) {
     if (!sections.has(node.section_id)) argumentFail('SECTION_INVALID', { node_id: node.id });
   }
-  for (const [summaries, ids] of [[stepText, steps], [findingText, findings]]) {
+  for (const [field,summaries,ids] of [['step_text',stepText,steps],['finding_text',findingText,findings]]) {
     if (!summaries || typeof summaries !== 'object' || Array.isArray(summaries) || Object.keys(summaries).length !== ids.size) argumentFail('INVALID');
     for (const id of ids) {
       if (!Object.hasOwn(summaries, id)) argumentFail('INVALID', { node_id: id });
-      argumentText(summaries[id], 240, 120);
+      checkText(summaries[id], 240, 120, 'argument.stage_map.'+field+'.'+id);
     }
   }
 
@@ -63,8 +68,8 @@ function validateResearchStages(stageMap, { map, argument, sections, findings })
     if (typeof id !== 'string' || !/^[a-z][a-z0-9-]*$/.test(id) || forward.has(id)
       || id === 'question' || id === 'conclusion' || !Array.isArray(stepIds) || !Array.isArray(claimIds)
       || !stepIds.length && !claimIds.length) argumentFail('INVALID', { stage_id: id });
-    argumentText(title, 96, 48);
-    argumentText(entry, 240, 120);
+    checkText(title, 96, 48, 'argument.stage_map.stages['+id+'].title');
+    checkText(entry, 240, 120, 'argument.stage_map.stages['+id+'].entry');
     forward.set(id, new Set());
     for (const stepId of stepIds) {
       if (!steps.has(stepId) || stepStage.has(stepId)) argumentFail('INVALID', { stage_id: id, step_id: stepId });
@@ -98,7 +103,7 @@ function validateResearchStages(stageMap, { map, argument, sections, findings })
     if (!forward.has(from) || !forward.has(to) || forward.get(from).has(to) || !supported.has(`${from}>${to}`)) {
       argumentFail('RELATIONS_INVALID', { from_stage: from, to_stage: to });
     }
-    argumentText(label, 240, 120);
+    checkText(label, 240, 120, 'argument.stage_map.transitions['+from+'->'+to+'].label');
     forward.get(from).add(to);
   }
   const visited = new Set();
@@ -113,13 +118,17 @@ function validateResearchStages(stageMap, { map, argument, sections, findings })
 }
 
 /** Validate the presentation structure against the admitted map and shared accepted sections. */
-export function validateReadingArgument({ argument, primaryFindingIds, map, sectionIds, methodsFirst = false, stagedResearchMap = false } = {}) {
+export function validateReadingArgument(options) {
+  return checkReadingArgument(options, validateArgumentText);
+}
+
+function checkReadingArgument({ argument, primaryFindingIds, map, sectionIds, methodsFirst = false, stagedResearchMap = false } = {}, checkText) {
   const { question, claims, branches, relations, conclusion } = argument ?? {};
   const sections = new Set(sectionIds);
   const findings = new Set((map?.findings ?? []).map(node => node.id));
   if (!sections.has(question?.section_id) || !sections.has(conclusion?.section_id)) argumentFail('SECTION_INVALID');
-  argumentText(question.text, 240, 120);
-  argumentText(conclusion.text, 300, 150);
+  checkText(question.text, 240, 120, 'argument.question.text');
+  checkText(conclusion.text, 300, 150, 'argument.conclusion.text');
 
   if (!Array.isArray(claims) || !methodsFirst && claims.length < 4 || claims.length > 8) argumentFail('CLAIMS_INVALID');
   const nodes = new Set(['question', 'conclusion']);
@@ -128,7 +137,7 @@ export function validateReadingArgument({ argument, primaryFindingIds, map, sect
   for (const branch of branches) {
     if (!text(branch?.id) || branchIds.has(branch.id)) argumentFail('BRANCHES_INVALID');
     branchIds.add(branch.id);
-    argumentText(branch.name, 64, 32);
+    checkText(branch.name, 64, 32, 'argument.branches['+branch.id+'].name');
   }
 
   const usedBranches = new Set(), assigned = new Set();
@@ -138,9 +147,10 @@ export function validateReadingArgument({ argument, primaryFindingIds, map, sect
     if (!sections.has(claim.section_id)) argumentFail('SECTION_INVALID');
     if (!branchIds.has(claim.branch_id)) argumentFail('BRANCHES_INVALID');
     usedBranches.add(claim.branch_id);
-    argumentText(claim.title, 180, 90);
-    argumentText(claim.evidence, 260, 130);
-    argumentText(claim.limit, 220, 110, true);
+    const field='argument.claims['+claim.id+']';
+    checkText(claim.title, 180, 90, field+'.title');
+    checkText(claim.evidence, 260, 130, field+'.evidence');
+    checkText(claim.limit, 220, 110, field+'.limit', true);
     if (!Array.isArray(claim.finding_ids)) argumentFail('FINDINGS_INVALID');
     for (const id of claim.finding_ids) {
       if (!findings.has(id) || assigned.has(id)) argumentFail('FINDINGS_INVALID');
@@ -169,7 +179,7 @@ export function validateReadingArgument({ argument, primaryFindingIds, map, sect
   if (fromQuestion.size !== nodes.size || toConclusion.size !== nodes.size) argumentFail('PATH_INVALID');
   if (Object.hasOwn(argument, 'stage_map') || stagedResearchMap) {
     if (!methodsFirst) argumentFail('INVALID');
-    validateResearchStages(argument.stage_map, { map, argument, sections, findings });
+    validateResearchStages(argument.stage_map, { map, argument, sections, findings, checkText });
   }
   return argument;
 }
@@ -179,7 +189,85 @@ export function readingFirstViewsFingerprint(views) {
 }
 
 /** Presentation metadata refers to accepted prose; it cannot replace that prose. */
-export function validateReadingFirstEditor({editor, views, presentation, expandedMethodIndex = false, stagedResearchMap = false} = {}) {
+export function validateReadingFirstEditor(options) {
+  return checkReadingFirstEditor(options, validateArgumentText);
+}
+
+export function inspectReadingFirstEditorDiagnostics(options) {
+  const diagnostics = [];
+  const checkText = argumentText.bind(null, details => {
+    if (diagnostics.length < 32) diagnostics.push({ code:'READING_FIRST_EDITOR_ARGUMENT_TEXT_INVALID', details });
+  });
+  try {
+    checkReadingFirstEditor(options, checkText);
+  } catch (error) {
+    if (!error.code?.startsWith('READING_FIRST_EDITOR_')) throw error;
+    diagnostics.push({ code:error.code, ...(error.details ? { details:error.details } : {}) });
+  }
+  return diagnostics;
+}
+
+function checkReadingMethods(methods, view, sections, knowledge, methodsFirst, requiredFields) {
+  const expanded = methods.some(method => method && Object.hasOwn(method, 'explanation'));
+  const ranked = view.sections.filter(section => expanded ? section.module_id !== 'abstract' : section.module_id === 'methods');
+  const ranks = new Map(ranked.map((section, index) => [section.id, index]));
+  const methodIds = new Set();
+  let previousFirstUse = -1;
+
+  for (const [index, method] of methods.entries()) {
+    const field = `languages.${view.language}.methods[${index}]`;
+    const reject = (key, reason) => fail('METHOD_INVALID', {
+      field: key ? `${field}.${key}` : field, language: view.language, reason,
+    });
+    if (!method) reject('', 'Supply a method entry.');
+    if (methodsFirst && (!text(method.id) || !/^[a-z][a-z0-9-]*$/.test(method.id))) {
+      reject('id', 'Use a stable ID that starts with a lowercase letter and contains only lowercase letters, digits and hyphens (for example, method-1). The renderer supplies the display number.');
+    }
+    for (const key of requiredFields) {
+      if (!text(method[key])) reject(key, 'Supply a nonempty string.');
+    }
+    if (methodIds.has(method.id)) reject('id', 'Use a unique ID in this language.');
+    methodIds.add(method.id);
+
+    if (methodsFirst && Object.hasOwn(method, 'knowledge_id')) reject('knowledge_id', 'Use the optional knowledge_ids array.');
+    if (method.knowledge_id !== undefined && !knowledge.has(method.knowledge_id)) {
+      reject('knowledge_id', 'Use a knowledge ID supplied in the presentation catalog.');
+    }
+    const references = [['section_ids', sections, 'Use an accepted section ID from this language view.']];
+    if (method.knowledge_ids !== undefined) {
+      references.push(['knowledge_ids', knowledge, 'Use a knowledge ID supplied in the presentation catalog.']);
+    }
+    for (const [key, catalog, unknownReason] of references) {
+      const ids = method[key];
+      if (!Array.isArray(ids)) reject(key, 'Supply an array of IDs.');
+      if (key === 'section_ids' && !ids.length) reject(key, 'Supply at least one accepted section ID.');
+      const seen = new Set();
+      for (const [position, id] of ids.entries()) {
+        if (!catalog.has(id)) reject(`${key}[${position}]`, unknownReason);
+        if (seen.has(id)) reject(`${key}[${position}]`, 'List each ID only once.');
+        seen.add(id);
+      }
+    }
+    if (!methodsFirst) continue;
+
+    if (Object.hasOwn(method, 'explanation') && !text(method.explanation)) reject('explanation', 'Supply a nonempty string.');
+    for (const key of ['title', 'application', 'explanation']) {
+      if (/[\r\n]/u.test(method[key] ?? '')) reject(key, 'Keep the text on a single line.');
+    }
+    let previousSection = -1;
+    for (const [position, id] of method.section_ids.entries()) {
+      const rank = ranks.get(id);
+      const key = `section_ids[${position}]`;
+      if (rank === undefined) reject(key, expanded ? 'Reference a section outside the abstract.' : 'Reference a section in the methods module.');
+      if (position === 0 && rank < previousFirstUse) reject(key, 'Order method entries by their first substantive use.');
+      if (rank < previousSection) reject(key, 'List referenced sections in reading order.');
+      previousSection = rank;
+    }
+    previousFirstUse = ranks.get(method.section_ids[0]);
+  }
+}
+
+function checkReadingFirstEditor({editor, views, presentation, expandedMethodIndex = false, stagedResearchMap = false} = {}, checkText) {
   if (!Array.isArray(views) || views.length !== 2 || languages.some(language=>!views.find(view=>view.language===language))) fail('VIEWS_INVALID');
   // Historical 1.3 metadata remains readable. The run control separately retires its binding.
   if ((!READING_EDITOR_SCHEMAS.includes(editor?.schema_version) && editor?.schema_version !== 'reading-editor-1.3')
@@ -204,10 +292,11 @@ export function validateReadingFirstEditor({editor, views, presentation, expande
       if (item.takeaway !== undefined && !text(item.takeaway)) fail('CONTENT_INVALID');
       if (!Array.isArray(item.emphasis) || !Array.isArray(item.subheadings)) fail('CONTENT_INVALID');
       const spans=[];
-      for (const emphasis of item.emphasis) {
-        if (!Number.isInteger(emphasis.paragraph_index) || !text(emphasis.text) || /[\[\]`*_\r\n]/.test(emphasis.text) || !section.paragraphs[emphasis.paragraph_index]?.includes(emphasis.text)) fail('EMPHASIS_INVALID');
+      for (const [index,emphasis] of item.emphasis.entries()) {
+        const field='languages.'+language+'.sections['+item.section_id+'].emphasis['+index+']';
+        if (!Number.isInteger(emphasis.paragraph_index) || !text(emphasis.text) || /[\[\]`*_\r\n]/.test(emphasis.text) || !section.paragraphs[emphasis.paragraph_index]?.includes(emphasis.text)) fail('EMPHASIS_INVALID',{field});
         const paragraph=section.paragraphs[emphasis.paragraph_index], start=paragraph.indexOf(emphasis.text), end=start+emphasis.text.length;
-        if (spans.some(span=>span.paragraph===emphasis.paragraph_index && start<span.end && end>span.start)) fail('EMPHASIS_INVALID');
+        if (spans.some(span=>span.paragraph===emphasis.paragraph_index && start<span.end && end>span.start)) fail('EMPHASIS_INVALID',{field});
         spans.push({paragraph:emphasis.paragraph_index,start,end});
       }
       const positions=new Set();
@@ -231,30 +320,13 @@ export function validateReadingFirstEditor({editor, views, presentation, expande
         }
       }
     }
-    if (value.methods.some(item => !item) || new Set(value.methods.map(item=>item.id)).size !== value.methods.length || value.methods.some(item=>
-      !requiredMethodFields.every(key=>text(item[key])) || !references(item.section_ids) ||
-      item.knowledge_id !== undefined && !knowledge.has(item.knowledge_id) ||
-      item.knowledge_ids !== undefined && (!Array.isArray(item.knowledge_ids) || new Set(item.knowledge_ids).size !== item.knowledge_ids.length || item.knowledge_ids.some(id=>!knowledge.has(id))))) fail('METHOD_INVALID');
-    if (methodsFirst) {
-      const expanded = value.methods.some(method => Object.hasOwn(method, 'explanation'));
-      const ranked = view.sections.filter(section => expanded ? section.module_id !== 'abstract' : section.module_id === 'methods');
-      const ranks = new Map(ranked.map((section, index) => [section.id, index]));
-      let previous = -1;
-      for (const method of value.methods) {
-        const order = method.section_ids.map(id => ranks.get(id));
-        if (!/^[a-z][a-z0-9-]*$/.test(method.id) || /[\r\n]/u.test(method.title + method.application)
-          || Object.hasOwn(method, 'explanation') && (!text(method.explanation) || /[\r\n]/u.test(method.explanation))
-          || Object.hasOwn(method, 'knowledge_id')
-          || order[0] < previous || order.some((rank, index) => rank === undefined || index && rank < order[index - 1])) fail('METHOD_INVALID');
-        previous = order[0];
-      }
-    }
+    checkReadingMethods(value.methods, view, sections, knowledge, methodsFirst, requiredMethodFields);
   }
   if (READING_EDITOR_SCHEMAS.includes(editor.schema_version)) {
     if (Object.hasOwn(editor, 'map')) fail('ARGUMENT_INVALID');
     const enSections = new Set(views.find(view => view.language === 'en').sections.map(section => section.id));
     const sharedSections = views.find(view => view.language === 'zh-CN').sections.map(section => section.id).filter(id => enSections.has(id));
-    validateReadingArgument({ argument: editor.argument, primaryFindingIds: editor.primary_finding_ids, map: presentation?.map, sectionIds: sharedSections, methodsFirst, stagedResearchMap });
+    checkReadingArgument({ argument: editor.argument, primaryFindingIds: editor.primary_finding_ids, map: presentation?.map, sectionIds: sharedSections, methodsFirst, stagedResearchMap }, checkText);
   } else {
     // Map labels are shared across languages, so node selection, stages and emphasis are one bilingual choice.
     const map=presentation?.map ?? {steps:[],findings:[]}, kinds=new Map([...map.steps.map(node=>[node.id,'step']),...map.findings.map(node=>[node.id,'finding'])]);

@@ -119,6 +119,68 @@ test('terminal cleanup archives raw bytes and removes only registered temporary 
   assert.deepEqual(await closeReadingRuntimeRun({ ...current, terminal }), result);
 });
 
+test('terminal cleanup verifies and archives the candidate renderings required by the latest owned checkpoint', async t => {
+  const { put, run } = await fixture(t);
+  const current = await run('candidate-archive');
+  const { runId, runRoot, repoRoot } = current;
+  const { closeReadingRuntimeRun } = await import('../../scripts/v3/reading-runtime-cleanup.mjs');
+  const { readReadingRuntimeSnapshotReference } = await import('../../scripts/v3/reading-runtime-snapshot.mjs');
+  const { readCandidateRendering, storeCandidateRendering } = await import('../../scripts/v3/reading-candidate-rendering.mjs');
+  const { createOwnedArtifactBroker, commitOwnedArtifact } = await import('../../scripts/v3/owned-artifact-store.mjs');
+  const { fingerprintV3Json } = await import('../../scripts/v3/semantic-package-validator.mjs');
+  const paths = [1, 2, 3].map(revision => ({ run_id: runId, actor_id: 'controller', role: 'control',
+    artifact_path: 'control/reading-checkpoint-' + revision + '.json', revision: String(revision) }));
+  const broker = createOwnedArtifactBroker({ control_actor_id: 'controller', artifact_root: runRoot, authorized_bindings: paths });
+  const save = (revision, candidateInventories) => {
+    const task = paths[revision - 1], artifact_id = 'reading-checkpoint-' + revision;
+    const checkpoint = { schema_version: 'reading-first-checkpoint-1.0', state: { candidateInventories } };
+    return commitOwnedArtifact({ artifactRoot: runRoot, dispatchContext: broker.dispatchContext,
+      capability: broker.issueCapability({ runId, actorId: task.actor_id, role: task.role, artifactPath: task.artifact_path, revision: task.revision }),
+      artifact: { artifact_id, content: JSON.stringify({ ...checkpoint, checkpoint_fingerprint: fingerprintV3Json(checkpoint) }) },
+      expectedRevision: task.revision });
+  };
+  const rendering = sample => ({ knowledgeRegistry: [], existingTargets: [{ path: 'Wiki/合成.md',
+    bytes_base64: Buffer.from(sample).toString('base64') }] });
+  const legacy = { revision: 1, inventory: [], rendering: rendering('legacy') };
+  const orphan = await storeCandidateRendering(runRoot, rendering('interrupted before checkpoint'));
+  const second = await storeCandidateRendering(runRoot, rendering('reader note'));
+  const third = await storeCandidateRendering(runRoot, rendering('reader comment'));
+  await save(1, [legacy]);
+  await save(2, [legacy, { revision: 2, inventory: [], rendering_ref: second }]);
+  const latest = await save(3, [legacy, { revision: 2, inventory: [], rendering_ref: second },
+    { revision: 3, inventory: [], rendering_ref: third }]);
+  const data = { prepared: { paths: { runRoot }, runControl: { run_id: runId, reading_first_binding: { controller_actor_id: 'controller' } } },
+    brokerConfig: { authorized_bindings: paths } };
+  await put('Eval/apa-v3/runs/' + runId + '/control/science-state.json', JSON.stringify({
+    schema_version: 'science-controller-state-1.0', data, fingerprint: fingerprintV3Json(data),
+  }));
+  const thirdBytes = await readCandidateRendering(runRoot, third);
+  const corrupted = join(runRoot, third.path);
+  await writeFile(corrupted, 'corrupted candidate rendering');
+  await assert.rejects(closeReadingRuntimeRun({ ...current, terminal }), {
+    code: 'READING_FIRST_CANDIDATE_RENDERING_INVALID', details: { path: corrupted },
+  });
+  assert.ok(readReadingRuntimeSnapshotReference(current));
+  await writeFile(corrupted, thirdBytes);
+  const result = await closeReadingRuntimeRun({ ...current, terminal });
+  const archived = async path => {
+    const row = result.archives.find(entry => entry.original_path.endsWith('/' + path));
+    assert.ok(row, path);
+    const bytes = await readFile(join(repoRoot, row.archive_path));
+    return row.encoding === 'gzip' ? gunzipSync(bytes) : bytes;
+  };
+  const checkpoint = JSON.parse(await archived(latest.path));
+  assert.deepEqual(checkpoint.state.candidateInventories[0].rendering, legacy.rendering);
+  for (const { rendering_ref: ref } of checkpoint.state.candidateInventories.slice(1)) {
+    const bytes = await archived(ref.path);
+    assert.equal('sha256:' + sha256(bytes), ref.sha256);
+    assert.equal(bytes.length, ref.byte_length);
+  }
+  assert.deepEqual(await archived(third.path), thirdBytes);
+  assert.ok(!result.archives.some(row => row.original_path.endsWith('/' + orphan.path)));
+  assert.equal(readReadingRuntimeSnapshotReference(current), null);
+});
+
 test('another live run keeps its shared snapshot and shared temporary file', async t => {
   const { closeReadingRuntimeRun, registerReadingRuntimeCleanupFiles } = await import('../../scripts/v3/reading-runtime-cleanup.mjs');
   const { put, run } = await fixture(t);

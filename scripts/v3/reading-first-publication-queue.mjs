@@ -234,7 +234,19 @@ async function approveQueue({ vaultRoot, proposal, expectedProposalSha256, autho
   const approval_request_paths = await persist();
   return lockedQueue(root, onWait, async (state, save) => {
     await persist();
-    if (state.approvals.some(row => row.authorization.authorization_id === authorizationId)) fail('RF_QUEUE_AUTHORIZATION_REUSED');
+    const existing = state.approvals.find(row => row.authorization.authorization_id === authorizationId);
+    if (existing) {
+      const row = state.entries.find(item => item.run === entries[0].input.run);
+      if (!consume || entries.length !== 1 || !same(existing.authorization, approved.authorization)
+        || existing.proposal_sha256 !== expectedProposalSha256 || row?.authorization_id !== authorizationId) {
+        fail('RF_QUEUE_AUTHORIZATION_REUSED');
+      }
+      if (row.status === 'published') {
+        return { ok: true, status: 'complete', published: [{ run_id: row.run, ...row.result }], approval_request_paths };
+      }
+      if (row.status === 'awaiting_reapproval') return { ...stop(row, row.status, row.error, []), approval_request_paths };
+      return { ...await consume(root, state, save), approval_request_paths };
+    }
     const head = state.entries.find(row => row.status !== 'published');
     const replaced = entries.length === 1 && head?.status === 'awaiting_reapproval' && head.run === entries[0].input.run;
     if (!replaced && entries.some(({ input }) => state.entries.some(row => row.run === input.run))) fail('RF_QUEUE_RUN_ALREADY_ENQUEUED');

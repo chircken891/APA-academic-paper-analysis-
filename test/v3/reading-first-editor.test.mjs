@@ -235,22 +235,36 @@ test('1.5 indexes concrete method sections in mirrored first-use order', () => {
           { id: 'model', title: 'Model', explanation: 'Parameterized models describe associations.', application: 'Estimates differences.', section_ids: ['analyze'], knowledge_ids: ['method'] },
         ] }])) };
   };
-  const check = editor => validateReadingFirstEditor({ editor, views: adapted, presentation: { knowledge: [{ id: 'method' }], map } });
+  const options = editor => ({ editor, views: adapted, presentation: { knowledge: [{ id: 'method' }], map } });
+  const check = editor => validateReadingFirstEditor(options(editor));
   assert.doesNotThrow(() => check(make()));
-  for (const change of [
-    value => value.languages.en.methods[0].section_ids = ['abstract'],
-    value => value.languages.en.methods[0].section_ids = [],
-    value => value.languages.en.methods[0].section_ids.reverse(),
-    value => value.languages.en.methods.reverse(),
-    value => value.languages.en.methods[0].application = '  ',
-    value => value.languages.en.methods[0].explanation = '  ',
-    value => value.languages.en.methods[0].explanation = 'Line one.\nLine two.',
-    value => value.languages.en.methods[0].explanation = null,
+  for (const [change, field, reason] of [
+    [value => value.languages.en.methods[0].id = '1', 'methods[0].id', /lowercase letter.*method-1/],
+    [value => value.languages.en.methods[0].id = 1, 'methods[0].id', /lowercase letter.*method-1/],
+    [value => value.languages.en.methods[1].id = 'aggregation', 'methods[1].id', /unique/],
+    [value => value.languages.en.methods[0].section_ids = ['absent'], 'methods[0].section_ids[0]', /accepted section/],
+    [value => value.languages.en.methods[0].section_ids = ['abstract'], 'methods[0].section_ids[0]', /outside the abstract/],
+    [value => value.languages.en.methods[0].section_ids = [], 'methods[0].section_ids', /at least one/],
+    [value => value.languages.en.methods[0].section_ids.reverse(), 'methods[0].section_ids[1]', /reading order/],
+    [value => value.languages.en.methods.reverse(), 'methods[1].section_ids[0]', /first substantive use/],
+    [value => value.languages.en.methods[0].knowledge_ids = ['unregistered'], 'methods[0].knowledge_ids[0]', /presentation catalog/],
+    [value => value.languages.en.methods[0].application = '  ', 'methods[0].application', /nonempty/],
+    [value => value.languages.en.methods[0].explanation = '  ', 'methods[0].explanation', /nonempty/],
+    [value => value.languages.en.methods[0].explanation = 'Line one.\nLine two.', 'methods[0].explanation', /single line/],
+    [value => value.languages.en.methods[0].explanation = null, 'methods[0].explanation', /nonempty/],
   ]) {
     const value = make();
     change(value);
-    assert.throws(() => check(value), /METHOD_INVALID/);
+    const [diagnostic] = editorApi.inspectReadingFirstEditorDiagnostics(options(value));
+    assert.equal(diagnostic.code, 'READING_FIRST_EDITOR_METHOD_INVALID');
+    assert.equal(diagnostic.details?.field, 'languages.en.' + field);
+    assert.equal(diagnostic.details.language, 'en');
+    assert.match(diagnostic.details.reason, reason);
+    assert.throws(() => check(value), diagnostic);
   }
+  const correctedIds = make();
+  for (const view of Object.values(correctedIds.languages)) view.methods[0].id = 'method-1';
+  assert.doesNotThrow(() => check(correctedIds));
   const differentSection = make();
   differentSection.languages.en.methods[0].section_ids.pop();
   assert.throws(() => check(differentSection), /BILINGUAL_METHODS_INVALID/);
@@ -337,4 +351,48 @@ test('1.4 uses the existing map repair scope for the argument and principal find
   assert.throws(() => assertEditorRepairScope(base, revised, verdict({ ...scope, section_ids: ['design'], editor_fields: [] })), /REPAIR_SCOPE_EXCEEDED/);
   revised.languages.en.methods[0].title = 'Unrelated title';
   assert.throws(() => assertEditorRepairScope(base, revised, verdict(scope)), /REPAIR_SCOPE_EXCEEDED/);
+});
+
+test('Editor argument rejection identifies the field, language and length limit',()=>{
+  const argument={
+    question:{section_id:'design',text:{en:'What changed?', 'zh-CN':'变化是什么？'}},
+    conclusion:{section_id:'design',text:{en:'A measured change.', 'zh-CN':'发生了变化。'}},
+    branches:[{id:'branch',name:{en:'Measured change','zh-CN':'实测变化'}}],
+    claims:[{id:'change',section_id:'design',branch_id:'branch',finding_ids:[],
+      title:{en:'Change','zh-CN':'变化'},evidence:{en:'Observed directly','zh-CN':'字'.repeat(131)},limit:{en:'','zh-CN':''}}],
+    relations:[{from:'question',to:'change',label:'限定解释'},{from:'change',to:'conclusion',label:'限定解释'}],
+  };
+  const check=()=>editorApi.validateReadingArgument({argument,primaryFindingIds:[],sectionIds:['design'],methodsFirst:true});
+  assert.throws(check,{code:'READING_FIRST_EDITOR_ARGUMENT_TEXT_INVALID',details:{
+    field:'argument.claims[change].evidence.zh-CN',language:'zh-CN',actual_length:131,max_length:130,
+  }});
+});
+
+test('Editor retry diagnostics collect argument length violations and retain a later structural rejection', () => {
+  const input = stagedArgumentInput();
+  const value = editor();
+  delete value.map;
+  value.schema_version = 'reading-editor-1.5';
+  value.argument = input.argument;
+  value.primary_finding_ids = input.primaryFindingIds;
+  for (const language of ['en', 'zh-CN']) delete value.languages[language].methods[0].knowledge_id;
+  const options = { editor:value, views, presentation:{ map:input.map }, stagedResearchMap:true };
+  assert.deepEqual(editorApi.inspectReadingFirstEditorDiagnostics(options), []);
+  value.argument.conclusion.text.en = 'x'.repeat(301);
+  value.argument.claims[0].evidence['zh-CN'] = '字'.repeat(131);
+  value.argument.stage_map.finding_text.f1.en = 'x'.repeat(241);
+  value.argument.stage_map.finding_text.f1['zh-CN'] = '字'.repeat(121);
+  value.argument.stage_map.transitions[0].to = 'outside';
+  const diagnostic = (field, language, actual_length, max_length) => ({
+    code:'READING_FIRST_EDITOR_ARGUMENT_TEXT_INVALID', details:{ field, language, actual_length, max_length },
+  });
+  const expected = [
+    diagnostic('argument.conclusion.text.en', 'en', 301, 300),
+    diagnostic('argument.claims[estimate].evidence.zh-CN', 'zh-CN', 131, 130),
+    diagnostic('argument.stage_map.finding_text.f1.en', 'en', 241, 240),
+    diagnostic('argument.stage_map.finding_text.f1.zh-CN', 'zh-CN', 121, 120),
+    { code:'READING_FIRST_EDITOR_ARGUMENT_RELATIONS_INVALID', details:{ from_stage:'model', to_stage:'outside' } },
+  ];
+  assert.deepEqual(editorApi.inspectReadingFirstEditorDiagnostics(options), expected);
+  assert.throws(() => validateReadingFirstEditor(options), expected[0]);
 });

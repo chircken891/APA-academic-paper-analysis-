@@ -8,7 +8,7 @@ const commands = {
   prepare: ['entries', 'evidence-mode'],
   approve: ['proposal', 'proposal-sha256', 'authorization-id', 'user-reply'],
   drain: ['evidence-mode'],
-  status: [],
+  status: ['run'],
 };
 const readJson = async path => JSON.parse(await readFile(resolve(path), 'utf8'));
 const emit = (stream, value) => new Promise((done, reject) => stream.write(JSON.stringify(value) + '\n', error => error ? reject(error) : done()));
@@ -23,7 +23,7 @@ async function main([command, ...args]) {
   if (!Object.hasOwn(commands, command)) fail('RF_QUEUE_CLI_COMMAND_REQUIRED');
   const keys = ['vault-root', ...commands[command]];
   const { values } = parseArgs({ args, options: Object.fromEntries(keys.map(key => [key, { type: 'string' }])) });
-  for (const key of keys.filter(name => name !== 'evidence-mode')) if (!values[key]) fail('RF_QUEUE_CLI_ARGUMENT_REQUIRED:' + key);
+  for (const key of keys.filter(name => !['evidence-mode', 'run'].includes(name))) if (!values[key]) fail('RF_QUEUE_CLI_ARGUMENT_REQUIRED:' + key);
   const vaultRoot = resolve(values['vault-root']);
   const evidenceMode = values['evidence-mode'];
   if (command === 'prepare') return prepareReadingFirstPublicationQueue({ vaultRoot, evidenceMode,
@@ -35,6 +35,18 @@ async function main([command, ...args]) {
   }
   if (command === 'drain') return drainReadingFirstPublicationQueue({ vaultRoot, evidenceMode, ...progress });
   const state = await readReadingFirstPublicationQueue({ vaultRoot });
+  if (values.run) {
+    const index = state.entries.findIndex(row => row.run === values.run);
+    const row = state.entries[index];
+    const approval = row && state.approvals.find(item => item.authorization.authorization_id === row.authorization_id);
+    return { ok: true, entry: row ? { position: index + 1, run_id: row.run, status: row.status,
+      authorization_id: row.authorization_id, proposal_sha256: approval.proposal_sha256,
+      ...(row.attempt ? { transaction_id: row.attempt.registration.transaction_id } : {}),
+      ...(row.result ? { generation: row.result.generation, result_path: row.result.result_path,
+        verification_path: row.result.verification_path } : {}),
+      ...(row.error ? { error: row.error } : {}),
+    } : null };
+  }
   return { ok: true, queue_path: state.queue_path, entries: state.entries.map((row, index) => ({
     position: index + 1, run_id: row.run, status: row.status,
     ...(row.attempt ? { transaction_id: row.attempt.registration.transaction_id } : {}),

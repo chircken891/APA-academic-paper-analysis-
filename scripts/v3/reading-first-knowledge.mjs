@@ -69,9 +69,23 @@ export function bindPublishedKnowledgeReferences(content, { paperId, reused = fa
   return { content: next, unresolved: [...unresolved].sort() };
 }
 
+function knowledgeAliases(value) {
+  if (value == null) return [];
+  if (Array.isArray(value)) return value;
+  if (typeof value !== 'object') fail('RF_OBSIDIAN_KNOWLEDGE_ALIASES_INVALID');
+  const groups = Object.entries(value);
+  if (groups.some(([language, aliases]) => !languages.includes(language)
+    || !Array.isArray(aliases) || !aliases.every(text))) fail('RF_OBSIDIAN_KNOWLEDGE_ALIASES_INVALID');
+  return [...new Set(groups.flatMap(([, aliases]) => aliases))];
+}
+
 export function applyReadingFirstKnowledgeContent({ presentation, views }) {
   if (presentation?.knowledge_layout !== 'shared-bilingual-1.0') return presentation;
   const result = structuredClone(presentation);
+  for (const item of result.knowledge ?? []) {
+    if (item.aliases == null || Array.isArray(item.aliases)) continue;
+    item.aliases = knowledgeAliases(item.aliases);
+  }
   for (const view of views ?? []) {
     if (view.knowledge_content === undefined) continue;
     if (!languages.includes(view.language) || !Array.isArray(view.knowledge_content)) fail('RF_OBSIDIAN_KNOWLEDGE_CONTENT_INVALID');
@@ -103,6 +117,54 @@ function knowledgeUsedSections(id, view, presentation, editor) {
     ...(view.placements?.visuals ?? []).filter(placement => visualIds.has(placement.id)).map(placement => placement.section_id),
     ...view.sections.filter(section => section.paragraphs.some(paragraph => paragraph.includes(`](apa-knowledge:${id})`))).map(section => section.id),
   ]);
+}
+
+/** Keep accepted references that still have a place in this paper after a chart correction. */
+export function chartRepairKnowledge({ presentation, views, editor, removedIds }) {
+  const keep = new Set(presentation.knowledge.filter(item => !removedIds.has(item.id)).map(item => item.id));
+  for (const id of removedIds) {
+    if (presentation.visuals.some(item => item.chart_types?.some(type => type.knowledge_id === id))
+      || views.some(view => knowledgeUsedSections(id, view, presentation, editor).size)) keep.add(id);
+  }
+  // A surviving explanation can itself use another node. Traverse only reachable references.
+  for (const id of keep) {
+    const source = presentation.knowledge.find(item => item.id === id);
+    const definitions = [source, ...views.flatMap(view => view.knowledge_content?.filter(item => item.id === id) ?? [])];
+    for (const definition of definitions.filter(Boolean)) {
+      for (const [, , target] of JSON.stringify(definition).matchAll(knowledgeReference)) {
+        if (removedIds.has(target)) keep.add(target);
+      }
+    }
+  }
+  return new Set([...removedIds].filter(id => !keep.has(id)));
+}
+
+/** Rebind the chart-driven application sections in the Writer's accepted baseline. */
+export function applyChartRepairApplications({ view, presentation, changedCharts, retired }) {
+  if (!view?.knowledge_content || !changedCharts.length) return view;
+  const touched = new Map();
+  for (const { id, removed, added } of changedCharts) {
+    const section = view.placements.visuals.find(item => item.id === id)?.section_id;
+    if (!section) continue;
+    for (const [kind, ids] of [['removed', removed], ['added', added]]) {
+      for (const id of ids) {
+        if (!touched.has(id)) touched.set(id, { removed: new Set(), added: new Set() });
+        touched.get(id)[kind].add(section);
+      }
+    }
+  }
+  return { ...view, knowledge_content: view.knowledge_content.flatMap(item => {
+    if (retired.has(item.id)) return [];
+    const changes = touched.get(item.id);
+    if (!changes || !item.application_section_ids && !changes.added.size) return [item];
+    const used = knowledgeUsedSections(item.id, view, presentation);
+    const current = new Set(item.application_section_ids ?? used);
+    for (const id of changes.removed) if (!used.has(id)) current.delete(id);
+    for (const id of changes.added) current.add(id);
+    const { application_section_ids, ...content } = item;
+    const sections = view.sections.filter(section => current.has(section.id)).map(section => section.id);
+    return [{ ...content, ...(sections.length ? { application_section_ids: sections } : {}) }];
+  }) };
 }
 
 function failApplication(knowledgeId) {
@@ -254,7 +316,7 @@ function priorVisibleTargets(region, target, applications) {
 
 function matchLegacyIdentity({ item, knowledgeRegistry, vaultPath }) {
   const stableKeys = new Set([item.id, item.canonical_key].map(normalized).filter(Boolean));
-  const nameKeys = new Set([...names(item.title), ...(item.aliases ?? [])].map(normalized).filter(Boolean));
+  const nameKeys = new Set([...names(item.title), ...knowledgeAliases(item.aliases)].map(normalized).filter(Boolean));
   const stableMatches = knowledgeRegistry.filter(row => [row.id, row.canonical_key].some(value => stableKeys.has(normalized(value))));
   const matches = stableMatches.length ? stableMatches : knowledgeRegistry.filter(row => [...names(row.title), ...(row.aliases ?? [])].some(value => nameKeys.has(normalized(value))));
   const paths = [...new Set(matches.map(row => vaultPath(row.canonical_path ?? row.path)))];
@@ -282,7 +344,8 @@ export function matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, va
     const keys = new Set(left.map(normalize).filter(Boolean));
     return right.some(value => keys.has(normalize(value)));
   };
-  const itemNames = [...names(item.title), ...(item.aliases ?? [])];
+  const aliases = knowledgeAliases(item.aliases);
+  const itemNames = [...names(item.title), ...aliases];
   const stableKeys = [item.id, item.canonical_key];
   const tiers = [
     ['stable', row => item.canonical_key && row.canonical_key
@@ -301,7 +364,7 @@ export function matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, va
     if (paths.length === 1) return { tier, matches, paths };
   }
   const candidates = rows.filter(row => overlap(itemNames, row.aliases ?? [], normalizeKnowledgeName)
-    || overlap(item.aliases ?? [], names(row.title), normalizeKnowledgeName));
+    || overlap(aliases, names(row.title), normalizeKnowledgeName));
   return { matches: [], paths: [], candidate_paths: [...new Set(candidates.map(row => vaultPath(row.canonical_path ?? row.path)))].sort() };
 }
 
@@ -347,7 +410,7 @@ function composeKnowledgeAddition(existing, item, paperId, paperTitle) {
   for (const source of item.sources ?? []) if (!sources.some(other => sameKnowledgeSource(other, source))) sources.push(source);
   const formulas = [...(existing.formulas ?? [])];
   for (const formula of item.formulas ?? []) if (!formulas.some(other => other.latex === formula.latex)) formulas.push(formula);
-  const aliases = [...new Set([...(existing.aliases ?? []), ...(item.aliases ?? [])])];
+  const aliases = [...new Set([...knowledgeAliases(existing.aliases), ...knowledgeAliases(item.aliases)])];
   // Paragraphs a later paper merely restates from the committed text are not repeated.
   const known = Object.fromEntries(languages.map(language => [language, new Set([...(existing.paragraphs?.[language] ?? []),
     ...(existing.sections?.[language] ?? []).flatMap(section => section.paragraphs), ...additions.flatMap(addition => [...(addition.paragraphs?.[language] ?? []),
@@ -492,7 +555,7 @@ export function renderSharedKnowledge({ item, knowledgeRegistry, paperTargets, p
   } else if (original !== undefined) {
     content = from < 0 ? original + (original.endsWith('\n') ? '\n' : '\n\n') + addition : original.slice(0, from) + addition.trimEnd() + original.slice(to + end.length);
   } else {
-    const aliases = [...new Set([...names(item.title), ...(item.aliases ?? [])])];
+    const aliases = [...new Set([...names(item.title), ...knowledgeAliases(item.aliases)])];
     const properties = { type: item.kind, pipeline_version: '3.0', status: 'candidate', graph_scope: 'v3-candidate', language: 'multilingual', knowledge_id: item.id, canonical_key: item.canonical_key ?? item.id, aliases, source_kind: item.source_kind };
     content = `---\n${YAML.stringify(properties).trimEnd()}\n---\n# ${heading(item.title['zh-CN'])} / ${heading(item.title.en)}\n\n${addition}`;
   }
@@ -517,7 +580,7 @@ export function extractOwnKnowledge({ content, paperId, item, mode }) {
     sections: Object.fromEntries(languages.map(language => [language, structuredClone(own.sections?.[language] ?? [])])),
     formulas: structuredClone(metadata.formulas ?? []),
     sources: structuredClone(metadata.sources ?? []),
-    aliases: structuredClone(metadata.aliases ?? []),
+    aliases: structuredClone(knowledgeAliases(metadata.aliases)),
     node: structuredClone(node)
   };
 }
@@ -553,7 +616,8 @@ export function compareOwnKnowledge({ original, rebased, existing, originalExist
     if (node.sources?.some(value => sameKnowledgeSource(value, source))) continue;
     missing.push({ kind: 'source', ...(source.url === undefined ? { path: source.path, page: source.page } : { url: source.url }) });
   }
-  for (const alias of original.aliases) if (!node.aliases?.includes(alias)) missing.push({ kind: 'alias', alias });
+  const retainedAliases = knowledgeAliases(node.aliases);
+  for (const alias of original.aliases) if (!retainedAliases.includes(alias)) missing.push({ kind: 'alias', alias });
   if (missing.length) throw Object.assign(new Error('RF_REBASE_OWN_KNOWLEDGE_CHANGED'), { code: 'RF_REBASE_OWN_KNOWLEDGE_CHANGED', details: { path, mode_before: original.mode, mode_after: rebased.mode, missing } });
   return { dropped_paragraphs: dropped };
 }

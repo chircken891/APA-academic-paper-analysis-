@@ -31,7 +31,7 @@
     },
     {
       "path": ".agents/skills/academic-paper-analysis/SKILL.md",
-      "sha256": "5519d9666161864feff35d2302af3767371d6722a392e73dabfc91208142c067"
+      "sha256": "90969c62b83e0d8acb3861ea1f9bd7cace47dd1825185efba126c899d930bd43"
     },
     {
       "path": ".agents/skills/apa-query/agents/openai.yaml",
@@ -123,7 +123,7 @@
     },
     {
       "path": "config/apa-public-files.json",
-      "sha256": "dada929f8172374140306ec538555bf4626e20d7cb010268f83d2a43d5f9da33"
+      "sha256": "0c1c4bf9e6e66c99bee14802cc0a50b21150d4221768f8c74a5c49d8805724c0"
     },
     {
       "path": "config/environment.json",
@@ -135,7 +135,7 @@
     },
     {
       "path": "docs/apa-v3/active-gap-enrichment.md",
-      "sha256": "4468dfc0c436222a7dd1d3b777fb70a59d041acc261acaacedf778b92e4cecb4"
+      "sha256": "a8657b060aa0d6399d428e5cc0e84eae516b6cd23a1e8017b12770a68e802c90"
     },
     {
       "path": "docs/apa-v3/current-contracts.md",
@@ -151,7 +151,7 @@
     },
     {
       "path": "docs/apa-v3/reading-session.md",
-      "sha256": "9d4ad72ab65e16ea4722722d40b303ef7c474375adabcaf87161037948a29e22"
+      "sha256": "f1bb52b4412a4cbdde04bcdb15f8820cd8bd7f2982902c38b91d7251a7eaea71"
     },
     {
       "path": "docs/apa-v3/scientific-writing-modules.md",
@@ -187,7 +187,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "f1612f22661916febba128767867fe5d853aafa1efc30d36e447c8f09ea1551d"
+      "sha256": "c42d2c5d1b0d8656ae3ef817293f94d0ebfc98d20fae2c7a94d26ebfc3a4ae9c"
     },
     {
       "path": "prompts/v3/phase21-scientific-contracts.md",
@@ -207,7 +207,7 @@
     },
     {
       "path": "prompts/v3/reading-configured-2.4.md",
-      "sha256": "980f522d0b4e5899edd14fc287ea67142e50af394806e2ff201f14921eefa4e4"
+      "sha256": "8a8745da3e9d744a217346d5e1c591bd40ce30e110dd4be48c2897bb866df447"
     },
     {
       "path": "prompts/v3/reading-editor-1.4.md",
@@ -215,7 +215,7 @@
     },
     {
       "path": "prompts/v3/reading-editor-1.5.md",
-      "sha256": "f14fdf6b92caa8983fee5b2663e5e3861ee5208a344384335afa2eed7c1930c1"
+      "sha256": "ecc51b035b07a1417a24383d3f2ca25c04b99a528e62c98ced3811703bcc9976"
     },
     {
       "path": "prompts/v3/reading-first-contracts.md",
@@ -235,7 +235,7 @@
     },
     {
       "path": "prompts/v3/science-configured-2.4.md",
-      "sha256": "9729d24616b70ea9fcbe6a1c53029dedcac865422e84d3482d0fa6d34efc255b"
+      "sha256": "ef4ae11bb03ef8ff2bea22b939a75beab7a4ecefc6952ba8b8019339dd2b0671"
     },
     {
       "path": "prompts/v3/science-index-1.0.md",
@@ -482,6 +482,10 @@
       "sha256": "07729538629e1df94d9303767a7662297f2646caf4ca47b1b1009561474ec55b"
     },
     {
+      "path": "scripts/opencode-apa-plugin/bridge-continuation.mjs",
+      "sha256": "3338dfcb597bcdd1aa051807e7d334be9f54198c6c5c9172d0e4cf4b6cda668f"
+    },
+    {
       "path": "scripts/opencode-apa-plugin/bridge-host-api.mjs",
       "sha256": "bde684a7cf36d5af77ccb5e6642190001960b69a306aa737af93b5edbf3a502f"
     },
@@ -490,16 +494,20 @@
       "sha256": "8fa59345fe970d7befd0ac3da5bb60c8d0f60734fd22d3f17a4657bd5b4a65b8"
     },
     {
+      "path": "scripts/opencode-apa-plugin/bridge-publication.mjs",
+      "sha256": "46ef5d02fbd3deb58a88677c6fb0e82c1d0cf7345d022f006aa63cd7babcf0bb"
+    },
+    {
       "path": "scripts/opencode-apa-plugin/bridge-review-worker.mjs",
-      "sha256": "cfa21a2b2ff1b4a76fa0384801e28a7d5579276c7774c750cbc76339ab36ac56"
+      "sha256": "5337a476e7f33636104731e0d95712a4efd883c0d2b7e826b15d31bcf1e9b991"
     },
     {
       "path": "scripts/opencode-apa-plugin/bridge-runtime.mjs",
-      "sha256": "713d08db8c8a78f41657097802a01bd9f9b62c932ec6434caa62204734ed2f0d"
+      "sha256": "b06affc9d9cc097be09f09cab64aeea1814a2d7da056ad10cec54fe2f89c1263"
     },
     {
       "path": "scripts/opencode-apa-plugin/bridge.mjs",
-      "sha256": "559f65dfb3c7e186e7a8ea1f6469bd3c42881b5575568ff00b056c38a25992d1"
+      "sha256": "4bb41915dd542da3ce96b9bd4b6bbbbb4cdd4ab10192b3cfdaf77d5816dae4f3"
     },
     {
       "path": "scripts/opencode-apa-plugin/compat/fixture_mcp.py",
@@ -523,11 +531,11 @@
     },
     {
       "path": "scripts/opencode-apa-plugin/package.json",
-      "sha256": "9e3b71e672a82f6ab4ae78b4221b81ad0911f308fba76fa6657d45f8c0e70b0f"
+      "sha256": "d6191a6900ad5d3768a27ef63869f01f35686a90dfb54c4cb857011d8df89ede"
     },
     {
       "path": "scripts/opencode-apa-plugin/preparation-worker.mjs",
-      "sha256": "829a32240afbd9681d0a35760b367883df601176dc2cd53f83472b227877aed7"
+      "sha256": "46d25889c1b66bf4eda68698b5e556e3cdf00b76564fb63d3b2c6b511a729f81"
     },
     {
       "path": "scripts/opencode-apa-plugin/preparation.mjs",
@@ -535,23 +543,23 @@
     },
     {
       "path": "scripts/opencode-apa-plugin/README.md",
-      "sha256": "7fae6822c63ccfe9f722ef19902bf60b5d377f949945815b79177f5f827db442"
+      "sha256": "df7acb752616d749741443cf9d0c8670f52f6c79d729f63a0f12176673e4aa50"
     },
     {
       "path": "scripts/opencode-apa-plugin/roles-materials.mjs",
-      "sha256": "23a90c921b375741ee82d1fede8d55256fd5cc3a44a65cc8870a7436c1ecde0d"
+      "sha256": "5499ed8bb19d8f04720027f0568f341f8e0c3886eabc24718a1a7cd641ca129a"
     },
     {
       "path": "scripts/opencode-apa-plugin/roles-tools.mjs",
-      "sha256": "10f9f8516cc1bc4d05bfff3231aa17c74fa573629ce93f70eef1441b0237ecdd"
+      "sha256": "d0bd2274ed2b39151b5cb3c518f21c20dddf71090ec4b50e331f77ea2f098e64"
     },
     {
       "path": "scripts/opencode-apa-plugin/roles.mjs",
-      "sha256": "deb0331ed78c126b0df22826b48697e7e7ce157172236f152f698bcdeeeb643f"
+      "sha256": "a591069450e88a68e4e6ee24006d6b352d68a7467886cbb24dc83578a8b69a71"
     },
     {
       "path": "scripts/opencode-apa-plugin/session.mjs",
-      "sha256": "d36ab9cde102e830e79d85dec4a2043a77c7d88b23d9fe4355b272b5ae50a06a"
+      "sha256": "628a72d4d09b66ff218dedfd80bc6ac44cea735cd3c2782ac0a74416b4097612"
     },
     {
       "path": "scripts/opencode-apa-plugin/test/bilingual.test.mjs",
@@ -559,15 +567,23 @@
     },
     {
       "path": "scripts/opencode-apa-plugin/test/bridge-batch.test.mjs",
-      "sha256": "f282a661a6de5f241b2e9851a2caef7c08a3432d8044357f3cc99a48a444717c"
+      "sha256": "260d7a0b9a70a4f66d14b30ab35fa3fa84dce343d099427d1cb36d2b6f21ac53"
     },
     {
       "path": "scripts/opencode-apa-plugin/test/bridge.test.mjs",
-      "sha256": "df3eafea39ae5180f69d164526e9c78a4623778a3d7c5b7ac5f925b93eda3fe9"
+      "sha256": "482750563cb3b5d058903d4949945670efd215d31fb0c535ff5d7c78417549de"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/continuation.test.mjs",
+      "sha256": "fc2e387cb37cfd6287c96175e3a4d071376d25cbf51d9fa9919b5ffd122643ca"
     },
     {
       "path": "scripts/opencode-apa-plugin/test/host_pipeline.py",
       "sha256": "4eb287d00fc805f6442d427dada5add505549425237d5dfc3d678ea643d523d7"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/test/host-fixture.mjs",
+      "sha256": "838a2d0e98afc211cbce5fda5b28a9890919c76a7a357767f32c57acf54684de"
     },
     {
       "path": "scripts/opencode-apa-plugin/test/pause-host.py",
@@ -575,11 +591,11 @@
     },
     {
       "path": "scripts/opencode-apa-plugin/test/preparation.test.mjs",
-      "sha256": "a3973f1ce322eabfa27754bd702074c1e1a4f69bb2db6c5129ecfb8b165f5688"
+      "sha256": "64502b084d4783953d220af67f1ad456c43ffd63ed53d522a3cfb9c96627be10"
     },
     {
       "path": "scripts/opencode-apa-plugin/test/roles-host-bridge.mjs",
-      "sha256": "0d2ed10063ecebf37fb905a69484e32bd750c8fd867469879b905de018c6f6bd"
+      "sha256": "1240a87407f462eb7e1084143ad20a35ad4b0c8be5817bbae78e4f41990c781d"
     },
     {
       "path": "scripts/opencode-apa-plugin/test/roles-host-entry.ts",
@@ -587,19 +603,27 @@
     },
     {
       "path": "scripts/opencode-apa-plugin/test/roles-host.py",
-      "sha256": "96436adc6f4d6ff6b4cfe9309145bc3056cbabc778b695efbbacc093b506f396"
+      "sha256": "a07c3904d1a8bddba0fb2eb387bfd6c48b8ab596dac5a8e6350af0605d85412b"
     },
     {
       "path": "scripts/opencode-apa-plugin/test/roles.test.mjs",
-      "sha256": "89b044519061ecd2a2ea1b5f04e68590d7b914748b0756eaf1a41093e00cd0e9"
+      "sha256": "f55800bbd6b155306ee4f0d6a5364509da651de177d380feca5904d3ea36d760"
     },
     {
       "path": "scripts/opencode-apa-plugin/test/session.test.mjs",
-      "sha256": "86393d667cc7d87581665b0daf1073f45f2c01a0156e9f2cff5ea88c34d68568"
+      "sha256": "72f3c9bb24b8019c38f7adab71f8d560eb2d01ae765e23bd312d3ece84ef30e0"
     },
     {
       "path": "scripts/opencode-apa-plugin/test/synthetic-pdf.mjs",
       "sha256": "de8f10c0a99833ad5bf1390b6fc14070e4a5a13d4a05f9ac4f8a52cdea8453a0"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/translation-links.mjs",
+      "sha256": "c0d757116a52b76ed146fd23a5a49b64f16771bb71305921847ef1a1f89d1b96"
+    },
+    {
+      "path": "scripts/opencode-apa-plugin/writer-application-check.mjs",
+      "sha256": "5b27f7f18a9b260c5752e5332cd0ef1c58a211dd5e58727df5b7b5ffe90ecdaa"
     },
     {
       "path": "scripts/setup/apa-api-credential-cli.mjs",
@@ -890,6 +914,10 @@
       "sha256": "e3d0878416193fde785ccece92f654270c5eaf1ef2ba5820001112705e0fcc0b"
     },
     {
+      "path": "scripts/v3/reading-candidate-rendering.mjs",
+      "sha256": "f04512e4189ff2bd0dcfb43ec1562b4c36e6b7baec23c1e04f16a7f5ffe518c0"
+    },
+    {
       "path": "scripts/v3/reading-compaction-state.mjs",
       "sha256": "68e88b38e17759479cbd6374a31bb52930cc812fa5c8bbde1a2f1f3b748e9644"
     },
@@ -911,7 +939,7 @@
     },
     {
       "path": "scripts/v3/reading-first-editor.mjs",
-      "sha256": "12e494b74c7a34e03743ca4be3a64a7d22ca44b5ac7a1b21bc56d0f00bb75d55"
+      "sha256": "070e19bf9d3d09e72cd4afb9a797b93ea3371abd3ab02f3c164d9cbf8f71d7bb"
     },
     {
       "path": "scripts/v3/reading-first-index.mjs",
@@ -927,11 +955,11 @@
     },
     {
       "path": "scripts/v3/reading-first-knowledge.mjs",
-      "sha256": "c30962df735f6a688da21462477efdb607df9d4e8f4bcdadb798b8b74995adee"
+      "sha256": "e002b58ba768ca6d1e35845924373dd0642355680196b26504ad1226ca89bdc1"
     },
     {
       "path": "scripts/v3/reading-first-obsidian.mjs",
-      "sha256": "2972769f4e0521df1076a1444f5f44b92ef6836d14cfee90c806711c9e5afda8"
+      "sha256": "37b8bd5c4712788d9d5c95cd8382f53cd4dafafdc825bd8361b83b63eda993a0"
     },
     {
       "path": "scripts/v3/reading-first-preview.mjs",
@@ -939,11 +967,11 @@
     },
     {
       "path": "scripts/v3/reading-first-publication-queue-cli.mjs",
-      "sha256": "587dffb9aac8a9f5d7fbb450ad8c8f324d0f56344b86c5ce8b5d7e0b3f5e4f1b"
+      "sha256": "0e45f16c7d3f3e83e949374fe44abd6dae16f3369d258faff4cd0bbf62b684b1"
     },
     {
       "path": "scripts/v3/reading-first-publication-queue.mjs",
-      "sha256": "92749082c90571d58efdd8df3e1ab3f5989f099ea6c842df4e9ca302df8d7f56"
+      "sha256": "b0dddd84f3d083e3b2254ab5901bebc32d6602b7dabbfb36e57f3711b4f05245"
     },
     {
       "path": "scripts/v3/reading-first-publication.mjs",
@@ -951,7 +979,7 @@
     },
     {
       "path": "scripts/v3/reading-first-publish.mjs",
-      "sha256": "5221082459bb54a82ec08bab37470dbb70ce04c8c8964c3aa1d67f62b3ad66cc"
+      "sha256": "1a0e9f2db1a45532c80cc37216d573e85b84c6e7c3d45786abfda7c2edc08170"
     },
     {
       "path": "scripts/v3/reading-first-rebase.mjs",
@@ -959,7 +987,7 @@
     },
     {
       "path": "scripts/v3/reading-first-repair-scope.mjs",
-      "sha256": "33522964008fb4dab1739c955bb99891b8cb37e17b760291b99ce8eafb298950"
+      "sha256": "efb64a35ca8714f9bc81698e72275871ab669445990a8710139e8513bea77456"
     },
     {
       "path": "scripts/v3/reading-first-review-nodes.mjs",
@@ -967,7 +995,7 @@
     },
     {
       "path": "scripts/v3/reading-first-runtime.mjs",
-      "sha256": "fa6cedd4f0c36f431f5c6ee97c2d6a58b4c7753c52015528d17a988ccd81e253"
+      "sha256": "174478b2bc6da7f61e109337bb9e75a91ef8008e07731ac388b40cfc9ce912e7"
     },
     {
       "path": "scripts/v3/reading-host-evidence.mjs",
@@ -975,7 +1003,7 @@
     },
     {
       "path": "scripts/v3/reading-language-handoff.mjs",
-      "sha256": "e165749b4b137deb2d48356056977522fcb2a839357a1e9d6de6f47b2d162cdb"
+      "sha256": "85bdc8e3fafeeba74625488b833d28febe6bbd01e525e7b5a44c2c3da1684384"
     },
     {
       "path": "scripts/v3/reading-resources.mjs",
@@ -987,15 +1015,19 @@
     },
     {
       "path": "scripts/v3/reading-runtime-cleanup.mjs",
-      "sha256": "5bade68b17c32a07881e8095fda4355205081bbbb14c8b273d91c8b86a946eee"
+      "sha256": "c0cd232be21dc1ad1f148400e0771f1ad165816f75c077254706c17065c5fc9a"
     },
     {
       "path": "scripts/v3/reading-runtime-snapshot.mjs",
       "sha256": "b8b6204bffe36f6b07b329435b1a2e3b4d8c37cddd1f53b5739a0e6a1d08bc19"
     },
     {
+      "path": "scripts/v3/reading-scoped-presentation-text.mjs",
+      "sha256": "224bd1d950d2e02f130d4cd2b657a1a1ee34e8df8471c21a6e5217b29ee4f194"
+    },
+    {
       "path": "scripts/v3/reading-session-cli.mjs",
-      "sha256": "acd664e08f9a9d0c370451758d6ac9f66935663b0593974d459f530e799a4cc4"
+      "sha256": "467a900faece32edb085ef77ffbfa1064d1d839853deac341ebb6b5e25959df6"
     },
     {
       "path": "scripts/v3/reading-session-continuation.mjs",
@@ -1007,7 +1039,7 @@
     },
     {
       "path": "scripts/v3/reading-session.mjs",
-      "sha256": "b1738ee6f3b954bf5c8c6417b3c286b5628e522222a907673dbcd94fcc51e7f9"
+      "sha256": "574f23bc21da2684d7fe0378595959edc29d613b4dae43bae53fc23ee2c5704a"
     },
     {
       "path": "scripts/v3/reading-source-policy.mjs",
@@ -1015,7 +1047,7 @@
     },
     {
       "path": "scripts/v3/reading-translation-progress.mjs",
-      "sha256": "26da7f0e25cf49e7a9c03499ae13f81b46943964f992c91f3b6684f489b23954"
+      "sha256": "9ce632b7f9792f3faab6dad02433495784b0c7c80c623b64804856222961b3cf"
     },
     {
       "path": "scripts/v3/render-pdf-regions.py",
@@ -1235,7 +1267,7 @@
     },
     {
       "path": "test/v3/configured-reading-candidate-recovery.test.mjs",
-      "sha256": "a02e50610db5d4a2bfd30f0a0c541a07e8e0f333627fc67dea0fa451ef0fb705"
+      "sha256": "d43782876856a82dc39d4828de0ad4cc4246c99927864b719628fba66d2825d8"
     },
     {
       "path": "test/v3/configured-reading-policy.test.mjs",
@@ -1243,7 +1275,7 @@
     },
     {
       "path": "test/v3/configured-reading-v2.test.mjs",
-      "sha256": "131e6cd5b8f5461dc90a81ca75592502fc71f66fe2301f15de90a9602fe7cc64"
+      "sha256": "37c032ecfe249b3b41501bde9f762e42ddbef1095a6f7ce817a5dc7684651642"
     },
     {
       "path": "test/v3/configured-reading.test.mjs",
@@ -1435,7 +1467,7 @@
     },
     {
       "path": "test/v3/reading-first-editor.test.mjs",
-      "sha256": "056dafed894b484774c3e1dc2126de3bd94279332ae4bc50d6eaa670ab38cd4a"
+      "sha256": "395e4972ce9c0bc0b2a2ea66bc3f7920da8fbeb46a7847cefa94adefe7ba0cbf"
     },
     {
       "path": "test/v3/reading-first-enrichment.test.mjs",
@@ -1459,7 +1491,7 @@
     },
     {
       "path": "test/v3/reading-first-knowledge.test.mjs",
-      "sha256": "585fd24c7eac66f2a52dbfcb7070a5697e99a2528e25f1e859b00f9cf5e1d0ed"
+      "sha256": "7cd5de4de5f93c9f8a7a3a293e8d9fa1a17711a96ded6b9b0657f744ce745f97"
     },
     {
       "path": "test/v3/reading-first-metadata-migration.test.mjs",
@@ -1471,7 +1503,7 @@
     },
     {
       "path": "test/v3/reading-first-obsidian.test.mjs",
-      "sha256": "dfd12caa463c4038b4d323e07a68f30c9d937a1263215df4cd112b47bdab51f2"
+      "sha256": "422f388195a80fb95dce7a3cbd723482527dac2c5d6c9c5f1ba5e390787594fc"
     },
     {
       "path": "test/v3/reading-first-preview.test.mjs",
@@ -1483,11 +1515,11 @@
     },
     {
       "path": "test/v3/reading-first-publication-queue.test.mjs",
-      "sha256": "db88096d308d03eb557f2b6ffcce2b21492f298e4c390922f54744c0952bf4d3"
+      "sha256": "13e72080ed137180f580bf5168ee9697fbe58c92cb8d3429379341ee5f42e99a"
     },
     {
       "path": "test/v3/reading-first-publication.test.mjs",
-      "sha256": "dce1d6e9b4b1d8334f67851fd9f2ce62df46bacbc391f34c9a8e780bb6a34eb8"
+      "sha256": "d88bb4f6c293eadb3436c9c7c8f856487e25e6fb9eb5945e71664a3f1459c808"
     },
     {
       "path": "test/v3/reading-first-publish.test.mjs",
@@ -1531,7 +1563,7 @@
     },
     {
       "path": "test/v3/reading-runtime-cleanup.test.mjs",
-      "sha256": "51cb56f248ab0ad73d3ba8d792e8e7e8310dd937bf3eadcc381afed72d1275ac"
+      "sha256": "a6f3bd51170bbc0a8347d2569b07916f7de6c641760cfb03e39c839146567b6d"
     },
     {
       "path": "test/v3/reading-runtime-snapshot.test.mjs",
@@ -1539,15 +1571,15 @@
     },
     {
       "path": "test/v3/reading-session-22.test.mjs",
-      "sha256": "3c5e329eced944477641d058ebece17fff4d78c3757dc36ac4a5d3b78d645c12"
+      "sha256": "1d5c2bf0ed3144fa5d7bc6977a48cbf6af787ec085062fe443d7212d01680936"
     },
     {
       "path": "test/v3/reading-session-cli-audit.test.mjs",
-      "sha256": "bcc368dfc46eba5393e474097384ae96e3d3213512017e53290689668b96fbe8"
+      "sha256": "3176be742d8243ac1ea358e9d92c7f1867cb79c9b979fc79660acf019d13271f"
     },
     {
       "path": "test/v3/reading-session.test.mjs",
-      "sha256": "a0c9a2431e9407008ffcd82047fb3ae42b3d5439113aa6fabe17e2de5ea933ab"
+      "sha256": "ebb4647f33e45d6e0638aff967136002704b14a120d00ef30be3877a6c56fc61"
     },
     {
       "path": "test/v3/reading-source-policy.test.mjs",
@@ -1555,7 +1587,7 @@
     },
     {
       "path": "test/v3/reading-translation-progress.test.mjs",
-      "sha256": "c56e7bd1ec4e468b23c9a1bcea75a90473151e394dbc0810fa5210b9a54ead72"
+      "sha256": "da668f9b94e5ff632bd3125b9adf61ca89f4c8d2c3e6a69d0c04f5e3791481be"
     },
     {
       "path": "test/v3/research-map-canvas.test.mjs",

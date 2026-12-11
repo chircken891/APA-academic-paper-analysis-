@@ -3,8 +3,12 @@ import { pathToFileURL } from 'node:url';
 
 const [mode, root, runRoot, run] = process.argv.slice(2);
 
-try {
+async function main() {
   const workflow = file => import(pathToFileURL(join(root, 'scripts', 'v3', file)).href);
+  if (mode === 'publication-reply') {
+    const { isSingleReadingFirstPublicationReply } = await workflow('reading-first-publish.mjs');
+    return { valid: isSingleReadingFirstPublicationReply(runRoot) };
+  }
   const { captureCompletedReadingSessionPublicationSource } = await workflow('reading-session.mjs');
   const source = await captureCompletedReadingSessionPublicationSource({ runRoot, vaultRoot: root, run });
   const { inspectReadingFirstKnowledgeMergeCandidates, inspectReadingFirstPublicationSource } = await workflow('reading-first-runtime.mjs');
@@ -23,11 +27,19 @@ try {
     const manifest = data.results_resource_manifest;
     const figures = (manifest?.resources ?? []).map(row => manifest.resource_repair?.resources.find(replacement => replacement.id === row.id) ?? row)
       .map(({ path, source_path, sha256, byte_length }) => ({ path, source_path, sha256, byte_length }));
-    output = { resources: [...originals, ...figures] };
+    output = { resources: [...originals, ...figures], basis: {
+      recipe_fingerprint: data.recipe.recipe_fingerprint,
+      candidate_fingerprint: data.candidate.presentation_fingerprint,
+      reading_review_fingerprint: data.reading_review_fingerprint,
+    } };
   } else {
     throw new Error('APA_OPENCODE_REVIEW_COMMAND_INVALID');
   }
-  process.stdout.write(JSON.stringify(output));
+  return output;
+}
+
+try {
+  process.stdout.write(JSON.stringify(await main()));
 } catch (error) {
   process.stderr.write(String(error.code ?? error.message) + '\n');
   process.exitCode = 1;

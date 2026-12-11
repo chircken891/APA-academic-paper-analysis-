@@ -11,7 +11,7 @@ import { applyReadingFirstFixture, readingFirstPublicationFixture } from './help
 import { publishTopicFixture, registerTopicFixture } from './helpers/topic-fixtures.mjs';
 import { applyBilingualPublication } from '../../scripts/v3/phase22-publication.mjs';
 import { fingerprintReadingFirst, inspectReadingFirstPublicationSource, restoreReadingFirstPublicationSource } from '../../scripts/v3/reading-first-runtime.mjs';
-import { buildReadingFirstPublicationReview } from '../../scripts/v3/reading-first-publication.mjs';
+import { buildReadingFirstPublicationReview, prepareReadingFirstPublication } from '../../scripts/v3/reading-first-publication.mjs';
 import { publishReadingFirstCandidate } from '../../scripts/v3/reading-first-publish.mjs';
 import { PHASE22_COMMIT_PATH, readRegisteredCommit } from '../../scripts/v3/phase22-active-version.mjs';
 import { inspectV3Graph } from '../../scripts/v3/obsidian-graph.mjs';
@@ -23,7 +23,7 @@ import { writeTranslationProgress } from '../../scripts/v3/reading-translation-p
 import { executionBudgetSummary } from '../../scripts/v3/reading-execution-budget.mjs';
 import { captureCompletedReadingSessionPublicationSource, createReadingSession, resumeReadingSession, nextReadingAction, recordReadingEvent,
   readVerifiedReadingSessionRebindHistory } from '../../scripts/v3/reading-session.mjs';
-import { createFrozenReading22, enableFrozenReading22 } from './helpers/frozen-configured-reading.mjs';
+import { copyFrozenReading22, createFrozenReading22, enableFrozenReading22 } from './helpers/frozen-configured-reading.mjs';
 
 async function configuredFixture(t, { systemTemp = false, tempBase } = {}) {
   // The copied runtime resolves the checkout's installed packages through its parent tree.
@@ -335,11 +335,28 @@ test('interrupted rebind preserves only the registered unreceipted metadata byte
   assert.equal(readReadingRuntimeSnapshotReference(location).pending_manifest, undefined);
 });
 
-for (const mode of ['publication', 'renderer repair', 'approved queue rebind']) test(`2.2 retains Results resources across recovery and ${mode}`, async t => {
+for (const mode of ['publication', 'renderer repair', 'approved queue rebind', 'candidate checkpoint rebind']) test(`2.2 retains Results resources across recovery and ${mode}`, async t => {
   const repairResources = mode === 'renderer repair';
+  const checkpointRebind = mode === 'candidate checkpoint rebind';
   const f = await configuredFixture(t, { systemTemp: true }), template = await reviewedReadingFirstFixture(t, { controlOptions: { presentationProfile: 'reading-editor-1.4' } });
   f.profile.capabilities = { task_continuation: { status: 'detected', method: 'ContinueTask target prompt', scope: 'current-session', evidence: [{ source: 'tool-schema', reference: 'synthetic schema' }], limitations: [], continuation: { tool: 'ContinueTask', handle_argument: 'target', instruction_argument: 'prompt', same_context: true, original_host_accessible: true } } };
-  let session = await createFrozenReading22({ ...f.options, maxTotalCalls: 22 });
+  const options = { ...f.options, maxTotalCalls: 22 };
+  let session, candidateRuntime;
+  if (checkpointRebind) {
+    const checkout = await copyFrozenReading22(join(f.root, 'frozen-reading-22'));
+    const runtimePath = join(checkout, 'scripts/v3/reading-first-runtime.mjs');
+    const current = await readFile(runtimePath, 'utf8');
+    const inline = current.replace('row.rendering_ref=storeCandidateRendering(state.runControl.artifactRoot,encodePublicationRendering(rendered.rendering));',
+      'row.rendering=encodePublicationRendering(rendered.rendering);');
+    const frozen = inline.replace('const rows=snapshot.state.candidateInventories;', 'const rows=undefined;');
+    assert.notEqual(inline, current);
+    assert.notEqual(frozen, inline);
+    await writeFile(runtimePath, frozen);
+    candidateRuntime = { checkout, runtimePath, current };
+    const { prepareReadingSessionExecution } = await import(pathToFileURL(join(checkout, 'scripts/v3/reading-session-cli.mjs')).href);
+    const input = { ...options, instructionProfile: 'configured-reading-2.2' };
+    session = await createReadingSession(input, await prepareReadingSessionExecution(input));
+  } else session = await createFrozenReading22(options);
   const root = join(f.root, 'runs', 'run'), resourceRoot = join(root, 'resources', 'results');
   await mkdir(resourceRoot, { recursive: true }); await mkdir(join(root, 'native'), { recursive: true });
   const imagePath = join(resourceRoot, 'figure.png'), image = Buffer.from('synthetic figure'); await writeFile(imagePath, image);
@@ -506,6 +523,36 @@ for (const mode of ['publication', 'renderer repair', 'approved queue rebind']) 
   assert.equal(reviewAction.action, 'dispatch');
   const reviewObservation = await hostObservation(reviewAction, 'review');
   await recordReadingEvent(session, { kind: 'host_observation', action_id: reviewAction.action_id, observation: reviewObservation });
+  let legacyCandidate;
+  if (checkpointRebind) {
+    const control = join(root, 'control');
+    const latestPath = () => readdir(control).then(names => join(control, names
+      .filter(name => /^reading-checkpoint-\d+\.json$/u.test(name))
+      .sort((a, b) => Number(/\d+/u.exec(b)[0]) - Number(/\d+/u.exec(a)[0]))[0]));
+    const beforePath = await latestPath();
+    const beforeBytes = await readFile(beforePath);
+    const before = JSON.parse(beforeBytes);
+    legacyCandidate = before.state.candidateInventories[0];
+    assert.ok(legacyCandidate.rendering);
+    assert.equal(legacyCandidate.rendering_ref, undefined);
+    await writeFile(candidateRuntime.runtimePath, candidateRuntime.current);
+    const { current_snapshot_hash, ...scope } = await recordReadingEvent(session, { kind: 'inspect-runtime-rebind' });
+    assert.ok(scope.changed_files.some(file => file.path === 'scripts/v3/reading-first-runtime.mjs'));
+    const evidencePath = join(root, 'checkpoint-rebind-evidence.txt'), evidence = Buffer.from('Synthetic legacy candidate recovery accepted.');
+    await writeFile(evidencePath, evidence);
+    const approval = { ...scope, authorization_id: 'synthetic-candidate-checkpoint-rebind', run_id: 'run',
+      test_evidence: [{ path: evidencePath, sha256: hash(evidence), byte_length: evidence.length }] };
+    const rebound = spawnSync(process.execPath, [join(candidateRuntime.checkout, 'scripts/v3/reading-session-cli.mjs'),
+      'event', '--run-root', root, '--input', '-'], { encoding: 'utf8', input: JSON.stringify({ kind: 'rebind', approval }) });
+    assert.equal(rebound.status, 0, rebound.stderr);
+    assert.equal(JSON.parse(rebound.stdout).code, 'READING_SESSION_RUNTIME_RESTART_REQUIRED');
+    assert.equal(readReadingRuntimeSnapshotReference({ repoRoot: f.root, runId: 'run' }).snapshot_hash, current_snapshot_hash);
+    session = await resumeReadingSession({ runRoot: root });
+    await recordReadingEvent(session, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+    const recovered = await nextReadingAction(session);
+    assert.equal(recovered.action_id, reviewAction.action_id);
+    assert.deepEqual(await readFile(beforePath), beforeBytes);
+  }
   const review = structuredClone(template.review);
   if (repairResources) {
     review.overall.complete = false;
@@ -515,6 +562,29 @@ for (const mode of ['publication', 'renderer repair', 'approved queue rebind']) 
   }
   await writeFile(join(root, 'native', 'review.json'), JSON.stringify(review));
   await recordReadingEvent(session, { kind: 'result', action_id: reviewAction.action_id, observation: reviewObservation });
+  if (checkpointRebind) {
+    session = await resumeReadingSession({ runRoot: root });
+    await recordReadingEvent(session, { kind: 'runtime-evidence', hostProfile: f.profile, evidence: f.evidence });
+    const request = { run: 'run', runRoot: root, vaultRoot: f.root };
+    const publication = await captureCompletedReadingSessionPublicationSource(request);
+    const recovered = await inspectReadingFirstPublicationSource(publication);
+    const candidate = recovered.recipe.checkpoint.state.candidateInventories[0];
+    const { rendering, ...inventory } = legacyCandidate;
+    const { rendering_ref, ...reboundInventory } = candidate;
+    assert.deepEqual(reboundInventory, inventory);
+    const bytes = await readFile(join(root, rendering_ref.path));
+    assert.equal(bytes.length, rendering_ref.byte_length);
+    assert.equal(hash(bytes), rendering_ref.sha256);
+    assert.deepEqual(JSON.parse(bytes), rendering);
+    const plan = await prepareReadingFirstPublication({ source: publication, vaultRoot: f.root,
+      evidenceMode: 'synthetic', resources: [{ path: presentation.source_pdf, source_path: source.path,
+        sha256: source.sha256, byte_length: source.byte_length }, row] });
+    assert.equal(plan.status, 'dry_run');
+    assert.equal(plan.business_writes, 0);
+    assert.equal(recovered.candidate.presentation_fingerprint, legacyCandidate.presentation_fingerprint);
+    assert.deepEqual(await readFile(join(f.root, 'candidates', 'run', row.path)), image);
+    return;
+  }
   if (repairResources) {
     assert.equal((await nextReadingAction(session)).kind, 'renderer-repair');
     const repairedRoot = join(root, 'resources', 'renderer-repair'); await mkdir(repairedRoot);

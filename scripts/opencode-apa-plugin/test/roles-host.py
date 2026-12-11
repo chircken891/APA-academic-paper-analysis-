@@ -39,6 +39,13 @@ class HeldProviderHandler(probe.ProviderHandler):
 def native_read(host, session, tag, path):
     return probe.find_tool(host.run(session, tag, "执行作用域夹具。", "read", {"path": str(path)}), "read")
 
+def role_operation(host, child, tag, operation, **args):
+    result = probe.find_tool(host.run(child, tag, "检查已登记的角色材料。", "apa_reading_role",
+        {"operation": operation, **args}), "apa_reading_role")
+    if result.get("status") != "completed":
+        raise RuntimeError(f"{tag}: {probe.encode(result)}")
+    return json.loads(result["content"][0]["text"])
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -48,7 +55,11 @@ def main():
     package = Path(__file__).resolve().parents[1]
     base = Path(tempfile.mkdtemp(prefix="apa-opencode-roles-")).resolve()
     shutil.copytree(package, base / "plugin", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copyfile(package / "test/roles-host-bridge.mjs", base / "plugin/bridge.mjs")
+    plugin = base / "plugin"
+    (plugin / "bridge.mjs").rename(plugin / "bridge-original.mjs")
+    (plugin / "bridge.mjs").write_text(
+        'export * from "./bridge-original.mjs"\n'
+        'export { createBridge } from "./test/roles-host-bridge.mjs"\n', encoding="utf-8")
     shutil.copyfile(package / "test/roles-host-entry.ts", base / "plugin/index.ts")
     server = probe.Provider()
     server.RequestHandlerClass = HeldProviderHandler
@@ -62,11 +73,16 @@ def main():
     gate.write_text("interrupt", encoding="utf-8")
     tasks = ("evidence", "methods")
     artifacts = {}
+    docs = project / "fixture-code/docs/apa-v3"
+    docs.mkdir(parents=True)
+    contract = docs / "current-contracts.md"
+    contract.write_text("FROZEN-ROLE-CONTRACT", encoding="utf-8")
     for task in tasks:
         native = project / "role-run/native" / (task + " 中文.json")
         instruction = project / "role-run/instructions" / (task + " 中文.txt")
         instruction.parent.mkdir(parents=True, exist_ok=True)
-        instruction.write_text("ACTUAL-ROLE-" + task + "\n\n{}", encoding="utf-8")
+        materials = {"context": "范围内的材料" * 5000} if task == "methods" else {}
+        instruction.write_text("ACTUAL-ROLE-" + task + "\n\n" + json.dumps(materials, ensure_ascii=False), encoding="utf-8")
         artifacts[task] = (instruction, native)
     hashes = probe.fingerprint(package)
     loaded = probe.fingerprint(base / "plugin")
@@ -109,13 +125,26 @@ def main():
             child = children[task]["session"]
             instruction, native = artifacts[task]
             wrong_instruction, wrong_native = artifacts[other]
+            scope = role_operation(host, child, "describe-" + task, "describe-assignment")
+            assert Path(scope["instruction_path"]) == instruction and Path(scope["output_path"]) == native
+            assert contract in [Path(ref) for ref in scope["reference_documents"]]
+            contract_read = native_read(host, child, "contract-" + task, contract)
+            assert "FROZEN-ROLE-CONTRACT" in probe.encode(contract_read)
+            if task == "methods":
+                first = role_operation(host, child, "long-start", "read-assignment", offset=3)
+                assert first["next"] == 3 and first["next_column"] > 1
+                second = role_operation(host, child, "long-continue", "read-assignment",
+                    offset=first["next"], column=first["next_column"])
+                original = instruction.read_text(encoding="utf-8").splitlines()[2]
+                assert original.startswith(first["text"] + second["text"]) and second["text"]
             wrong_read = native_read(host, child, "wrong-read-" + task, wrong_instruction)
             wrong_write = probe.find_tool(host.run(child, "wrong-write-" + task, "拒绝相邻输出。", "write",
                 {"path": str(wrong_native), "content": '{"owner":"wrong"}'}), "write")
             own_read = native_read(host, child, "read-" + task, instruction)
             own_write = probe.find_tool(host.run(child, "write-" + task, "写入已登记输出。", "write",
                 {"path": str(native), "content": json.dumps({"owner": task})}), "write")
-            report["cases"][task] = {"wrong_read": wrong_read, "wrong_write": wrong_write, "own_read": own_read, "own_write": own_write}
+            report["cases"][task] = {"described_paths": True, "contract_read": contract_read,
+                "wrong_read": wrong_read, "wrong_write": wrong_write, "own_read": own_read, "own_write": own_write}
             assert wrong_read.get("status") == "error" and wrong_write.get("status") == "error"
             assert "ACTUAL-ROLE-" + task in probe.encode(own_read)
             assert own_write.get("status") == "completed" and json.loads(native.read_text(encoding="utf-8")) == {"owner": task}
@@ -124,7 +153,9 @@ def main():
         report["cases"]["collect_again"] = collect("collect-again")
         observed = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
         report["ledger"] = observed
-        recovered_calls = [part for part in probe.tool_parts(host.api(sid, "/message")["data"]) if part["tool"] == "subagent"]
+        history = host.api(sid, "/message?limit=200")
+        assert len(history["data"]) < 200, "fixture history exceeded the requested message window"
+        recovered_calls = [part for part in probe.tool_parts(history["data"]) if part["tool"] == "subagent"]
         report["actual_native_dispatch_count"] = len(recovered_calls)
         assert len(recovered_calls) == 2
         for task, child in children.items():

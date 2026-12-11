@@ -1,6 +1,6 @@
 {
   "name": "opencode-apa-reading-permissions",
-  "version": "0.1.0",
+  "version": "0.1.13",
   "description": "OpenCode V2 server permissions for APA reading sessions",
   "type": "module",
   "exports": {

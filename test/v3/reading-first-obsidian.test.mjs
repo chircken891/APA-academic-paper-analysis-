@@ -4,8 +4,25 @@ import test from 'node:test';
 import { readingFirstViewsFingerprint } from '../../scripts/v3/reading-first-editor.mjs';
 import { validateReadingFirstPreviewFiles } from '../../scripts/v3/reading-first-preview.mjs';
 import { renderReadingFirstObsidian } from '../../scripts/v3/reading-first-obsidian.mjs';
-import { applyReadingFirstKnowledgeContent } from '../../scripts/v3/reading-first-knowledge.mjs';
+import { applyReadingFirstKnowledgeContent, chartRepairKnowledge } from '../../scripts/v3/reading-first-knowledge.mjs';
 import { computeKnowledgeRebase } from '../../scripts/v3/reading-first-rebase.mjs';
+
+test('a chart correction preserves other panel, body, explicit placement and method references', () => {
+  const directIds = ['other-panel','body-use','placed-use','editor-use'];
+  const unusedIds = ['drop-this','also-drop'];
+  const ids = [...directIds,...unusedIds];
+  const presentation = { visuals: [{ id:'fig', chart_types:[{knowledge_id:'other-panel'}] }],
+    knowledge: ids.map(id=>({id})) };
+  const view = { language:'en', sections:[{id:'methods',paragraphs:['See [prior chart](apa-knowledge:body-use).']}],
+    placements:{knowledge:[{id:'placed-use',section_id:'methods'}],visuals:[{id:'fig',section_id:'methods'}]},
+    knowledge_content:[
+      {id:'drop-this',paragraphs:['[Second chart](apa-knowledge:also-drop)']},
+      {id:'also-drop',paragraphs:['[First chart](apa-knowledge:drop-this)']},
+    ] };
+  const editor = { languages:{ en:{methods:[{knowledge_ids:['editor-use'],section_ids:['methods']}]}} };
+  const retired=chartRepairKnowledge({presentation,views:[view],editor,removedIds:new Set(ids)});
+  assert.deepEqual([...retired],unusedIds);
+});
 
 function canvasInput() {
   const data = compactInput();
@@ -965,3 +982,24 @@ test('research map accepts legacy from/to edge keys without changing nodes or ed
   assert.equal(result.notes[0].content.includes('undefined'), false);
 });
 
+
+test('shared knowledge flattens language-specific aliases without mutating accepted inputs', () => {
+  const aliases = { en: ['ASR', 'rate'], 'zh-CN': ['ASR', '标化率'] };
+  const presentation = { knowledge_layout: 'shared-bilingual-1.0', knowledge: [{ aliases }] };
+  assert.deepEqual(applyReadingFirstKnowledgeContent({ presentation }).knowledge[0].aliases, ['ASR', 'rate', '标化率']);
+  assert.deepEqual(presentation.knowledge[0].aliases, aliases);
+  assert.throws(() => applyReadingFirstKnowledgeContent({ presentation: { ...presentation, knowledge: [{ aliases: { en: 'ASR' } }] } }), /KNOWLEDGE_ALIASES_INVALID/);
+});
+
+test('short main figure reference resolves only to a uniquely numbered matching revision', () => {
+  const data = writerInput();
+  const figure = data.presentation.visuals[0];
+  Object.assign(figure, { id: 'fig1-v2', source_id: 'paper', label: { en: 'Fig. 1', 'zh-CN': '图 1' } });
+  for (const view of data.views) {
+    view.placements.visuals[0].id = figure.id;
+    view.sections[2].paragraphs[1] = view.sections[2].paragraphs[1].replace('apa-visual:fig-1', 'apa-visual:fig1');
+  }
+  for (const note of renderReadingFirstObsidian(data).notes) assert.match(note.content, /\[figure\]\(#\^rf-visual-fig1-v2\)/);
+  figure.label.en = 'Fig. 2';
+  assert.throws(() => renderReadingFirstObsidian(data), /RF_OBSIDIAN_REFERENCE_INVALID/);
+});

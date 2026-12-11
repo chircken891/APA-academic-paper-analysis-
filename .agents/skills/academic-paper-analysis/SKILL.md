@@ -1,6 +1,9 @@
 ---
 name: academic-paper-analysis
-description: Read or analyze an academic paper with APA, including 用APA分析, bilingual Obsidian reading notes, continuation of an existing paper run, and authorized APA workflow engineering or evaluation. New papers use the V3 reading-first workflow; committed historical runs are read-only evidence.
+description: Read or analyze an academic paper with APA, including 用APA分析,
+  bilingual Obsidian reading notes, continuation of an existing paper run, and
+  authorized APA workflow engineering or evaluation. New papers use the V3
+  reading-first workflow; committed historical runs are read-only evidence.
 ---
 
 # APA

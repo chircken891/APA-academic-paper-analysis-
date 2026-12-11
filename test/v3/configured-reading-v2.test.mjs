@@ -26,6 +26,8 @@ test('configured-reading-2.4 freezes the new default prompts and advertises the 
   assert.deepEqual(instructions.prompt_files.map(file => basename(file.path)),
     ['science-configured-2.4.md', 'reading-configured-2.4.md', 'reading-editor-1.5.md']);
   assert.equal(instructions.frozen_support.science_index.metadata.profile, 'science-index-1.1');
+  assert.match(instructions.science_sections['Common scientific contract'], /exact output path at the end of this assignment/);
+  for (const section of Object.values(instructions.science_sections)) assert.doesNotMatch(section, /roles\/[\w-]+\.json|analysis\.core\.json/);
   const previous = buildConfiguredReadingInstructions({}, { instructionProfile: 'configured-reading-2.3' });
   assert.deepEqual(previous.prompt_files.map(file => basename(file.path)),
     ['science-configured-2.3.md', 'reading-configured-2.3.md', 'reading-editor-1.5.md']);

@@ -135,6 +135,7 @@ A renderer material issue also gives `affected_paths:string[]`: exact candidate-
 At the single local recheck, examine all named repairs together only after their owners acted. A changed page fingerprint or corrected Writer prose does not prove that a renderer defect was repaired. For a shared-node fix compare with the supplied committed node, including earlier sources and applications, and check the scope of new source descriptions. Adopt unchanged prior evidence honestly; retain the original review limit and do not call an engineering-only rerender a new scientific acceptance.
 
 Each material issue must include repair_scope: {status: 'located'|'unresolved', section_ids: [], knowledge_ids: [], visual_ids: [], editor_fields: []}. Use exact supplied IDs and field names; if the location cannot be determined, use unresolved without guessing. Preserve repair_owner and renderer affected_paths.
+For a correction to an existing method-index entry, include the accepted body section ID that the entry references in section_ids. Leave editor_fields empty for that correction. Its supported value "map" is for a research-map change.
 
 For a missing knowledge link in the 3.1 index, record one Editor-owned `method-inventory` issue with the entry's section IDs and the missing method or concept IDs together in its repair scope. Both language entries use the same registered node IDs.
 

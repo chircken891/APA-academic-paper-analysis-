@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import { realpath } from "node:fs/promises"
 import path from "node:path"
-import { createBridge } from "./bridge.mjs"
+import { budgetReplyPattern, createBridge } from "./bridge.mjs"
+import { continuationLimitReply } from "./bridge-continuation.mjs"
 import { hostScopeReply } from "./bridge-host-api.mjs"
 import { createRoles, roleOperations } from "./roles.mjs"
 
@@ -12,18 +13,27 @@ const stepTool = "apa_step"
 const roleTool = "apa_reading_role"
 const notice = "APA 阅读仅接收本机 PDF 文件路径。请保存附件后，在新会话提供该 PDF 的绝对路径。"
 const proceed = "继续"
-const exactControlReply = /^(?:继续|取消(?:本篇|本次)?(?:\s*APA\s*)?阅读|授权(?:每篇|本篇)?阅读(?:\s+\d+\s*次任务\s*[，,])?\s*总调用\s+\d+\s*次|授权 OpenCode Go 角色 [a-z-]+(?:,[a-z-]+)*[，,]\s*最多 [1-9]\d* 项任务[，,]\s*每项 [1-9]\d* 次请求[，,]\s*每次 [1-9]\d* tokens|原文语言[：:]\s*(?:英语|中文|en|zh-CN)|批准(?:重绑|修订|发布)(?:\s.*)?|发布|重绑\s+\S.*)$/u
-const isControlReply = (text) => Buffer.byteLength(text) <= 4096 && (exactControlReply.test(text) || hostScopeReply.test(text))
+const exactControlReply = /^(?:继续|取消(?:本篇|本次)?(?:\s*APA\s*)?阅读|授权 OpenCode Go 角色 [a-z-]+(?:,[a-z-]+)*[，,]\s*最多 [1-9]\d* 项任务[，,]\s*每项 [1-9]\d* 次请求[，,]\s*每次 [1-9]\d* tokens|原文语言[：:]\s*(?:英语|中文|en|zh-CN)|批准(?:重绑|修订)(?:\s.*)?|批准续接 sha256:[a-f0-9]{64}|重绑\s+\S.*)$/u
+const isControlReply = (text) => Buffer.byteLength(text) <= 4096 && (exactControlReply.test(text) || budgetReplyPattern.test(text)
+  || hostScopeReply.test(text) || continuationLimitReply.test(text))
 const operations = [
-  "prepare", "create", "next", "resume", "preflight", "inspect-candidate", "inspect-continuation",
+  "prepare", "create", "next", "resume", "preflight", "inspect-candidate", "inspect-continuation", "annotate-review-scope", "authorize-continuation", "inspect-action", "read-response",
   "execute-external", "render-assets", "renderer-repair", "inspect-rebind", "rebind",
-  "prepare-publication", "batch-prepare", "batch-status", "inspect-knowledge", "user-revision", "cancel",
+  "prepare-publication", "approve", "batch-prepare", "batch-status", "inspect-knowledge", "user-revision", "cancel",
 ]
 
 export function readingPaths(text) {
   if (typeof text !== "string" || text.length > 16384) return []
   const matches = text.matchAll(/(?:["“'‘`])((?:[a-z]:[\\/]|\/)[^"”'’`\r\n]+?\.pdf)(?:["”'’`])|((?:(?<![a-z0-9])[a-z]:[\\/]|(?<![\p{L}\p{N}/:])\/)[^\r\n"”'’`<>|，,；;、]*?\.pdf)(?=$|[\s，,；;、。)）\]])/giu)
   return [...new Set(Array.from(matches, (match) => match[1] ?? match[2]))]
+}
+
+function activationBudgetReply(text) {
+  const lines = text.split(/\r?\n/u)
+  const budget = lines.pop()
+  if (Buffer.byteLength(budget) > 4096 || !budgetReplyPattern.test(budget)) return undefined
+  if (lines.some((line) => budgetReplyPattern.test(line.trim()) || /^[ \t]{0,3}(?:>|`{3,}|~{3,})/u.test(line))) return undefined
+  return readingPaths(lines.findLast((line) => line.trim())).length ? budget : undefined
 }
 
 export function readingIntent(prompt) {
@@ -86,7 +96,7 @@ function objectInput(properties = {}, required = []) {
   return { type: "object", properties, required, additionalProperties: false }
 }
 
-export async function setupReadingPermissions(ctx) {
+export async function setupReadingPermissions(ctx, { publicationEvidenceMode } = {}) {
   const directory = await realpath(ctx.location.project.directory)
   const projectID = createHash("sha256").update(pathIdentity(directory)).digest("hex")
   const key = (sessionID) => `p1/${projectID}/${sessionID}`
@@ -94,7 +104,7 @@ export async function setupReadingPermissions(ctx) {
   const controllerQueue = sessionQueue()
   const hostContexts = new Map()
   const options = ctx.options ?? {}
-  const bridge = createBridge({ directory, options })
+  const bridge = createBridge({ directory, options, publicationEvidenceMode })
   const getSession = (sessionID) => ctx.session.get({ sessionID })
   const getMessages = (sessionID) => ctx.session.context({ sessionID })
   const loadBinding = (sessionID) => ctx.storage.get(key(sessionID))
@@ -155,13 +165,14 @@ export async function setupReadingPermissions(ctx) {
     return { sessionID, kind: "child-pending", parentSessionID: parent.sessionID }
   }
 
-  function hostFor(binding) {
+  function hostFor(binding, toolContext) {
     let previous = structuredClone(binding)
     return {
       ctx,
       sessionID: binding.sessionID,
       getSession,
       getMessages,
+      signal: toolContext?.signal ?? toolContext?.abort,
       hostContext: hostContexts.get(binding.sessionID) ?? binding.hostContext,
       saveBinding: async (proposed = binding) => {
         const saved = await updateBinding(binding.sessionID, (current) => {
@@ -216,24 +227,29 @@ export async function setupReadingPermissions(ctx) {
       if (item.type !== "user" || item.files?.length > 0) return []
       const text = item.text?.trim() ?? ""
       const afterActivation = activationIndex >= 0 && index > activationIndex
-      if (binding.pendingInput?.some(({ messageID }) => messageID === item.id) ||
+      const initialBudget = index === activationIndex ? activationBudgetReply(text) : undefined
+      if (initialBudget || binding.pendingInput?.some(({ messageID }) => messageID === item.id) ||
         (afterActivation || binding.admissions?.some(({ messageID }) => messageID === item.id)) && isControlReply(text))
-        return [{ item, text, afterActivation }]
+        return [{ item, text, afterActivation, initialBudget }]
       return []
     })
     if (!verified.length) return binding
     return updateBinding(binding.sessionID, (current) => {
       if (!current) return current
-      for (const { item, text, afterActivation } of verified) {
+      for (const { item, text, afterActivation, initialBudget } of verified) {
         integrateAdmission(current, { messageID: item.id, ...(isControlReply(text) ? { text } : {}),
           ...(afterActivation ? { afterActivation } : {}), delivered: true })
+        if (initialBudget && current.activationConfirmed && current.activationMessageID === item.id) {
+          current.admittedMessages = [{ messageID: item.id, text: initialBudget },
+            ...(current.admittedMessages ?? []).filter(({ messageID }) => messageID !== item.id).slice(-39)]
+        }
       }
       return current
     })
   }
 
   async function consumeMatchingReply(binding, messageID) {
-    if (!binding?.runId || !binding?.runRoot) return
+    if (!binding?.runId || !binding?.runRoot || binding.state === "attachment-rejected") return
     if (!binding.pauseNotice) return
     const { pause } = await bridge.inspectPause(binding)
     const reply = pauseReplyAfterNotice(binding, pause, messageID)
@@ -308,6 +324,8 @@ export async function setupReadingPermissions(ctx) {
     if (!binding && !wanted) return
     const attachmentCount = event.prompt.files?.length ?? 0
     if (attachmentCount > 0) {
+      const includesPdf = event.prompt.files.some(file => file.mediaType === "application/pdf" || file.mime === "application/pdf"
+        || /\.pdf$/iu.test(file.name ?? file.filename ?? "") || file.uri?.startsWith("data:application/pdf;"))
       event.prompt.files = []
       event.prompt.skills = []
       event.prompt.text = notice
@@ -315,6 +333,9 @@ export async function setupReadingPermissions(ctx) {
         sessionID: event.sessionID, kind: "main", state: "attachment-rejected",
         activationMessageID: event.messageID, sourcePaths: [],
       }))
+      else if (includesPdf && binding.kind === "main") {
+        binding = await updateBinding(event.sessionID, current => ({ ...current, state: "attachment-rejected" }))
+      }
       if (firstBinding) await markSession(session, binding.activationMessageID)
       event.metadata = { ...event.metadata, apaReadingPermissions: {
         status: "attachment-rejected", removedAttachmentCount: attachmentCount,
@@ -368,7 +389,8 @@ export async function setupReadingPermissions(ctx) {
     const sourcePaths = lastUser && !lastUser.files?.length ? readingPaths(lastUser.text) : []
     const binding = await updateBinding(event.sessionID, (current) => current ?? ({
       sessionID: event.sessionID, kind: "main", state: sourcePaths.length ? "restricted" : "preparing",
-      sourcePaths, sourceMode: lastUser && readingIntent({text: lastUser.text}).sourceMode, activationMessageID: event.messageID, activationConfirmed: true,
+      sourcePaths, sourceMode: lastUser && readingIntent({text: lastUser.text}).sourceMode,
+      activationMessageID: sourcePaths.length && lastUser.id ? lastUser.id : event.messageID, activationConfirmed: true,
       trigger: "skill-tool", skillCallID: event.id,
     }))
     await markSession(await getSession(event.sessionID), binding.activationMessageID)
@@ -395,7 +417,15 @@ export async function setupReadingPermissions(ctx) {
   async function beforeTool(event) {
     let binding = await bindingFor(event.sessionID)
     if (!binding) binding = await activateFromTool(event)
-    if (!await allowed(binding, event)) throw new Error(`${restriction}：当前会话没有 ${event.tool} 的执行权限。`)
+    if (!await allowed(binding, event)) {
+      if (event.tool === "subagent" && binding?.kind === "main" && binding.activationConfirmed && !binding.pendingAction) {
+        throw new Error(`${restriction}：本篇尚无可派发的角色任务。请先用 apa_step 核对阅读会话，收到 dispatch 后按原参数派发。`)
+      }
+      if (binding?.kind === "child" && ["read", "write"].includes(event.tool)) {
+        throw new Error(`${restriction}：无法在本任务范围内执行 ${event.tool}。请用 apa_reading_role 的 describe-assignment 查看已登记的路径。`)
+      }
+      throw new Error(`${restriction}：当前会话没有 ${event.tool} 的执行权限。`)
+    }
     if (binding) await roles.before?.({ binding, event })
   }
 
@@ -424,9 +454,11 @@ export async function setupReadingPermissions(ctx) {
     const limited = binding.kind === "main" && !["attachment-rejected", "skill-unverified"].includes(binding.state)
       ? directToolAllow : binding.kind === "child" ? roleToolAllow : new Set([statusTool])
     for (const name of Object.keys(event.tools)) if (!limited.has(name)) delete event.tools[name]
-    let text = "本会话已启用 APA 阅读权限。通过 apa_status 和 apa_step 使用受控操作；按冻结动作原样派发子任务。"
+    let text = "本会话已启用 APA 阅读权限。按冻结动作派发；子任务回传后用 collect 核对验收结果，再用 apa_step next 推进。已批准的修订、重交、渲染和局部复核按返回动作连续执行。审查退回时由 next 或 inspect-continuation 准备提案，直接展示范围、预算和批准语句。若缺工程证据，报告缺失项。遇到已配置的暂停点、需用户决定的动作或无法恢复的错误时告知用户。"
     if (binding.kind === "fork") text = `本分叉仅能查询状态。请返回原会话 ${binding.originSessionID} 继续。`
-    if (binding.kind === "child") text = "仅使用本任务登记的输入和输出路径。用 apa_reading_role 读取任务和输入、核对原页和图板、记录翻译检查点及提交登记输出。"
+    if (binding.kind === "main") text += "返回 action_arguments 或 response 时，用其中的操作和引用分页读取，每页按 next_offset 继续，拼接 json_chunk 后解析一次。派发时逐项沿用读回的 arguments，展示续接提案前先读全范围。"
+    if (binding.kind === "main") text += "阅读完成后，prepare-publication 可查看精确发布清单。原会话的用户回复发布后，调用 approve；若 approve 先返回清单，展示计数与两项哈希，随后同轮再次调用 approve。"
+    if (binding.kind === "child") text = await roles.childInstructions(binding, event.agent)
     if (binding.kind === "child-pending") text = "子任务身份待核对。请等待原会话核对派发回执。"
     if (binding.kind === "recovery") text = "缺少原运行关联。请通过原会话或 APA 运行记录核对恢复位置。"
     if (binding.state === "attachment-rejected") text = `请直接向用户显示这条项目提示。${notice}`
@@ -447,10 +479,15 @@ export async function setupReadingPermissions(ctx) {
     if (initial.state === "attachment-rejected") return { status: initial.state, message: notice }
     if (initial.state === "skill-unverified") return { status: initial.state, message: "无法确认项目阅读技能。" }
     const binding = await hydrateAdmissions(initial)
+    const error = binding.hostReconciliation
+    const needsReconciliation = error && binding.roleDispatches?.some((row) => !row.accepted && !row.rejected && (
+      !row.received && error.toolCallID && row.toolID === error.toolCallID || error.actionIDs?.includes(row.action.action_id)
+    ))
     return { ...(await bridge.invoke({ operation: "status", binding, args: {}, host: hostFor(binding) })),
       permissionStatus: binding.state, activationMessageID: binding.activationMessageID, trigger: binding.trigger,
       source_count: binding.sourcePaths.length,
-      ...(binding.hostReconciliation ? { host_reconciliation: binding.hostReconciliation } : {}) }
+      ...(needsReconciliation ? { host_reconciliation: { reason: error.reason,
+        ...(error.toolCallID ? { toolCallID: error.toolCallID } : {}) } } : {}) }
   }
 
   async function showPause(result, binding, toolContext) {
@@ -472,17 +509,46 @@ export async function setupReadingPermissions(ctx) {
       const binding = await hydrateAdmissions(initial)
       if (!binding?.activationConfirmed) throw new Error("APA_ADMISSION_PENDING：阅读入口尚未成功投递。")
       const reply = binding.admissions?.findLast((item) => item.text === proceed && item.delivered)
-      if (reply) await consumeMatchingReply(binding, reply.messageID)
+      if (reply && !["inspect-rebind", "rebind", "inspect-action", "read-response"].includes(args.operation)) await consumeMatchingReply(binding, reply.messageID)
       const current = await loadBinding(binding.sessionID)
-      const host = hostFor(current)
-      const result = await bridge.invoke({ operation: args.operation, binding: current, args, host })
+      const host = hostFor(current, toolContext)
+      let result = await bridge.invoke({ operation: args.operation, binding: current, args, host })
       await host.saveBinding()
+      if (["next", "resume"].includes(args.operation) && result?.action_id
+        && (result.action === "wait" || result.code === "APA_ROLE_RETURN_UNAVAILABLE")) {
+        let advancement
+        try {
+          advancement = await roles.advanceTrackedRole(current, result.action_id)
+        } catch (error) {
+          if (error.code !== "APA_OPENCODE_CLI_HEAP_EXHAUSTED") throw error
+          const repair = await bridge.runtimeRepairOffer(current, host)
+          if (!repair) throw error
+          return textResult({ ...repair, code: error.code })
+        }
+        const { collection, retry, originalActionID, hostHandle } = advancement
+        const field = result.kind === "editor-retry" ? "editor_collection" : "role_collection"
+        if (collection?.status === "accepted" || collection?.status === "rejected" || retry?.status === "prepared") {
+          const fresh = await loadBinding(current.sessionID)
+          const freshHost = hostFor(fresh, toolContext)
+          result = { ...(await bridge.invoke({ operation: "next", binding: fresh, args: {}, host: freshHost })), [field]: collection }
+          await freshHost.saveBinding()
+        } else if (collection?.status === "running") {
+          result = { ...result, action: "wait", code: undefined, host_handle: hostHandle, [field]: collection }
+        } else if (collection?.status === "incomplete" && originalActionID) {
+          result = { ...result, action: retry?.action ?? "reconcile", kind: retry?.kind ?? "role-incomplete",
+            code: retry?.code ?? "APA_ROLE_OUTPUT_INCOMPLETE", original_action_id: originalActionID, host_handle: hostHandle,
+            message: retry?.message ?? (retry?.code ? "按控制器返回的状态处理原角色任务。"
+              : "原角色已结束，指定交付仍不完整。可用 resume-role 按 original_action_id 续接原句柄。"), [field]: collection }
+        } else if (collection) {
+          result = { ...result, [field]: collection }
+        }
+      }
       if (current.released === true || result?.releaseAssociation === true) {
         await markSession(await getSession(current.sessionID))
         await updateBinding(current.sessionID, () => undefined)
         return textResult(result)
       }
-      return showPause(result, current, toolContext)
+      return showPause(await bridge.boundResponse(current, result), current, toolContext)
     })
   }
 
@@ -508,29 +574,67 @@ export async function setupReadingPermissions(ctx) {
     editor.add({
       name: statusTool, input: objectInput(), options: { codemode: false },
       description: "查看当前 OpenCode 会话是否启用 APA 阅读权限，以及本篇的短状态。",
-      execute: async (_args, toolContext) => controllerQueue(toolContext.sessionID, async () => {
-        const result = await statusFor(toolContext.sessionID)
-        const binding = result.pause ? await loadBinding(toolContext.sessionID) : undefined
-        return binding ? showPause(result, binding, toolContext) : textResult(result)
-      }),
+      execute: async (_args, toolContext) => {
+        const current = await loadBinding(toolContext.sessionID)
+        if (current?.publicationWait) return textResult({ run_id: current.runId, status: current.lastAction?.status,
+          permissionStatus: current.state, publication: current.publicationWait })
+        return controllerQueue(toolContext.sessionID, async () => {
+          const result = await statusFor(toolContext.sessionID)
+          const binding = result.pause ? await loadBinding(toolContext.sessionID) : undefined
+          return binding ? showPause(result, binding, toolContext) : textResult(result)
+        })
+      },
     })
     editor.add({
       name: stepTool,
       input: objectInput({ operation: { type: "string", enum: operations },
-        member_index: { type: "integer", minimum: 1 } }, ["operation"]),
+        member_index: { type: "integer", minimum: 1 },
+        total_limit: { type: "integer", minimum: 1, description: "inspect-continuation 核对与用户在原会话实际选择一致的总上限" },
+        resume_verifier: { type: "boolean", description: "inspect-continuation 在需原 Verifier 补注范围时核对续接预算" },
+        action_id: { type: "string", maxLength: 512, description: "inspect-action 使用返回的待派发动作 ID" },
+        response_id: { type: "string", pattern: "^sha256:[a-f0-9]{64}$", description: "read-response 使用返回的回执指纹" },
+        offset: { type: "integer", minimum: 0, description: "分页时传入上一页返回的 next_offset" },
+        proposal_path: { type: "string", description: "inspect-rebind 使用的本项目 Eval/engineering 内重绑提案文件路径" },
+        annotations: { type: "array", minItems: 1, description: "annotate-review-scope 使用，按 routing 补入已有证据可明确定位的 repair_scope",
+          items: objectInput({
+            issue_id: { type: "string" },
+            fields: objectInput({ repair_scope: objectInput({
+              status: { type: "string", enum: ["located"] },
+              section_ids: { type: "array", items: { type: "string" } },
+              knowledge_ids: { type: "array", items: { type: "string" } },
+              visual_ids: { type: "array", items: { type: "string" } },
+              editor_fields: { type: "array", items: { type: "string" } },
+              chart_panels: { type: "array", minItems: 1, items: objectInput({
+                visual_id: { type: "string" }, panel: { type: ["string", "null"] },
+              }, ["visual_id", "panel"]) },
+            }, ["status", "section_ids", "knowledge_ids", "visual_ids", "editor_fields"]) }, ["repair_scope"]),
+          }, ["issue_id", "fields"]),
+        },
+      }, ["operation"]),
       options: { codemode: false },
-      description: "按当前 APA 阅读待办执行已登记的确定性操作。路径、预算和回执由宿主与运行记录提供。",
+      description: "按当前 APA 阅读待办执行操作。用户回复「批准重绑 <哈希>」或附上提案相对路径时，直接调用 rebind 核验提案和批准，再沿原主会话 resume。新会话收到已有运行号时，请用户打开原主会话。",
       execute: stepFor,
     })
     editor.add({
       name: roleTool,
       input: objectInput({ operation: { type: "string", enum: roleOperations },
         source: { type: "string" }, page: { type: "integer", minimum: 1 },
-        regions: { type: "array", items: { type: "object" } }, action_id: { type: "string" },
+        regions: { type: "array", minItems: 1, maxItems: 30, items: objectInput({
+          id: { type: "string" }, path: { type: "string", description: "输出 PNG 文件名" },
+          page: { type: "integer", minimum: 1 }, bbox: { type: "array", minItems: 4, maxItems: 4, items: { type: "number" }, description: "PDF 点坐标 [x0,y0,x1,y1]" },
+          dpi: { type: "integer", minimum: 72, maximum: 600 }, rotation: { type: "integer", enum: [0, 90, 180, 270] },
+        }, ["id", "path", "page", "bbox"]) }, action_id: { type: "string" },
+        feedback: { type: "string", maxLength: 1600, description: "resume-role 时传给原角色的具体修订说明" },
         path: { type: "string" }, content: { type: "string" }, offset: { type: "integer", minimum: 1 },
+        section_id: { type: "string", description: "定点修订时，供 read-assignment 读取冻结基线的小节 ID" },
+        section_updates: { type: "array", minItems: 1, description: "submit-output 的定点修订，可保留基线的其他内容",
+          items: objectInput({ section_id: { type: "string" }, heading: { type: "string" },
+            paragraphs: { type: "array", minItems: 1, items: { type: "string" } },
+            gap_ids: { type: "array", items: { type: "string" } } }, ["section_id"]) },
+        column: { type: "integer", minimum: 1 },
         limit: { type: "integer", minimum: 1, maximum: 2000 } }, ["operation"]),
       options: { codemode: false },
-      description: "在获派角色的范围内核对原页、资源或翻译检查点，或在原会话接收和续接本篇角色。",
+      description: "子代理用 describe-assignment 查看材料和输出，用 read-assignment 分页读取，并核对原页、资源或翻译检查点。原会话用 collect 接收角色结果。",
       execute: async (args, toolContext) => {
         const binding = await bindingFor(toolContext.sessionID)
         if (!binding || !await allowed(binding, { tool: roleTool })) throw new Error(restriction)
@@ -545,17 +649,23 @@ export async function setupReadingPermissions(ctx) {
   await ctx.session.hook("experimental.idle", async ({ sessionID }) => {
     const binding = await loadBinding(sessionID)
     if (binding?.kind !== "main") return
+    let actionIDs = []
     try {
       await controllerQueue(sessionID, async () => {
         const current = await hydrateAdmissions(await loadBinding(sessionID) ?? binding)
         const reply = current.admissions?.findLast((item) => item.text === proceed && item.delivered)
         if (reply) await consumeMatchingReply(current, reply.messageID)
-        if (current.roleDispatches?.some((dispatch) => !dispatch.accepted && !dispatch.rejected))
-          await roles.operate({ binding: current, operation: "collect" })
+        actionIDs = (current.roleDispatches ?? []).filter((dispatch) => !dispatch.accepted && !dispatch.rejected)
+          .map((dispatch) => dispatch.action.action_id)
+        if (actionIDs.length) await roles.operate({ binding: current, operation: "collect" })
       })
     } catch (error) {
+      if (!actionIDs.length) {
+        console.warn("APA_IDLE_RECONCILE", safeMessage(error))
+        return
+      }
       await updateBinding(sessionID, (current) => current && ({
-        ...current, hostReconciliation: { reason: safeMessage(error) },
+        ...current, hostReconciliation: { actionIDs, reason: safeMessage(error) },
       }))
     }
   })

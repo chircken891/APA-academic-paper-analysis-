@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { link, lstat, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -35,7 +35,7 @@ export function createNodeRunner(directory, selected) {
     throw error;
   }));
 
-  async function runNode(argv, { input, cwd = directory, acceptPartial = false } = {}) {
+  async function runNode(argv, { input, cwd = directory, acceptPartial = false, acceptFailure = false, onProgress, signal } = {}) {
     const node = await getNodePath();
     const env = { ...process.env };
     delete env.NODE_OPTIONS;
@@ -43,18 +43,31 @@ export function createNodeRunner(directory, selected) {
     const result = await new Promise((resolve, reject) => {
       const out = [], err = [];
       let length = 0, overflow = false;
-      const process = spawn(node, argv, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      const process = spawn(node, argv, { cwd, env, signal, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       const append = chunks => chunk => {
-        length += chunk.length;
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        length += bytes.length;
         if (length > limit) {
           overflow = true;
           process.kill();
         } else {
-          chunks.push(chunk);
+          chunks.push(bytes);
         }
       };
       process.stdout.on('data', append(out));
       process.stderr.on('data', append(err));
+      if (onProgress) {
+        let pending = '';
+        process.stderr.setEncoding('utf8');
+        process.stderr.on('data', chunk => {
+          const lines = (pending + chunk).split('\n');
+          pending = lines.pop();
+          for (const line of lines) {
+            const event = parseJson(line);
+            if (event?.event) onProgress(event);
+          }
+        });
+      }
       process.once('error', reject);
       process.once('close', code => resolve({
         code, overflow, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
@@ -65,8 +78,12 @@ export function createNodeRunner(directory, selected) {
     if (result.overflow) fail('APA_OPENCODE_CLI_OUTPUT_LIMIT');
     const data = parseJson(result.stdout);
     if (result.code !== 0) {
+      if (acceptFailure && data?.ok === false && data.error) return data;
       if (acceptPartial && data && Array.isArray(data.papers)) return data;
       const stderr = result.stderr.trim();
+      if (/FATAL ERROR:[^\r\n]*JavaScript heap out of memory/i.test(stderr)) {
+        fail('APA_OPENCODE_CLI_HEAP_EXHAUSTED', { exit_code: result.code });
+      }
       const body = data?.error ?? parseJson(stderr);
       const code = body?.code ?? /^([A-Z][A-Z0-9_]{5,})(?::|\s|$)/.exec(stderr)?.[1];
       fail(code ?? 'APA_OPENCODE_CLI_FAILED', { ...(body?.recovery ? { recovery: body.recovery } : {}), exit_code: result.code });
@@ -92,12 +109,18 @@ async function privateDirectory(root, target) {
 export async function controlFile(root, folder, label, value) {
   const bytes = Buffer.from(JSON.stringify(value) + '\n');
   const location = join(await privateDirectory(root, folder), label + '-' + digest(bytes) + '.json');
-  await writeFile(location, bytes, { flag: 'wx' }).catch(async error => {
+  const temporary = location + '.' + randomUUID() + '.tmp';
+  try {
+    await writeFile(temporary, bytes, { flag: 'wx' });
+    await link(temporary, location);
+  } catch (error) {
     if (error.code !== 'EEXIST') throw error;
     if (!(await lstat(location)).isFile() || await realpath(location) !== location || !(await readFile(location)).equals(bytes)) {
       fail('APA_OPENCODE_CONTROL_FILE_CONFLICT');
     }
-  });
+  } finally {
+    await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
   return location;
 }
 

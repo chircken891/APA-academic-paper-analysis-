@@ -26,11 +26,11 @@ export function assertSourceOnlyContent(value, language, code = 'SCIENCE_CONTENT
 }
 
 /** Only fields that are displayed in the bilingual presentation belong in the Translation catalogue. */
-function presentationFields(presentation) {
+function presentationFields(presentation, panelKeys) {
   if (!presentation) return [];
   const fields = [];
-  const add = (item, key, address, required = false) => {
-    if (required || item?.[key] !== undefined) fields.push({ item, key, address: address + '/' + key });
+  const add = (item, key, address, required = false, identity = [address]) => {
+    if (required || item?.[key] !== undefined) fields.push({ item, key, address: address + '/' + key, identity: [...identity, key] });
   };
   const rows = (items, kind, callback) => {
     for (const item of items ?? []) callback(item, kind + '/' + item.id);
@@ -38,20 +38,23 @@ function presentationFields(presentation) {
   add(presentation.bibliography, 'title', 'bibliography', true);
   rows(presentation.modules, 'modules', (row, id) => add(row, 'label', id, true));
   rows(presentation.sections, 'sections', (row, id) => add(row, 'label', id));
-  rows(presentation.knowledge, 'knowledge', (row, id) => add(row, 'title', id, true));
+  rows(presentation.knowledge, 'knowledge', (row, id) => add(row, 'title', id, true, [id, row.canonical_key ?? null]));
   rows(presentation.visuals, 'visuals', (row, id) => {
-    add(row, 'label', id, true);
-    add(row, 'caption', id, true);
-    add(row, 'reading_note', id);
+    const identity = [id, row.source_id ?? null, row.locator ?? null];
+    add(row, 'label', id, true, identity);
+    add(row, 'caption', id, true, identity);
+    add(row, 'reading_note', id, false, identity);
     for (const [index, chart] of (row.chart_types ?? []).entries()) {
-      add(chart, 'label', id + '/chart_types/' + index, true);
-      add(chart, 'panel_label', id + '/chart_types/' + index);
+      const panel = panelKeys?.(chart.panel).sort() ?? [];
+      const chartIdentity = [...identity, 'chart_types', panel, chart.knowledge_id];
+      add(chart, 'label', id + '/chart_types/' + index, true, chartIdentity);
+      add(chart, 'panel_label', id + '/chart_types/' + index, false, chartIdentity);
     }
   });
   rows(presentation.map?.steps, 'map/steps', (row, id) => add(row, 'label', id, true));
   rows(presentation.map?.findings, 'map/findings', (row, id) => add(row, 'label', id, true));
   for (const [index, link] of (presentation.map?.step_links ?? []).entries()) {
-    add(link, 'label', 'map/step_links/' + index, true);
+    add(link, 'label', 'map/step_links/' + index, true, ['map/step_links', link.from_step_id, link.to_step_id]);
   }
   return fields;
 }
@@ -64,6 +67,10 @@ export function readingPresentationSourceText(presentation, language) {
     result[address] = value;
   }
   return result;
+}
+
+export function readingPresentationFieldIdentities(presentation, panelKeys) {
+  return Object.fromEntries(presentationFields(presentation, panelKeys).map(({ address, identity }) => [address, identity]));
 }
 
 export function assertPresentationTranslationText(source, translated, { partial = false } = {}) {

@@ -146,6 +146,16 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
     sources.set(source.id, source.path);
   }
   const visuals = p.visuals ?? [];
+  function referencedVisualId(id) {
+    if (visuals.some(item => item.id === id)) return id;
+    const figure = /^fig([1-9][0-9]*)$/.exec(id);
+    if (!figure) return;
+    const versioned = visuals.filter(item => item.id.replace(/-v[1-9][0-9]*$/, '') === id);
+    if (versioned.length !== 1) return;
+    const [item] = versioned;
+    const number = /^(?:Fig\.?|Figure)\s+([1-9][0-9]*)$/i.exec(item.label?.en);
+    if (item.kind === 'figure' && sources.get(item.source_id) === p.source_pdf && number?.[1] === figure[1]) return item.id;
+  }
   const knowledge = (p.knowledge ?? []).map(item => sharedKnowledge
     ? resolveSharedKnowledgeSources({ ...item, kind: sharedKnowledgeKind(item.kind) }, sources) : item);
   for (const rows of [visuals, knowledge]) if (new Set(rows.map(row => row.id)).size !== rows.length) fail('RF_OBSIDIAN_ID_INVALID');
@@ -328,7 +338,10 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
       const visual = /^apa-visual:([a-z][a-z0-9-]*)$/.exec(reference);
       const concept = /^apa-knowledge:([A-Za-z][A-Za-z0-9-]*)$/.exec(reference);
       if (source && sources.has(source[1]) && Number.isSafeInteger(Number(source[2]))) destination = href(target, sources.get(source[1])) + '#page=' + source[2];
-      else if (visual && visuals.some(item => item.id === visual[1])) destination = visualLink(visual[1]);
+      else if (visual) {
+        const id = referencedVisualId(visual[1]);
+        if (id) destination = visualLink(id);
+      }
       else if (concept && knowledge.some(item => item.id === concept[1])) destination = knowledgeHref(concept[1]);
       if (!destination) fail('RF_OBSIDIAN_REFERENCE_INVALID');
       return md(text, destination);

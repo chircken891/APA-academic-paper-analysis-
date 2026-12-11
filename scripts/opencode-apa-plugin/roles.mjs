@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { dirname, resolve } from 'node:path';
-import { authorizeRolePath, deriveRoleScope, normalizedPath, plainFile, roleError, samePath, within } from './roles-materials.mjs';
-import { externalResource, nativeResource, runRoleTool, textResult } from './roles-tools.mjs';
+import { dirname, join, resolve } from 'node:path';
+import { authorizeRolePath, deriveRoleScope, normalizedPath, plainFile, roleError, samePath, translationRepairDetails, within } from './roles-materials.mjs';
+import { externalResource, nativeResource, roleInstructions, runRoleTool, textResult } from './roles-tools.mjs';
 
 const nativeTool = 'subagent';
 const roleTool = 'apa_reading_role';
 const nativeHeader = 'You are a subagent spawned by another session.\n';
 const mainOperations = new Set(['collect', 'resume-role']);
-const childOperations = new Set(['read-assignment', 'write-output', 'read-page', 'render-regions', 'translation-checkpoint']);
+const translationRepairs = new Set(['restore-translation-link', 'restore-translation-enrichment']);
+const childOperations = new Set(['describe-assignment', 'read-assignment', 'write-output', 'submit-output', 'read-page', 'render-regions', 'sync-visual-handoff', 'translation-checkpoint', ...translationRepairs]);
 export const roleOperations = [...mainOperations, ...childOperations];
 const calls = binding => binding?.roleDispatches ?? [];
 const callKey = ({ sessionID, messageID, id }) => JSON.stringify([sessionID, messageID, id]);
@@ -40,10 +42,68 @@ function timestamp(value) {
   return typeof value === 'number' ? value : new Date(value).getTime();
 }
 
+function settled(child, record) {
+  const idle = timestamp(child.time?.idle);
+  return idle >= record.admittedAt && !(timestamp(child.time?.busy) > idle);
+}
+
+export async function reviewScopeStep(binding, getSession, canResume) {
+  const verifier = calls(binding).findLast(row => row.action.kind !== 'continuation'
+    && row.action.run_id === binding.runId && row.scope?.role === 'independent-verifier');
+  const attempt = verifier && calls(binding).findLast(row => row.action.original_action_id === verifier.action.action_id
+    && row.action.run_id === binding.runId && row.scope?.reviewScope);
+  if (attempt) {
+    const child = attempt.received && await getSession?.(attempt.childID);
+    if (!child || child.parentID !== binding.sessionID || child.fork || child.agent !== attempt.input.agent
+      || !child.outcome || !settled(child, attempt)
+      || child.outcome === 'succeeded' && await plainFile(attempt.scope.nativePath)) {
+      return { action_id: attempt.action.action_id, next_operation: 'collect',
+        message: '用 apa_reading_role 的 collect 核对该 Verifier 续接动作的状态与回执。' };
+    }
+  } else if (verifier?.accepted && canResume) {
+    return { original_action_id: verifier.action.action_id, next_operation: 'resume-role',
+      message: '用 apa_reading_role 的 resume-role 续接 original_action_id 对应的原 Verifier，只补 routing.gaps 中的缺失字段。沿 next 返回的动作派发，回传后 collect。此次续接计一次原预算调用。' };
+  }
+  return { next_operation: 'annotate-review-scope',
+    message: '在原会话调用 apa_step 的 next 查看 routing。能从已有审查与目录明确定位时，用 annotate-review-scope 提交 annotations，仅填写缺失的 repair_scope。该操作登记控制器注记，使用 0 次模型调用。' };
+}
+
+const reconciliation = result => result?.action === 'reconcile' || result?.status === 'reconcile';
+
+function matchesOwnedResult(receipt, runId, task) {
+  return task != null && receipt?.schema_version === 'phase21-owned-artifact-receipt-1.0'
+    && receipt.run_id === runId && receipt.artifact_id === task.artifact_id
+    && receipt.role === task.role && receipt.owner_actor_id === task.owner_actor_id && receipt.revision === task.revision
+    && receipt.path === task.artifact_path?.replaceAll('\\', '/')
+    && /^sha256:[a-f0-9]{64}$/u.test(receipt.sha256 ?? '') && Number.isSafeInteger(receipt.byte_length) && receipt.byte_length > 0;
+}
+
+function translationCollectionRecovery(original, record, recovery) {
+  if (original.scope.role !== 'translation' || record.scope.role !== 'translation'
+    || original.scope.task.task_id !== record.scope.task.task_id || recovery?.action_id !== original.action.action_id) return;
+  if (recovery.action === 'continuation-intent') {
+    const details = translationRepairDetails(recovery);
+    if (!details) return;
+    return { status: 'rejected', code: recovery.code, resumable: true, original_action_id: original.action.action_id,
+      ...details, next_operation: 'resume-role' };
+  }
+  if (recovery.action !== 'reconcile') return;
+  if (recovery.code === 'READING_TRANSLATION_FINAL_INVALID' && record.action.kind === 'continuation') {
+    const last = recovery.final_rejection;
+    return { status: 'reconcile', code: recovery.code, terminal: true,
+      ...(last?.code ? { final_rejection: { code: last.code, ...translationRepairDetails(last) } } : {}) };
+  }
+  if (recovery.code === 'READING_FIRST_ENRICHMENT_SOURCE_CONFLICT') {
+    const { gap_id, source_heading, source_section_ids, target_section_ids } = recovery;
+    return { status: 'reconcile', code: recovery.code, gap_id, source_heading, source_section_ids, target_section_ids };
+  }
+}
+
 export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding, getSession, getMessages = async () => [] }) {
   const root = resolve(directory);
   const fileCalls = new Map();
   const journals = new Map();
+  const scopeRecoveries = new Map();
 
   const updateCall = (sessionID, actionID, apply) => updateBinding(sessionID, current => {
     const index = calls(current).findIndex(record => record.action.action_id === actionID);
@@ -62,12 +122,63 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
     return result;
   }
 
+  async function linkedRole(binding) {
+    const parent = await loadBinding(binding.parentSessionID);
+    if (parent?.kind !== 'main' || parent.runId && parent.runId !== binding.runId ||
+        parent.released || ['attachment-rejected', 'skill-unverified'].includes(parent.state) ||
+        parent.preparationStatus?.status === 'cancelled' || parent.lastAction?.action === 'complete') return null;
+    const record = calls(parent).findLast(value => value.childID === binding.sessionID);
+    if (!record || record.action?.action_id !== binding.actionID || record.accepted || record.rejected) return null;
+    if (parent.runRoot) {
+      const terminal = await lstat(join(parent.runRoot, 'runtime-terminal.json')).then(() => true, error => error.code !== 'ENOENT');
+      if (terminal) return null;
+    }
+    return { parent, record };
+  }
+
+  async function recoverChildScope(binding, { parent, record }) {
+    const session = await getSession(binding.sessionID);
+    if (!session) throw roleError('APA_ROLE_HANDLE_MISMATCH');
+    if (session.id !== binding.sessionID || session.parentID !== parent.sessionID || session.fork || session.agent !== binding.agent ||
+        record.input?.agent !== binding.agent || record.action.run_id !== binding.runId || !record.childPromptID) return null;
+    const descriptor = await bridge.inspectAction(parent, record.action);
+    const frozen = descriptor.action;
+    if (frozen.action_id !== record.action.action_id || frozen.run_id !== record.action.run_id ||
+        frozen.original_action_id !== record.action.original_action_id || frozen.execution_id !== record.action.execution_id ||
+        frozen.host_handle !== record.action.host_handle || frozen.kind !== record.action.kind ||
+        !matchesAction(frozen, { tool: nativeTool, input: record.input })) return null;
+    const scope = await deriveRoleScope(root, descriptor);
+    const previous = binding.scope;
+    if (scope.role !== previous.role || !isDeepStrictEqual(scope.task, previous.task) ||
+        !samePath(scope.runRoot, previous.runRoot) || !samePath(scope.codeRoot, previous.codeRoot) ||
+        !samePath(scope.instruction, previous.instruction) || !samePath(scope.nativePath, previous.nativePath)) return null;
+    if (!await linkedRole(binding)) return null;
+    const sameChild = current => current?.kind === 'child' && current.parentSessionID === binding.parentSessionID &&
+      current.actionID === binding.actionID && current.agent === binding.agent && current.runId === binding.runId;
+    const updated = await updateBinding(binding.sessionID, current => sameChild(current) ? { ...current, scope } : current);
+    return sameChild(updated) ? updated.scope : null;
+  }
+
   async function activeChild(binding, agent) {
     if (binding?.kind !== 'child' || !binding.scope || binding.agent !== agent) return null;
-    const parent = await loadBinding(binding.parentSessionID);
-    if (!parent || parent.kind !== 'main' || parent.runId && parent.runId !== binding.runId) return null;
-    const record = calls(parent).find(value => value.action.action_id === binding.actionID && value.childID === binding.sessionID);
-    return record && !record.accepted && !record.rejected ? binding.scope : null;
+    const link = await linkedRole(binding);
+    if (!link) return null;
+    const scope = link.record.scope ?? binding.scope;
+    if (scope.referenceDocuments && (!scope.resultRoot || scope.resultManifest)
+      && (scope.role !== 'integration' || Object.hasOwn(scope, 'integrationManifest'))
+      && (scope.role !== 'translation' || link.record.scope && Object.hasOwn(scope, 'translationFinalization'))) return scope;
+    // Concurrent tool calls share one attempt to rederive the full scope from the original tracked action.
+    let recovery = scopeRecoveries.get(binding.sessionID);
+    if (recovery?.actionID !== binding.actionID) {
+      recovery = { actionID: binding.actionID, result: recoverChildScope(binding, link).catch(() => ({
+        ...scope, scopeRecovery: 'original_only',
+        ...(scope.role === 'translation' && link.record.action.kind === 'continuation'
+          ? { translationFinalization: true, translationLinkRepair: undefined, translationEnrichmentRepair: undefined } : {}),
+      })) };
+      scopeRecoveries.set(binding.sessionID, recovery);
+    }
+    const recovered = await recovery.result;
+    return recovered && await linkedRole(binding) ? recovered : null;
   }
 
   async function authorize({ binding, event }) {
@@ -79,6 +190,7 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
     if (!scope) return false;
     if (event.tool) {
       if (event.codemode || !['read', 'write'].includes(event.tool)) return false;
+      if (event.tool === 'write' && scope.translationFinalization) return false;
       return authorizeRolePath(root, scope, event.input?.path, { write: event.tool === 'write' });
     }
     if (event.source?.type !== 'tool' || event.resources?.length !== 1) return false;
@@ -94,6 +206,7 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
       if (!matchesAction(binding.pendingAction, event)) throw roleError('APA_ROLE_ACTION_DENIED');
       const action = structuredClone(binding.pendingAction);
       const descriptor = await bridge.inspectAction(binding, action);
+      if (!matchesAction(descriptor.action, event)) throw roleError('APA_ROLE_ACTION_DENIED');
       const scope = await deriveRoleScope(root, descriptor);
       if (action.kind !== 'continuation' && event.input.prompt.trim() !== scope.instruction) throw roleError('APA_ROLE_INSTRUCTION_MISMATCH');
       if (action.kind === 'continuation' && (event.input.sessionID !== action.host_handle || descriptor.continuation?.handle !== action.host_handle)) throw roleError('APA_ROLE_HANDLE_MISMATCH');
@@ -139,9 +252,9 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
 
   async function bindChild({ session, parentBinding }) {
     if (parentBinding?.kind !== 'main' || !session || session.parentID !== parentBinding.sessionID || session.fork) return null;
-    const record = calls(parentBinding).findLast(record => record.childID === session.id && record.childPromptID
-      && !record.rejected && record.input.agent === session.agent);
-    return record ? childBinding(session, parentBinding, record) : null;
+    const record = calls(parentBinding).findLast(record => record.childID === session.id);
+    return record?.childPromptID && !record.rejected && record.input?.agent === session.agent
+      ? childBinding(session, parentBinding, record) : null;
   }
 
   function observation(record) {
@@ -167,7 +280,8 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
     const event = latest.action.kind === 'continuation'
       ? { kind: 'continuation-receipt', execution_id: latest.action.execution_id, observation: observation(latest) }
       : { kind: 'host_observation', action_id: latest.action.action_id, observation: observation(latest) };
-    await bridge.recordEvent(current, event, { rawResult: raw });
+    const result = await bridge.recordEvent(current, event, { rawResult: raw });
+    if (reconciliation(result)) return { ...latest, reconcileCode: result.code };
     const updated = await updateCall(parent.sessionID, latest.action.action_id, row => ({ ...row, received: true }));
     return calls(updated).find(row => row.action.action_id === latest.action.action_id);
   }
@@ -201,49 +315,138 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
     return ordered(binding.sessionID, async () => {
       const parent = await loadBinding(binding.sessionID);
       const latest = new Map(calls(parent).map(record => [record.action.original_action_id ?? record.action.action_id, record]));
-      const candidates = [...latest].filter(([original, record]) => !record.accepted && !record.rejected
+      const candidates = [...latest].filter(([original, record]) => (!record.accepted || requestedAction) && (!record.rejected || requestedAction && record.collectionRejection)
         && (!requestedAction || original === requestedAction || record.action.action_id === requestedAction)).map(([, record]) => record);
       const states = [];
       for (const pending of candidates) {
+        const action_id = pending.action.action_id;
+        if (pending.accepted) { states.push({ action_id, status: 'accepted' }); continue; }
         const record = await reconcileReturn(parent, pending);
-        const action_id = record.action.action_id;
-        if (!record.received) { states.push({ action_id, status: 'reconcile', code: 'APA_ROLE_RETURN_UNAVAILABLE' }); continue; }
+        if (record.collectionRejection) { states.push({ action_id, ...record.collectionRejection }); continue; }
+        if (!record.received) { states.push({ action_id, status: 'reconcile', code: record.reconcileCode ?? 'APA_ROLE_RETURN_UNAVAILABLE' }); continue; }
         const child = await getSession(record.childID);
-        if (child?.parentID !== parent.sessionID || child.agent !== record.input.agent) { states.push({ action_id, status: 'reconcile', code: 'APA_ROLE_HANDLE_MISMATCH' }); continue; }
-        const idleTime = timestamp(child.time?.idle), busyTime = timestamp(child.time?.busy);
-        if (!(idleTime >= record.admittedAt) || busyTime > idleTime) { states.push({ action_id, status: 'running' }); continue; }
-        if (child.outcome !== 'succeeded' || !await plainFile(record.scope.nativePath)) { states.push({ action_id, status: 'incomplete', outcome: child.outcome }); continue; }
+        if (child?.parentID !== parent.sessionID || child.fork || child.agent !== record.input.agent) { states.push({ action_id, status: 'reconcile', code: 'APA_ROLE_HANDLE_MISMATCH' }); continue; }
+        if (!settled(child, record)) { states.push({ action_id, status: 'running' }); continue; }
+        if (!child.outcome || !record.scope.editorRepair && (child.outcome !== 'succeeded' || !await plainFile(record.scope.nativePath))) {
+          states.push({ action_id, status: 'incomplete', outcome: child.outcome,
+            ...(record.scope.reviewScope && child.outcome ? { next_operation: 'next',
+              message: '调用 apa_step 的 next 查看控制器补注入口和缺失范围。' } : {}) });
+          continue;
+        }
         const original = record.action.kind === 'continuation' ? calls(parent).find(row => row.action.action_id === record.action.original_action_id) : record;
-        if (!original?.received || original.childID !== record.childID) { states.push({ action_id, status: 'reconcile', code: 'APA_ROLE_ORIGINAL_RETURN_UNAVAILABLE' }); continue; }
-        if (record.scope.reviewScope) await bridge.recordEvent(parent, { kind: 'accept-review-scope', execution_id: record.action.execution_id });
-        else await bridge.recordEvent(parent, { kind: 'result', action_id: original.action.action_id, observation: observation(original) }, { rawResult: original.hostReturn.raw });
+        if (!original?.received || original.childID !== record.childID || record.action.kind === 'continuation' && record.action.host_handle !== child.id) {
+          states.push({ action_id, status: 'reconcile', code: 'APA_ROLE_ORIGINAL_RETURN_UNAVAILABLE' });
+          continue;
+        }
+        const result = record.scope.editorRepair
+          ? await bridge.recordEvent(parent, { kind: 'accept-editor-repair', execution_id: record.action.execution_id, settled: true,
+            ...(child.outcome === 'succeeded' ? {} : { host_outcome: 'incomplete' }) })
+          : record.scope.reviewScope
+          ? await bridge.recordEvent(parent, { kind: 'accept-review-scope', execution_id: record.action.execution_id })
+          : await bridge.recordEvent(parent, { kind: 'result', action_id: original.action.action_id, observation: observation(original) }, { rawResult: original.hostReturn.raw })
+            .catch(error => {
+              const recovery = error.details?.recovery;
+              const translation = translationCollectionRecovery(original, record, recovery);
+              if (translation) return { translation };
+              const editorMethodRejected = original.scope.role === 'reading-editor' && error.code === 'READING_FIRST_EDITOR_METHOD_INVALID'
+                && recovery?.action_id === original.action.action_id && typeof recovery.validation?.field === 'string';
+              if (recovery?.action !== 'continuation-intent' ||
+                  !(recovery.writer_revision === true || recovery.results_chart_repair === true || editorMethodRejected)) throw error;
+              return { ...recovery, status: 'rejected', code: error.code, resumable: true, original_action_id: original.action.action_id };
+            });
+        if (result?.translation) {
+          const collectionRejection = result.translation;
+          if (collectionRejection.terminal || collectionRejection.resumable) {
+            await updateCall(parent.sessionID, action_id, row => ({ ...row, collectionRejection,
+              ...(collectionRejection.terminal ? { rejected: true } : {}) }));
+          }
+          states.push({ action_id, ...collectionRejection });
+          continue;
+        }
+        if (reconciliation(result)) { states.push({ action_id, status: 'reconcile', code: result.code }); continue; }
+        if (result?.rejection || result?.status === 'rejected') {
+          const fields = result.fields ?? result.rejection?.fields;
+          const scopeFields = result.scope_fields ?? result.rejection?.scope_fields;
+          const validation = result.validation ?? result.rejection?.validation;
+          const collectionRejection = { status: 'rejected', code: result.rejection?.reason ?? result.code ?? 'APA_ROLE_RESULT_REJECTED',
+            ...(record.scope.editorRepair && child.outcome !== 'succeeded' ? { outcome: child.outcome } : {}),
+            ...(Array.isArray(fields) ? { fields } : {}),
+            ...(Array.isArray(scopeFields) ? { scope_fields: scopeFields } : {}),
+            ...(Array.isArray(validation) || validation?.field ? { validation } : {}),
+            ...(result.resumable ? { resumable: true, original_action_id: result.original_action_id,
+              ...(result.knowledge_id ? { knowledge_id: result.knowledge_id } : {}),
+              ...(result.section_id ? { section_id: result.section_id } : {}),
+              ...(result.section_ids ? { section_ids: result.section_ids } : {}),
+              ...(result.visual_id ? { visual_id: result.visual_id } : {}),
+              ...(result.panels ? { panels: result.panels } : {}),
+              ...(result.gap_ids ? { gap_ids: result.gap_ids } : {}) } : {}) };
+          await updateCall(parent.sessionID, action_id, row => ({ ...row, ...(result.resumable ? {} : { rejected: true }), collectionRejection }));
+          states.push({ action_id, ...collectionRejection });
+          continue;
+        }
+        const accepted = record.scope.reviewScope ? Array.isArray(result?.routing?.gaps)
+          : (!record.scope.editorRepair || result?.status === 'pending_review')
+            && matchesOwnedResult(result?.receipt ?? result, record.action.run_id, record.scope.editorRepair ?? original.scope.task);
+        if (!accepted) { states.push({ action_id, status: 'reconcile', code: 'APA_ROLE_RESULT_UNCONFIRMED' }); continue; }
         await updateBinding(parent.sessionID, current => ({ ...current, roleDispatches: calls(current).map(row =>
-          (row.action.original_action_id ?? row.action.action_id) === original.action.action_id ? { ...row, accepted: true } : row) }));
+          !row.rejected && (row.action.original_action_id ?? row.action.action_id) === original.action.action_id ? { ...row, accepted: true } : row) }));
         states.push({ action_id, status: 'accepted' });
       }
-      return textResult(states);
+      return states;
     });
   }
 
-  async function resumeRole(binding, actionID) {
+  async function resumeRole(binding, actionID, feedback) {
     return ordered(binding.sessionID, async () => {
       const parent = await loadBinding(binding.sessionID);
-      const record = calls(parent).find(row => row.action.action_id === actionID && row.received && row.action.kind !== 'continuation');
-      if (!record) throw roleError('APA_ROLE_CONTINUATION_UNAVAILABLE');
+      const pending = calls(parent).find(row => row.action.action_id === actionID && !row.rejected && row.action.kind !== 'continuation');
+      if (!pending) throw roleError('APA_ROLE_CONTINUATION_UNAVAILABLE');
+      const record = await reconcileReturn(parent, pending);
+      if (!record.received) return { action_id: actionID, status: 'reconcile', code: record.reconcileCode ?? 'APA_ROLE_RETURN_UNAVAILABLE' };
       const original = await getSession(record.childID);
-      if (original?.parentID !== parent.sessionID || original.agent !== record.input.agent) throw roleError('APA_ROLE_HANDLE_MISMATCH');
+      if (original?.parentID !== parent.sessionID || original.fork || original.agent !== record.input.agent) throw roleError('APA_ROLE_HANDLE_MISMATCH');
       const previous = calls(parent).findLast(row => row.action.original_action_id === actionID);
-      if (previous && !previous.received) return textResult({ action_id: actionID, status: 'reconcile', code: 'APA_ROLE_RETURN_UNAVAILABLE' });
+      if (previous && !previous.received) return { action_id: actionID, status: 'reconcile', code: 'APA_ROLE_RETURN_UNAVAILABLE' };
+      if (previous?.collectionRejection?.terminal) return { action_id: previous.action.action_id, ...previous.collectionRejection };
+      if (!settled(original, previous ?? record) || !original.outcome) return { action_id: actionID, status: 'running' };
+      if (previous?.scope.reviewScope && parent.lastAction?.kind === 'review-scope') {
+        return { status: 'reconcile', kind: 'review-scope', ...await reviewScopeStep(parent, getSession, false) };
+      }
+      if (feedback !== undefined && (typeof feedback !== 'string' || feedback.length > 1600)) throw roleError('APA_ROLE_FEEDBACK_INVALID');
+      const note = feedback?.trim();
       const result = await bridge.recordEvent(parent, { kind: 'continuation-intent', action_id: actionID, execution_id: randomUUID(),
-        message: `${record.scope.instruction}\n按原任务指令和输出归属继续。`, stop_reason: { kind: 'unknown' } });
-      return textResult({ status: result.status, action: result.action, code: result.code, execution_id: result.execution_id });
+        message: `${record.scope.instruction}\n按原任务指令和输出归属继续。${note ? '\n本任务修订说明：' + note : ''}`, stop_reason: { kind: 'unknown' } });
+      return { status: result.status, action: result.action, kind: result.kind, code: result.code, message: result.message, execution_id: result.execution_id,
+        ...(result.code === 'READING_TRANSLATION_FINAL_INVALID' && result.final_rejection
+          ? { final_rejection: { code: result.final_rejection.code, ...translationRepairDetails(result.final_rejection) } } : {}) };
     });
+  }
+
+  async function advanceTrackedRole(binding, actionID) {
+    const [collection] = await collect(binding, actionID);
+    if (!['incomplete', 'running'].includes(collection?.status)) return { collection };
+    const parent = await loadBinding(binding.sessionID);
+    const record = calls(parent).find(row => row.action.action_id === collection.action_id);
+    if (!record) return { collection };
+    const originalActionID = record.action.original_action_id ?? record.action.action_id;
+    const previous = calls(parent).findLast(row => row.action.original_action_id === originalActionID);
+    if (collection.status === 'running' || previous || collection.outcome !== 'succeeded') return { collection, originalActionID, hostHandle: record.childID };
+    const retry = await resumeRole(binding, originalActionID,
+      '原子会话已结束，指定交付文件尚未落盘。请沿用已读取的材料，按原任务范围继续，完成后写入原指定输出。');
+    return { collection, retry, originalActionID, hostHandle: record.childID };
   }
 
   async function operate({ binding, operation, args = {}, context }) {
     if (mainOperations.has(operation) && binding?.kind === 'main') {
-      return operation === 'collect' ? collect(binding, args.action_id) : resumeRole(binding, args.action_id);
+      const result = operation === 'collect' ? await collect(binding, args.action_id) : await resumeRole(binding, args.action_id, args.feedback);
+      return textResult(await (bridge.boundResponse?.(binding, result) ?? result));
     }
+    return translationRepairs.has(operation)
+      ? ordered(binding?.sessionID, () => operateChild(binding, operation, args, context))
+      : operateChild(binding, operation, args, context);
+  }
+
+  async function operateChild(binding, operation, args, context) {
     const scope = childOperations.has(operation) && await activeChild(binding, context?.agent);
     if (!scope || !context.id || !context.messageID) throw roleError('APA_ROLE_OPERATION_DENIED');
     const lease = callKey(context);
@@ -257,5 +460,6 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
     finally { fileCalls.delete(lease); }
   }
 
-  return { authorize, before, after, bindChild, onPrompt, recordHostEvent, operate };
+  const childInstructions = async (binding, agent) => roleInstructions(await activeChild(binding, agent));
+  return { authorize, before, after, bindChild, onPrompt, recordHostEvent, operate, advanceTrackedRole, childInstructions };
 }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,6 +85,75 @@ test('2.2 refuses missing progress paths and collisions', async () => {
 const strictInstructionProfile = 'configured-reading-2.4';
 const strictProgressProfile = 'reading-translation-progress-1.1';
 const cli = fileURLToPath(new URL('../../scripts/v3/reading-translation-progress.mjs', import.meta.url));
+
+test('local Translation reuses matching accepted segments and recovers locked partial output', t => {
+  const artifactRoot = mkdtempSync(join(tmpdir(), 'apa-translation-reuse-'));
+  t.after(() => rmSync(artifactRoot, { recursive: true, force: true }));
+  const task = { task_id: 'zh-CN-r2', source_view_path: 'r2/source.json', translation_context_path: 'r2/context.json',
+    progress_path: 'r2/progress.json', native_path: 'r2/native.json' };
+  const section = (id, paragraph) => ({ id, heading: id, paragraphs: [paragraph] });
+  const prev = { sections: ['same', 'changed', 'target-only'].map(id => section(id, 'Prior ' + id)),
+    knowledge_content: [{ id: 'method', paragraphs: ['Definition.'] }] };
+  const target = { language: 'zh-CN', sections: prev.sections.map(({ id }) => section(id, '已有译文 ' + id)),
+    knowledge_content: [{ id: 'method', paragraphs: ['定义。'] }] };
+  const sourceView = structuredClone(prev);
+  sourceView.sections[1] = section('changed', 'Revised result.');
+  const a = 'visuals/figure/chart_types/0/label', b = 'visuals/figure/chart_types/1/label';
+  const c = 'visuals/figure/chart_types/2/label';
+  const oldPresentation = { presentation_text: { [a]: 'Common label', [b]: 'Common label', [c]: 'Common label' },
+    presentation_identities: { [a]: ['figure', 'a', 'node-a'], [b]: ['figure', 'b', 'node-b'], [c]: ['figure', 'c', 'node-c'] } };
+  target.presentation_text = { [a]: '面板甲', [b]: '面板乙', [c]: '误译丙' };
+  const payload = { language: 'zh-CN', source_view: sourceView,
+    translation_context: { presentation_text: oldPresentation.presentation_text,
+      presentation_identities: { [a]: ['figure', 'b', 'node-b'], [b]: ['figure', 'a', 'node-a'], [c]: ['figure', 'c', 'node-c'] } } };
+  const options = { artifactRoot, task, runId: 'run', instructionProfile: strictInstructionProfile };
+  const previous = { source_view: prev, translation_view: target, translation_context: oldPresentation,
+    source_receipt: { artifact_id: 'reading-en' }, translation_receipt: { artifact_id: 'reading-zh-CN' } };
+  const prepared = progress.prepareTranslationInputs({ ...options, payload, previous,
+    retranslate: { sections: ['target-only'], presentation_text: [c] } });
+  assert.deepEqual(prepared.progress.remaining_sections, ['changed', 'target-only']);
+  assert.deepEqual(prepared.progress.remaining_knowledge, []);
+  assert.deepEqual(prepared.progress.remaining_presentation_text, [c]);
+  const context = JSON.parse(readFileSync(prepared.instructionPayload.translation_context_ref.path));
+  assert.deepEqual(context.translation_reuse.segments.presentation_text[a].previous_id, b);
+  assert.deepEqual(context.translation_reuse.segments.presentation_text[b].previous_id, a);
+  const missingIdentity = 'visuals/figure/chart_types/3/label';
+  const ambiguousIdentity = 'visuals/figure/chart_types/4/label';
+  const alternate = structuredClone(payload);
+  alternate.translation_context.presentation_text[missingIdentity] = 'Common label';
+  alternate.translation_context.presentation_text[ambiguousIdentity] = 'Common label';
+  alternate.translation_context.presentation_identities[ambiguousIdentity] = alternate.translation_context.presentation_identities[a];
+  const extraTask = Object.fromEntries(Object.entries(task).map(([key, value]) => [key, value.replace('r2', 'r3')]));
+  const uncertain = progress.prepareTranslationInputs({ ...options, task: extraTask, payload: alternate, previous });
+  assert.deepEqual(uncertain.progress.remaining_presentation_text, [a, missingIdentity, ambiguousIdentity]);
+
+  const locked = section('changed', '修订结果。');
+  const native = join(artifactRoot, task.native_path);
+  writeFileSync(native, JSON.stringify({ sections: [locked] }));
+  const first = spawnSync(process.execPath, [cli, 'checkpoint', artifactRoot, 'run', task.task_id, task.source_view_path,
+    task.native_path, task.progress_path, task.translation_context_path], { encoding: 'utf8' });
+  assert.equal(first.status, 0, first.stderr);
+  const firstProgress = JSON.parse(first.stdout);
+  assert.deepEqual(firstProgress.remaining_sections, ['target-only']);
+  assert.ok(firstProgress.completed_sections.same);
+  assert.ok(firstProgress.completed_sections.changed);
+  const submitted = { language: 'zh-CN', sections: [section('target-only', '改正译文。')], presentation_text: { [c]: '面板丙' } };
+  writeFileSync(native, JSON.stringify(submitted));
+  const result = progress.completeTranslationResult({ ...options, sourceView, nativeOutput: submitted, expectedCompleted: firstProgress,
+    input: prepared.instructionPayload });
+  assert.deepEqual(result.value.sections, [target.sections[0], locked, submitted.sections[0]]);
+  assert.deepEqual(result.value.knowledge_content, target.knowledge_content);
+  assert.deepEqual(result.value.presentation_text, { [a]: '面板乙', [b]: '面板甲', [c]: '面板丙' });
+  assert.deepEqual(JSON.parse(readFileSync(native)), submitted);
+  assert.throws(() => progress.completeTranslationResult({ ...options, sourceView, input: prepared.instructionPayload,
+    nativeOutput: { ...submitted, sections: [section('same', '越界改写。'), ...submitted.sections] } }), /RECONCILE/);
+  const progressPath = join(artifactRoot, task.progress_path);
+  const changed = JSON.parse(readFileSync(progressPath));
+  changed.segment_archive.sections[0].paragraphs[0] = '已锁定的译文发生变化。';
+  writeFileSync(progressPath, JSON.stringify(changed));
+  assert.throws(() => progress.completeTranslationResult({ ...options, sourceView, input: prepared.instructionPayload,
+    nativeOutput: submitted }), /RECONCILE/);
+});
 
 test('a source-only translation continues on unfinished catalogue fields and preserves locked text', t => {
   const artifactRoot = mkdtempSync(join(tmpdir(), 'apa-catalogue-translation-'));
@@ -236,4 +306,65 @@ test('2.4 complete structure compares all section and knowledge IDs and top-leve
   const draft = { ...sourceView, knowledge_content: [{ ...sourceView.knowledge_content[0], paragraphs: ['一段合译。'] }] };
   assert.throws(() => progress.assertTranslationStructure(sourceView, draft), { code: 'READING_FIRST_TRANSLATION_STRUCTURE_INVALID' });
   assert.doesNotThrow(() => progress.assertTranslationStructure(sourceView, structuredClone(sourceView)));
+});
+
+test('2.4 translation checkpoint leaves an application section with a missing source link unlocked', t => {
+  const fixture = checkpointFixture(t, strictInstructionProfile);
+  fixture.sourceView.sections[0].paragraphs[0] = 'One [contrast](apa-knowledge:contrast).';
+  fixture.prepare();
+  const baseline = readFileSync(fixture.progressPath);
+  const draft = { sections: [structuredClone(translatedSection)], knowledge_content: [translatedKnowledge] };
+  const invalid = fixture.checkpoint(draft);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /READING_FIRST_TRANSLATION_STRUCTURE_INVALID/);
+  assert.deepEqual(readFileSync(fixture.progressPath), baseline);
+  assert.deepEqual(progress.findTranslationKnowledgeLinkIssue({ sourceView: fixture.sourceView, nativeOutput: draft, knowledgeId: 'contrast' }),
+    { knowledge_id: 'contrast', section_id: 'findings', paragraph_index: 0 });
+  draft.sections[0].paragraphs[0] = '[第一段](apa-knowledge:contrast)。';
+  const corrected = fixture.checkpoint(draft);
+  assert.equal(corrected.status, 0, corrected.stderr);
+});
+
+test('finalize-only preserves every saved fingerprint while restoring a single scoped knowledge link', t => {
+  const fixture = checkpointFixture(t, strictInstructionProfile);
+  fixture.sourceView.sections[0].paragraphs[0] = 'One [contrast](apa-knowledge:contrast).';
+  const nextSource = { id: 'summary', heading: 'Summary', paragraphs: ['Takeaway.'] };
+  const nextTranslation = { id: 'summary', heading: '总结', paragraphs: ['要点。'] };
+  fixture.sourceView.sections.push(nextSource);
+  fixture.prepare();
+  const draft = { sections: [structuredClone(translatedSection), nextTranslation], knowledge_content: [translatedKnowledge] };
+  const manifest = JSON.parse(readFileSync(fixture.progressPath));
+  const hash = value => 'sha256:' + createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  for (const [key, name] of [['sections', 'completed_sections'], ['knowledge_content', 'completed_knowledge']]) {
+    manifest[name] = Object.fromEntries(draft[key].map((row, index) => [row.id,
+      { source_fingerprint: hash(fixture.sourceView[key][index]), translation_fingerprint: hash(row) }]));
+  }
+  const expectedFull = structuredClone(manifest);
+  delete manifest.completed_sections.summary;
+  writeFileSync(fixture.progressPath, JSON.stringify(manifest));
+  const options = { ...fixture, nativeOutput: draft };
+  // A previously locked omission does not prevent new, valid fragments from being locked.
+  progress.writeTranslationProgress(options);
+  assert.deepEqual(JSON.parse(readFileSync(fixture.progressPath)), expectedFull);
+  const expectedCompleted = progress.checkTranslationProgress(options);
+  const finalRejection = { code: 'RF_OBSIDIAN_KNOWLEDGE_APPLICATION_INVALID', knowledge_id: 'contrast', section_id: 'findings', paragraph_index: 0 };
+  const corrected = structuredClone(draft);
+  corrected.sections[0].paragraphs[0] = '[第一段](apa-knowledge:contrast)。';
+  assert.throws(() => progress.checkTranslationProgress({ ...options, nativeOutput: corrected }), /RECONCILE/);
+  assert.deepEqual(progress.checkTranslationProgress({ ...options, nativeOutput: corrected, expectedCompleted, finalRejection }), expectedCompleted);
+  assert.deepEqual(JSON.parse(readFileSync(fixture.progressPath)), expectedFull);
+  for (const mutate of [
+    value => { value.sections[0].paragraphs[0] = '[改写](apa-knowledge:contrast)。'; },
+    value => { value.sections[0].paragraphs = ['第一段。', '[第二段](apa-knowledge:contrast)。']; },
+    value => { value.sections[0].paragraphs[0] = '`[第一段](apa-knowledge:contrast)`。'; },
+    value => { value.sections[0].heading = '改标题'; },
+    value => { value.sections[1].paragraphs[0] = '额外变化。'; },
+    value => { value.knowledge_content[0].paragraphs[0] = '额外变化。'; },
+  ]) {
+    const tampered = structuredClone(corrected);
+    mutate(tampered);
+    assert.throws(() => progress.checkTranslationProgress({ ...options, nativeOutput: tampered, expectedCompleted, finalRejection }), /RECONCILE/);
+  }
+  assert.throws(() => progress.checkTranslationProgress({ ...options, nativeOutput: corrected, expectedCompleted,
+    finalRejection: { ...finalRejection, section_id: 'summary' } }), /RECONCILE/);
 });

@@ -192,8 +192,8 @@ async function prepare(root, input) {
   }
   const scientificInput = { profile: 'reading-first-1.0', sources: job.sources, role_artifacts: APA_SCIENCE_ROLES,
     identity: { run_id: input.runId, paper_id: 'pap_' + job.sources[0].sha256.slice(7, 39) },
-    context: 'Read the registered originals and use the completed MinerU content lists. Preserve source page and figure references.' };
-  const sciencePayloads = Object.fromEntries(['evidence','methods','results'].map(role => [role, {
+    context: 'Read the registered source files or completed MinerU content lists assigned to your role. Preserve source page and figure references.' };
+  const sciencePayloads = Object.fromEntries(['evidence','methods','results','interpretation'].map(role => [role, {
     parser_files: files.map(path => join(job.parseRoot, path)), external_api_parser_files: files,
     ...(['evidence','methods'].includes(role) ? { visual_source_ids: job.sources.map(source => source.id), external_api_visual_source_ids: job.sources.map(source => source.id) } : {}),
   }]));

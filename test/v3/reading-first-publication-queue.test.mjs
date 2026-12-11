@@ -13,7 +13,7 @@ import { PHASE22_COMMIT_PATH, readRegisteredCommit } from '../../scripts/v3/phas
 import { approveReadingFirstPublicationQueue, drainReadingFirstPublicationQueue, prepareReadingFirstPublicationQueue,
   readReadingFirstPublicationQueue } from '../../scripts/v3/reading-first-publication-queue.mjs';
 import { captureReadingFirstPublicationSource } from '../../scripts/v3/reading-first-runtime.mjs';
-import { publishReadingFirstCandidate, recoverRegisteredReadingFirstPublication } from '../../scripts/v3/reading-first-publish.mjs';
+import { isSingleReadingFirstPublicationReply, publishReadingFirstCandidate, recoverRegisteredReadingFirstPublication } from '../../scripts/v3/reading-first-publish.mjs';
 import { cleanupReadingRuntimeRun } from '../../scripts/v3/reading-runtime-cleanup.mjs';
 import { prepareReadingRuntimeSnapshot, readReadingRuntimeSnapshotReference,
   registerReadingRuntimeSnapshotReference } from '../../scripts/v3/reading-runtime-snapshot.mjs';
@@ -22,6 +22,15 @@ import { reviewedReadingFirstFixture } from './helpers/reading-first-publication
 
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 const proposalHash = proposal => 'sha256:' + createHash('sha256').update(JSON.stringify(proposal, null, 2) + '\n').digest('hex');
+
+test('单篇发布保留核心用语及其允许的问题处理后缀', () => {
+  for (const reply of ['发布', '发布。', '确认发布', '发布并覆盖', '发布。小问题留到发布后再处理。']) {
+    assert.equal(isSingleReadingFirstPublicationReply(reply), true, reply);
+  }
+  for (const reply of ['批准发布', '全部发布', '一篇全部发布', '发布所有未发布笔记', '发布。删除既有笔记。']) {
+    assert.equal(isSingleReadingFirstPublicationReply(reply), false, reply);
+  }
+});
 
 test('same-paper overwrite keeps its exact preimages through queue prepare and publication', async t => {
   const first = await readingFirstPublicationFixture(t, { methodsFirst: true });

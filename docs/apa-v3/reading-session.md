@@ -56,6 +56,10 @@ Controller 仅负责统筹、派发、等待、状态与产物登记和确定性
 
 新语言交接的翻译进度同时记录 `completed_presentation_text` 与 `remaining_presentation_text`。已完成展示译文与对应源文字指纹锁定，续接只处理剩余目录项；正文完成但展示目录未完成时继续原 Translation 任务。`progress_checkpoint.context_path` 随请求提供，调用现有 checkpoint CLI 时作为最后一个参数传入。
 
+新派发的 2.4 局部修订会核对上一轮源稿与译稿的接收回执，经只读的 `translation_context_ref` 提供可复用译段及指纹。Translation 提交视图元数据和待译片段，Controller 将这些片段与已锁定片段、只读译段合成完整视图。角色回执保留本次提交的原始字节。已有翻译任务沿用其冻结的交付合同。
+
+新检查点通过 `rendering_ref` 引用本运行 `control/candidate-renderings/` 下的渲染内容。恢复时按引用核对长度与 SHA-256。旧检查点继续按原指纹读取，下次保存时再将内嵌内容写为引用。终态归档记录最新检查点依赖的渲染文件与归档路径。
+
 主 Controller 按动作消费字段白名单短摘要，最多 8192 UTF-8 字节和 8 个引用；更多信息沿完整状态文件按需查阅。常态不整读正文、角色包或规则源码，具体错误按定位读取。新翻译通过文件引用按需读取，进度清单锁定完成片段，续接只处理剩余 ID；清单不能代替完整性验收，既有镜像校验仍须执行。
 
 所有桌面应用的电脑控制均须用户明确授权，包括启动、点击、截图及 Obsidian CLI `screenshot`、`eval` 等原生观察；获派科学角色可用文件工具检查原 PDF 图；Controller 保持仅统筹。原生展示 `not_run` 不阻断交付或发布准备。实际启动、截图和点击与验收状态分开记录，信息不足标记 `unknown`。工作规则不构成宿主硬性拒绝，宿主权限配置另需授权。
@@ -111,7 +115,7 @@ await recordReadingEvent(session, {
 });
 ```
 
-结果无法确认时记录 `status:'outcome_unknown'`，额度继续占用，后续动作要求核对原执行。重复意图或回执保持幂等，冲突内容拒绝。任务最终完成仍使用原 `action_id` 与原派发观察提交 `result`。Translation 的续接会核对该任务进度清单，将剩余章节和知识节点 ID 加入请求，并保留已完成片段的指纹；最终稿继续通过完整结构与双语镜像校验。2.4 镜像同时校验各节段落数、知识正文和知识小节的段落结构，以及图表与知识的放置索引是否落在相应的小节段落内。源稿变化后，译稿续接须使用与当前源稿指纹匹配的进度。
+结果无法确认时记录 `status:'outcome_unknown'`，额度继续占用，后续动作要求核对原执行。重复意图或回执保持幂等，冲突内容拒绝。任务最终完成仍使用原 `action_id` 与原派发观察提交 `result`。Translation 的续接会核对该任务进度清单，将剩余章节和知识节点 ID 加入请求，并保留已完成片段的指纹；最终稿继续通过完整结构与双语镜像校验。2.4 镜像同时校验各节段落数、知识正文和知识小节的段落结构，以及图表与知识的放置索引是否落在相应的小节段落内。源稿变化后，译稿续接须使用与当前源稿指纹匹配的进度。在 2.4 流程中，译文段落登记进度前须保留源稿中对应的知识应用链接。旧进度已锁定译文时，若最终验收能唯一定位缺失链接，原 Translation 可在一次收尾续接中为该段已有文字补回链接。校验器去掉新增的链接标记后，整节必须与原锁定指纹一致。通过后沿用原进度清单和预算。
 
 `computer-control-observation` 单独记录操作事实，`observation` 包含唯一 `event_id`、`coverage`（`complete`、`partial` 或 `unknown`）、`source_reference` 和 `operations`。每项操作记录 `operation`、`application`、`occurred_at`、原始 `tool_call` 与 `raw_result_text`。确认没有操作时可以依据完整记录提交空数组；缺少记录时保持未知。结束动作的 `computer_control` 返回这些事实，与 `native_presentation.status` 分开，不授予操作权限。
 
@@ -182,7 +186,9 @@ Codex 科学角色的首次派发若仅填错指令文件 SHA-256，可以在核
 
 **明确批准的 Editor 拒收后恢复**
 
-默认拒收仍以 `completed_with_limits` 结束。若用户另行批准恢复，且拒收原因为 `READING_FIRST_REPAIR_SCOPE_EXCEEDED`，可提交 `recover-rejected-editor` 事件，重新验证已有 `presentation-r2` 的原始 native／owned 字节、宿主观察、首次审查范围和完整 Editor 合同。该接口支持当前绑定的 Editor 版本，适用于一次整体审查后、尚未派发局部复核的状态。
+已获批准的 Editor 修订因越界被拒收、原稿仍未符合校验，且账本能容纳原句柄续写与尚未执行的局部复核时，`next` 自动返回原 Editor 的续接动作。控制器给出越界字段并为本次重交指定独立输出位置。真实宿主回执与新稿校验通过后，控制器重新渲染修订候选，派发原定的局部复核。
+
+如需按现行校验重新验收已归档的原稿，若用户已批准恢复，且拒收原因为 `READING_FIRST_REPAIR_SCOPE_EXCEEDED`，可提交 `recover-rejected-editor` 事件，重新验证已有 `presentation-r2` 的原始 native／owned 字节、宿主观察、首次审查范围和完整 Editor 合同。该接口支持当前绑定的 Editor 版本，适用于一次整体审查后、尚未派发局部复核的状态。
 
 ```js
 await recordReadingEvent(session, {
@@ -208,6 +214,10 @@ await recordReadingEvent(session, {
 先执行 `npm run apa:session -- inspect-continuation --run-root <运行目录>`，也可向会话发送 `{kind:'inspect-continuation'}`。只读报告给出检查点指纹、问题 ID、待协调结果、剩余任务键、确定缺口、按已完成翻译任务的实际续接次数估计的余量和建议额度。已观测但未接收的 Editor 先走原 `result`；登记拒收后，可按符合条件的 `recover-rejected-editor` 恢复，或重新推算所需任务。账本中有未观测执行时先协调实际宿主结果。
 
 用户批准后发送 `{kind:'authorize-continuation',authorization:{authorization_id,reason,checkpoint_fingerprint,max_additional_calls,max_additional_review_rounds,issue_ids}}`。新增执行上限可高于确定缺口。新增复核轮数仅可为 0 或 1，`includes_local_review` 单独报告本链是否要用复核。新增任务键和拥有者绑定随授权进入检查点。运行 ID 或论文 ID 已登记发布时拒绝续接，包括已被接替的运行；同一授权可重交，同号异内容报冲突。旧 `repairContinuation` 与 `reviewExtension` 用于读取历史检查点。会话终态和需追加额度的修订返回同一份推算报告。若原科学补缺任务未登记，报告给出科学范围未获授权的具体原因。余量按剩余翻译任务数乘本运行同一方向已完成任务的最大实测续接次数，已完成且无续接计为 0，没有可用历史时每任务计 1。原页图型更正可附 `chart_type_corrections`，其图、节点和来源须符合原范围校验。在 `source-only-1.0` 运行中，该字段可更正已有图型的 `panel`。按原次序提交同一组 `knowledge_id`，复用已接收的原文 `label` 以及已有的 `panel_label`，因为已有译稿按图型下标引用标签，且这类续接可能直接进入 Editor 和复核。需要新增图型或改写标签、图注时，走已授权的科学补缺和 Translation。旧绑定沿用冻结的双语校验。
+
+对于已登记来源中的多项原图问题，若审查将科学问题归给 Results，且每项均有可核对的原页定位，检查结果可列出 `original_page_results_repair`。批准时沿用检查点、问题 ID 和完整原页范围，将追加执行数和追加复核轮数均设为 0。Results 集中核对这些问题，后续由原文 Writer、Translation 和已启用的 Editor 修订候选，再进行一次局部复核。
+
+已完成一次局部复核的旧运行，如果前次批准的原页补核已经验收，控制器可利用新复核列出的实质问题、先前接收的图件和来源定位准备新提案。提案明确列出每个问题关联的原页、各责任角色和需要追加的任务位。用户明确批准后才启用额外的一次局部复核，执行仍计入原总预算。
 
 首次整体审查只留下一个由 Results 负责且已定位原 PDF 的实质图型缺口，且原运行未登记后期 Results 任务时，可在 `inspect-continuation` 传入 `original_page_chart_repair:{issue_id,visual_id,source_id,panel}`。整图使用 `panel:null`，分面使用实际标识。用户批准时将同一对象写入 `authorize-continuation.authorization`，绑定原检查点和问题 ID，两项追加额度设为 0。会话随后追加一项持久化 Results 任务。
 

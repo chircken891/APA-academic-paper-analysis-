@@ -44,6 +44,10 @@
 
 原页补缺涉及既有图的图注、页码或标注错误时，获准的晚期科学任务可在 compact 补缺输出顶层提供 `visual_corrections`。每项须对应首次审查定位的既有图和唯一一条已找回的原页事实，沿用原来源、图 ID、图片路径和字节。`kind` 如需修正限 `figure` 或 `table`。在 `source-only-1.0` 绑定中，补缺角色只填写原文语言的展示字段。例如原文为英文时，结构为 `{visual_id,source_id,page,label:{en},caption:{en},kind?,chart_types?:[{knowledge_id,label:{en},panel?,panel_label?:{en}}]}`，中文原文则使用 `zh-CN` 键。`panel` 保留面板标识，`panel_label` 按需记录面板区域的显示名称。旧绑定依其冻结合同提交双语字段。一般晚期补缺的 `chart_types` 引用原目录中已有的知识身份。
 
+需要核对图型登记时，Verifier 在实质科学问题的 `repair_scope.chart_panels` 列出 `{visual_id,panel}`，整图使用 `panel:null`。Results 请求用当时的有效目录冻结图、来源、物理页、图标签、原图注、旧图型与可用知识 ID。更正时提交完整的 `chart_types`，保留指定面板外的登记。已有登记得到确认或现有证据不足时，在对应 `resolutions` 条目的 `chart_registration` 中标明 `{visual_id,panel,status:'unchanged'|'insufficient'}`，并在原解释和影响字段写明核对结果。一般数值补核继续使用原有文字回传合同。
+
+接收后的图型登记用于 Writer、Translation、Editor 和候选渲染。关联知识仍被其他面板、正文链接、知识挂载或方法目录使用时继续保留。图型更正消除本篇最后一处引用时，本轮候选不再要求该节点。Writer 的底稿同步更新由图件位置决定的应用小节关联，原有共享笔记继续按登记原样保存。
+
 若原任务绑定缺少对应补缺角色，可按[会话说明](reading-session.md#续接额度与候选修订)申请精确的 `original_page_chart_repair`。获准角色在 `visual_corrections` 中复用既有图的身份、页码、图注、标签和图型条目，仅追加授权面板的一个图型条目。适用的通用节点已有时引用其 `knowledge_id`，需要新建时提交 `chart_knowledge: {id,kind:'method',source_kind:'method-background',title:{en},paragraphs:{en:[...]}}`，这里仍以英文原文为例。旧冻结绑定使用其双语字段形态。
 
 受控接收以原 owned 补缺回执为依据。原文 Writer 写入 `knowledge_content`，Translation 对应补齐译稿的 `knowledge_content` 和 `presentation_text`，Editor 与渲染消费整理后的双语内容。恢复及后续发布来源捕获继续使用经更正的目录，并保留原 handoff、Integration 和历史候选。

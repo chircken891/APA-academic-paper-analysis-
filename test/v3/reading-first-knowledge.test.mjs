@@ -46,6 +46,26 @@ test('uniquely matches registered exact, normalized, English and alias identitie
   }
 });
 
+test('matches localized and flat aliases without modifying the original knowledge item', () => {
+  const aliases = { en: ['Wedge chart', 'Sector chart'], 'zh-CN': ['扇形图', 'Wedge chart'] };
+  const incoming = { ...item, aliases };
+  const target = 'Wiki/methods/Other.md';
+  const registry = [{ id: 'existing', path: target, title: '其他术语', registered_aliases: ['扇形图'] }];
+  const flat = { ...item, aliases: ['Wedge chart', 'Sector chart', '扇形图'] };
+  assert.equal(matchReadingFirstKnowledgeIdentity({ item: incoming, knowledgeRegistry: registry }).tier, 'alias');
+  assert.deepEqual(matchReadingFirstKnowledgeIdentity({ item: incoming, knowledgeRegistry: registry }),
+    matchReadingFirstKnowledgeIdentity({ item: flat, knowledgeRegistry: registry }));
+  const displayed = [{ ...registry[0], title: 'Sector chart', registered_aliases: [] }];
+  assert.deepEqual(matchReadingFirstKnowledgeIdentity({ item: incoming, knowledgeRegistry: displayed }).candidate_paths, [target]);
+  const projected = applyReadingFirstKnowledgeContent({
+    presentation: { knowledge_layout: 'shared-bilingual-1.0', knowledge: [incoming] }, views: [],
+  });
+  assert.deepEqual(projected.knowledge[0].aliases, flat.aliases);
+  assert.deepEqual(incoming.aliases, aliases);
+  assert.throws(() => matchReadingFirstKnowledgeIdentity({ item: { ...item, aliases: { en: 'Wedge chart' } }, knowledgeRegistry: registry }),
+    /RF_OBSIDIAN_KNOWLEDGE_ALIASES_INVALID/);
+});
+
 test('leaves ambiguous identities available as draft pairs and does not reuse a cross-kind match', () => {
   const match = matchReadingFirstKnowledgeIdentity({ item, vaultPath: value => value,
     knowledgeRegistry: [

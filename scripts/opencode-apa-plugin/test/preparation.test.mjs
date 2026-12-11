@@ -84,6 +84,8 @@ test('准备查询、同一解析任务恢复及已登记数据交接', {skip: !
   assert.ok((await readdir(job)).includes('paper-parser-receipt.json'));
   assert.equal((await readFile(source)).equals(bytes),true);
   assert.equal(basename(state.sciencePayloads.results.parser_files[0]),'content_list.json');
+  assert.deepEqual(state.sciencePayloads.interpretation.parser_files, state.sciencePayloads.results.parser_files);
+  assert.equal(state.sciencePayloads.interpretation.visual_source_ids, undefined);
   assert.deepEqual(await call(binding,opts),state);
   if (realParser) t.diagnostic('已保留独立解析回执 '+job);
   else await rm(root,{force:true,recursive:true});

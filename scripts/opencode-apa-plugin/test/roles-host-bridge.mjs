@@ -37,7 +37,7 @@ export function createBridge({ directory }) {
         packet: { host_action_scope: { output_path: join(runRoot, assignment.native_path),
           dispatch: { result_handle: { source: 'text', pattern: 'sessionID: (ses_[A-Za-z0-9]+)' } } } },
       };
-      return { action, runRoot, parseRoot, assignment, request };
+      return { action, runRoot, parseRoot, codeRoot: join(directory, 'fixture-code'), assignment, request };
     },
     async recordEvent(binding, event, evidence) {
       if (await read(join(directory, 'fixture-admission.txt')) !== 'accept') throw new Error('FIXTURE_INTERRUPTED_BEFORE_APA_OBSERVATION');
