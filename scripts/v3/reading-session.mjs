@@ -1105,7 +1105,14 @@ async function nextSessionAction(session, reply) {
     }
     const source = await captureReadingFirstPublicationSource({ controller: state.reading, presentation: state.presentation,
       runtimeBinding: snapshotBinding(state.runtimeBinding) ? state.runtimeBinding : undefined });
-    return { action: 'complete', status: current.status, publication_source: source, publishable: false };
+    let resourceHandoff;
+    if (state.prepared.runControl.reading_first_binding.configured_setup.revision_submission_profile === 'reading-revision-1.2') {
+      const { persistReadingResourceHandoff } = await import('./reading-resource-handoff.mjs');
+      const {repoRoot, runId, runRoot} = runtimeLocation(state);
+      resourceHandoff = await persistReadingResourceHandoff({source, vaultRoot:repoRoot, run:runId, runRoot});
+    }
+    return { action: 'complete', status: current.status, publication_source: source, publishable: false,
+      ...(resourceHandoff ? { resource_handoff:resourceHandoff } : {}) };
   }
   let pending = getReadingFirstPendingRequests(state.reading);
   if (!pending.length) {

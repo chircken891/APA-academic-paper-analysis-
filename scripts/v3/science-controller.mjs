@@ -11,9 +11,10 @@ import { normalizeHostReceipt, validateHostReceiptEvidence } from './reading-hos
 import { validateReadingResources } from './reading-resources.mjs';
 import { assertSourceOnlyContent, readingPresentationSourceText, sourceOnlyLanguage } from './reading-language-handoff.mjs';
 import { normalizeReadingFirstMap } from './reading-first-obsidian.mjs';
-import { assertMethodsFirstScience, assertResultModules } from './methods-first-handoff.mjs';
+import { assertEvidenceAbstract, assertEvidenceResultCoverage, assertMethodsFirstScience, assertResultModules, evidenceResultInventory } from './methods-first-handoff.mjs';
+import { assertResultWorkspaceCurrent } from './results-module-workspace.mjs';
 import { APA_SCIENCE_ROLES as roles, extractHostTaskHandle } from '../apa-model-policy.mjs';
-import { isContentCompleteReadingProfile, isMethodsFirstReadingProfile } from '../lib/reading-profiles.mjs';
+import { supportsRevisionSubmission, isContentCompleteReadingProfile, isMethodsFirstReadingProfile } from '../lib/reading-profiles.mjs';
 
 const dependencies = { evidence: [], methods: ['evidence'], results: ['evidence'], interpretation: ['evidence', 'methods', 'results'], 'scientific-reading': ['evidence', 'methods', 'results', 'interpretation'], integration: ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading'] };
 const controllers = new WeakMap();
@@ -110,6 +111,7 @@ export async function prepareScienceHostMigration({ repoRoot, runsPath, runId, a
   return { scientificInput: { ...data.prepared.scientificInput, identity, science_migration }, sciencePayloads,
     instructionProfile: frozenProfile,
     languageHandoff: binding.configured_setup.language_handoff,
+    revisionSubmissionProfile: binding.configured_setup.revision_submission_profile,
     sourceLanguage: binding.source_language, maxCalls: binding.max_calls, presentationMode: binding.presentation_mode,
     includeRepairs: !!binding.task_bindings['review-r2'], enrichmentPolicy: binding.enrichment_policy };
 }
@@ -130,6 +132,7 @@ async function scienceArtifact(data, role) {
 
 async function acceptedResultModuleInputs(data, role) {
   const resultRoles = ['results', 'interpretation'];
+  if (role === 'results' && supportsRevisionSubmission(data.prepared.runControl.reading_first_binding.configured_setup.revision_submission_profile)) resultRoles.push('evidence');
   const entries = await Promise.all(resultRoles.filter(dep => dependencies[role].includes(dep)).map(async dep => {
     const saved = await scienceArtifact(data, dep);
     if (!saved || !same(saved.receipt, activeEntry(data, dep).receipt)) fail('SCIENCE_RECEIPT_INVALID');
@@ -492,6 +495,9 @@ export async function prepareScienceRequests({ controller } = {}) {
               ...(typeof spec.python === 'string' ? {python:spec.python} : {}),...(typeof spec.figures_dir === 'string' ? {figures_dir:spec.figures_dir} : {})}};
           } else if (role === 'integration') resourcePayload={results_resources:await checkedResultsResources(state)};
         }
+        if (role === 'results' && supportsRevisionSubmission(state.data.prepared.runControl.reading_first_binding.configured_setup.revision_submission_profile)) {
+          resourcePayload.result_module_inventory = evidenceResultInventory(upstream.evidence.content, state.data.prepared.scientificInput.sources);
+        }
         const request = createConfiguredScienceRequest({ prepared: state.data.prepared, role, task: activeTask(state.data, role), dispatchContext: state.broker.dispatchContext, payload: { ...(state.data.payloads[role] ?? {}), upstream, ...resourcePayload } });
         reserveExecution(state.data.executionLedger,{execution_id:request.emittedStep.action_id,task_id:activeTask(state.data,role).task_id,action_id:request.emittedStep.action_id,handle:null,tool:request.emittedStep.action,arguments:request.emittedStep.arguments,kind:'initial'},state.data.prepared.runControl.reading_first_binding.max_total_calls);
         activeEntry(state.data, role).request = copy(request);
@@ -578,14 +584,24 @@ export async function acceptScienceResult({ controller, role, instructionHashRec
     const sourceLanguage = sourceOnlyLanguage(runControl.reading_first_binding);
     const checkModules = isContentCompleteReadingProfile(setup.instruction_profile)
       && ['results', 'interpretation', 'integration'].includes(role);
+    const checkEvidence = role === 'evidence' && supportsRevisionSubmission(setup.revision_submission_profile);
     let nativeResult = recovered?.bytes;
-    if (sourceLanguage || role === 'results' || role === 'integration' || checkModules) {
+    if (sourceLanguage || role === 'results' || role === 'integration' || checkModules || checkEvidence) {
       nativeResult ??= await readFile(ownedPath(root, task.native_path));
       const value = JSON.parse(nativeResult.toString('utf8'));
       assertSourceOnlyContent(value, sourceLanguage);
+      if (checkEvidence) {
+        assertEvidenceAbstract(value, scientificInput.sources);
+        evidenceResultInventory(value, scientificInput.sources);
+      }
       if (checkModules) {
         const upstream = await acceptedResultModuleInputs(state.data, role);
         assertResultModules(value, scientificInput.sources, { role, upstream });
+        if (role === 'results' && supportsRevisionSubmission(setup.revision_submission_profile)) {
+          const inventory = evidenceResultInventory(upstream.evidence, scientificInput.sources);
+          assertEvidenceResultCoverage(value, inventory);
+          await assertResultWorkspaceCurrent({ runRoot: root, taskID: task.task_id, actionID: entry.intent.action_id, inventory }, value);
+        }
       }
       if (role === 'results') {
         const spec=setup.results_resources, mt=spec.manifest_task;

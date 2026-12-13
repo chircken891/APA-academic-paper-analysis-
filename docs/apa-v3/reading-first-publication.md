@@ -92,16 +92,26 @@ const prepared = await prepareReadingFirstPublication({
 
 历史队列提案可凭原精确清单和两个哈希继续一致的计划。旧证据缺少发布工具绑定且重算清单变化时，保留队列位置和原批准，返回 `RF_ONE_STEP_PUBLICATION_TOOL_EVIDENCE_REQUIRED` 以及原、新哈希，供用户批准新的精确清单。工具绑定已保留但发生未批准的变化时返回 `RF_ONE_STEP_PUBLICATION_TOOLS_CHANGED`，按实际路径显示原、新绑定。
 
-队列保存在所选库的 `.runtime/apa-publication-queue/`。接口位于 `scripts/v3/reading-first-publication-queue.mjs`，命令入口为同目录的 `reading-first-publication-queue-cli.mjs`。`entries.json` 是按用户选定顺序排列的数组，每项包含 `run`、`runRoot`、`resources`，可指定 `generation`、已有的 `presentationAssetRegistrations` 和 `user_corrections`。`resources` 沿用单篇发布格式。准备返回原始清单、前序投影检查和完整 proposal 指纹，批准参数绑定该指纹。运行根可以是正式会话入口可恢复的派生运行；未支持的运行状态或缺失的真实产物仍以具体错误报告。
+队列保存在所选库的 `.runtime/apa-publication-queue/`。新会话可按一项或多项运行、阅读批次、当前库全部就绪论文准备发布。入口核对冻结绑定与已审回执，从可信候选恢复资源清单，逐篇说明缺失、多余、重复与不匹配的对象。同篇多份就绪候选会显示冲突。正常准备只需所选库和明确的发布范围。
+
+`--run` 可重复。它与 `--batch`、`--all`、`--entries` 四种选择方式互斥。沿用显式 `--entries` 时，文件是按用户选定顺序排列的数组，每项包含 `run`、`runRoot`、`resources`。可指定 `generation`，并按既有授权传入 `paperOverwrite`、`presentationAssetRegistrations` 或 `user_corrections`。`resources` 沿用单篇发布格式。准备结果列出原始清单、前序投影、准备范围、逐篇状态和完整 proposal 指纹，批准参数绑定该指纹。
 
 ```powershell
-node scripts/v3/reading-first-publication-queue-cli.mjs prepare --vault-root <vault-root> --entries <entries.json>
-node scripts/v3/reading-first-publication-queue-cli.mjs approve --vault-root <vault-root> --proposal <prepare-output.json> --proposal-sha256 <proposal-sha256> --authorization-id <authorization-id> --user-reply "全部发布"
-node scripts/v3/reading-first-publication-queue-cli.mjs drain --vault-root <vault-root>
-node scripts/v3/reading-first-publication-queue-cli.mjs status --vault-root <vault-root>
+node scripts/v3/reading-first-publication-queue-cli.mjs prepare --vault-root "<vault-root>" --run "<run-1>" --run "<run-2>"
+node scripts/v3/reading-first-publication-queue-cli.mjs prepare --vault-root "<vault-root>" --batch "<reading-batch-id>"
+node scripts/v3/reading-first-publication-queue-cli.mjs prepare --vault-root "<vault-root>" --all
+node scripts/v3/reading-first-publication-queue-cli.mjs prepare --vault-root "<vault-root>" --entries "<entries.json>"
+node scripts/v3/reading-first-publication-queue-cli.mjs status --vault-root "<vault-root>" --preparation-id "<preparation-id>"
+node scripts/v3/reading-first-publication-queue-cli.mjs approve --vault-root "<vault-root>" --proposal "<prepare-output.json>" --proposal-sha256 "<proposal-sha256>" --authorization-id "<authorization-id>" --user-reply "全部发布"
+node scripts/v3/reading-first-publication-queue-cli.mjs drain --vault-root "<vault-root>"
+node scripts/v3/reading-first-publication-queue-cli.mjs status --vault-root "<vault-root>" --run "<run-id>"
 ```
 
-`prepare` 准备精确清单，`approve` 先保存批准、等待锁后入队并消费，`drain` 用于恢复已有队列。用户已经明确要求“全部发布”时，助手在同一轮保存 prepare 的实际输出、展示摘要并绑定原话，不为相同范围追加确认。异常项目保留具体诊断；修订候选或超出允许差异后需要新的批准。
+`prepare` 准备精确清单。以返回的 `preparation_id` 查询进度。同一范围重试沿用仍可核验的准备材料，正式写入前按当前登记、目标前像、资源字节和工具指纹复核。`approve` 先保存批准，再等锁、入队和消费。用户已经明确要求“全部发布”时，发布会话在同一轮保存准备输出、展示摘要并绑定原话。未就绪或没有准确清单的成员仍列在本次请求内，已经批准的成员按固定顺序入队，后来发现的候选需要单独进入准备和批准。
+
+用户明确允许暂缓个别论文时，在 `prepare` 加 `--defer-independent`，并展示该策略和拟执行顺序。队列只可在同批跳过 `deferred` 或 `awaiting_reapproval` 成员。它按最新代次判断后续成员能否独立执行，并重新 dry-run。依赖不明、前次事务结果未知或登记异常时保留停点。未声明暂缓策略及旧批准沿原顺序执行。
+
+恢复时先查 `status`，再以 `drain` 接续已批准队列。已核验项跳过，未决事务先核对原签名和结果。某篇显示 `awaiting_reapproval` 时，以 `prepare --run` 生成该篇新清单，展示变化并取得新的明确批准，再用 `approve` 与新批准 ID 继续。原批其他成员、写入顺序和核验回执继续沿用各自记录。部分请求完成时仍显示剩余成员。重新批准某篇不改变原批范围，发布后的轻微修正继续依原请求及采用库的授权判断。
 
 **同篇已审候选覆盖原笔记**
 
@@ -232,6 +242,31 @@ node scripts/v3/bilingual.mjs publish --vault-root <vault-root> --run <run> --ru
 事务成功后，`.apa-v3/phase22/COMMITTED.json` 选择新登记代次。默认检索读取登记笔记的当前 Markdown，在内存中刷新索引，命中链接落到当前标题或块并携带内容指纹；直接编辑正文后，下一次查询即可使用。原发布索引保留历史含义。登记代次只保留当前与上一代次：事务提交并核验后，发布器在持有发布锁时删除更早的代次目录，未完成事务涉及的代次保留，共享节点合并代次的 `manifest.json`、`active.json` 及合并前代次的 `active.json` 留作补偿依据；删除文件的路径与 SHA-256 写入该事务目录的 `generation-retention.*.json`，结果字段为 `generation_retention`。默认图谱收录已登记论文唯一的 `Wiki/sources/` 原文语言入口及共享节点，排除 `Wiki/translations/` 译文；连接关系由 Obsidian 读取当前 Markdown。历史两语均在 sources 的布局保留中文入口。新增一篇论文或增补同一个知识节点时，其他已提交论文及人工修改继续保留。
 
 新文件只放入 `Wiki/`、只改 `status` 或版本字段，均不建立登记身份。未提交候选不进入默认检索和图谱。已登记正文可直接编辑，个人笔记专用区保持原有检索排除范围；原文来源身份或实际写入目标出现冲突时报告具体对象。
+
+**发布后处理轻微残留意见**
+
+发布核验与正文修正分别记账。发布准备逐篇披露 `unresolved_minor_issues`。采用发布后默认修正规则的库会在用户说“发布”或“全部发布”后继续处理这批已披露的意见。单篇从本篇核验通过后开始。批量需等本次请求中的全部成员通过，包括尚未就绪和暂缓的成员。“只发布”或“暂不修正”会将本次意见标为跳过。公开模板遵循采用库的规则和本次授权。未开启默认修正的库可用“发布。发布后直接修改正式笔记”明确授权。
+
+单篇、指定多篇、批次和全库就绪范围使用同一队列。正式事务提交、队列记账、轻微修正及 Eval 回收分别记录。按原批准范围逐篇检查，未发布成员保留在途状态，独立暂缓沿原授权执行。修正依赖未解除时先保留对应运行，修正写入或恢复完成后再次核对。共用快照沿原引用计数释放，其他运行仍在使用的文件保留。回收失败只重试回收，不重新提交论文。
+
+队列结果的 `eval_retention` 按原批准列出成员状态和计数。`legacy` 表示沿旧合同，`preview` 仅预演。成员未齐、依赖未解除或清单有冲突时整批不报回收完成。详见[回收策略及重试](reading-session.md)。
+
+发布会话按原审查回执、轮次和意见编号定位问题，核对正式笔记、原文、表格或图注明示内容后提出局部替换。程序接收这批建议并核对当前登记、唯一前像和对应双语位置。原文只允许估读、资料冲突、需要重新裁图或改画布时，记录原因和仍需的依据。共享节点只处理能关联到本篇的增补小节。YAML、隐藏状态、个人笔记、现有标题和块 ID 不在本操作的修改范围内。
+
+发布回包包含独立的 `minor_corrections`。范围已获授权且状态为 `published_pending` 时，发布会话接着完成核对、规划和应用。已有计划的中断由同一入口恢复。后续取得待处理项的新依据时，可在原范围中提交新计划。已修并核验项及初始备份继续沿用原记录。
+
+换会话时可按原批准 ID 查询状态，亦可将选择参数换成 `--run <run-id>`。一个运行出现在多个范围时，计划及执行需指定原批准 ID。
+
+```powershell
+node scripts/v3/bilingual.mjs minor-status --vault-root "<vault-root>" --authorization-id "<original-authorization-id>"
+node scripts/v3/bilingual.mjs minor-plan --vault-root "<vault-root>" --authorization-id "<original-authorization-id>" --proposals "<proposals.json>"
+node scripts/v3/bilingual.mjs minor-apply --vault-root "<vault-root>" --authorization-id "<original-authorization-id>" --plan-sha256 "<plan-sha256>"
+node scripts/v3/bilingual.mjs minor-recover --vault-root "<vault-root>" --authorization-id "<original-authorization-id>"
+```
+
+`proposals.json` 为数组。每项给出 `run`、`review_receipt_fingerprint`、`review_round`、`issue_id` 和 `disposition`。采用 `pending` 时填写 `reason` 和 `required_evidence`，有图件定位时填写 `resource_id`。采用 `correct` 或 `already_resolved` 时填写 `kind`、`conclusion`、`evidence` 和 `edits`。依据包括原登记来源的 `path`、`sha256`、`basis: "explicit"`、原意见的 `issue_location`、本次核对得到的实际 `location` 和 `quote`。转录类使用 `kind: "source_transcription"`，另给出原文明确记载的 `fact`。每条笔记位置给出 `path`、`language`、`anchor`、`before` 和 `after`。已核对且文字可保留的对应语种以相同的 `before` 和 `after` 表示。
+
+记录保存在 `Eval/apa-v3/post-publication-corrections/`。修正计划先保存预期前后指纹，写入沿用发布互斥锁，并为涉及改动的文件保存初始字节。恢复依据当前文件是否匹配计划的前像或结果，分别继续写入或补核验。出现并发编辑时保留当前正文与冲突信息。核验只读检查当前登记、相关索引、链接、标题和 Canvas 引用。原候选、审查、发布批准与核验文件继续保留原字节。状态分别统计已修并核验、原已解决、待处理和跳过。
 
 阅读内容审查、发布事务与 Obsidian 原生显示检查分别记录。没有真实原生观察时仍为 `not_run`，发布不会将其改成通过；已接受的普通限制也不会因此消失。
 

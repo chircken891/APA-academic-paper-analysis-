@@ -16,7 +16,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
 import { assertBilingualReviewCurrent } from './phase22-review.mjs';
 import { getRunControlForDispatch, createOwnedArtifactBroker } from './owned-artifact-store.mjs';
-import { assertActiveGeneration, assertIndexGeneration, assertActiveIndexContract, readCommittedGeneration, readRegisteredCommit, PHASE22_COMMIT_PATH } from './phase22-active-version.mjs';
+import { assertActiveGeneration, assertIndexGeneration, assertActiveIndexContract, readCommittedGeneration, readRegisteredCommit, PHASE22_COMMIT_PATH, inventoryStamp } from './phase22-active-version.mjs';
 import { inspectManagedNote, mergeManagedNote } from './phase22-managed-markdown.mjs';
 import { captureReadingFirstPublicationRegistration, rebuildRegisteredReadingFirstReview,
   applyReadingFirstPaperOverwrite, applyReadingFirstSourceDerivation, applyReadingFirstUserCorrections, assertReadingFirstPublicationReviewLive,
@@ -162,9 +162,6 @@ async function verifyParents(root, expected) {
       fail('P22_PUBLICATION_PARENT_CHANGED', { path: parent.path });
     }
   }
-}
-function inventoryStamp(inventory) {
-  return inventory.map(({ bytes, ...entry }) => ({ ...entry, observed_sha256: digest(bytes) }));
 }
 function planStamp(plan) {
   return hash({ ...plan, inventory: inventoryStamp(plan.inventory) });
@@ -455,6 +452,45 @@ async function releaseLock(ctx, lock) {
   await assertLock(ctx, lock);
   await ctx.operation('lock.release', LOCK, async () => { await assertLock(ctx, lock); await unlink(join(ctx.root, LOCK)); });
 }
+
+/** Serialize post-publication text maintenance with all generation writers. */
+export async function withBilingualPublicationTextLock({ vaultRoot, scopeSha256, recover = false }, callback) {
+  if (!/^sha256:[a-f0-9]{64}$/.test(scopeSha256)) fail('P22_PUBLICATION_TEXT_SCOPE_INVALID');
+  const { root } = await rootState(vaultRoot);
+  const ctx = runtime(root, 'minor-' + scopeSha256.slice(7));
+  const lock = await acquireLock(ctx, scopeSha256, { recover });
+  try {
+    return await callback(async ({ path, expectedSha256, bytes }) => {
+      if (!/^Wiki\/(sources|translations|methods|concepts)\/[^/]+\.md$/.test(path)
+        || !/^sha256:[a-f0-9]{64}$/.test(expectedSha256) || !(bytes instanceof Uint8Array)) {
+        fail('P22_PUBLICATION_TEXT_SCOPE_INVALID', { path });
+      }
+      const before = await observe(root, path);
+      if (!before.exists || before.sha256 !== expectedSha256) fail('P22_PUBLICATION_PREIMAGE_CHANGED', { path });
+      const staged = CONTROL + '/' + ctx.transactionId + '-' + digest(Buffer.from(path)).slice(7) + '.writing';
+      const observedStage = await observe(root, staged);
+      if (observedStage.exists) {
+        if (observedStage.sha256 !== digest(bytes)) fail('P22_PUBLICATION_TEXT_STAGE_CHANGED', { path });
+      } else await durableNew(ctx, staged, bytes, 'text.stage');
+      try {
+        await assertLock(ctx, lock);
+        await verifyParents(root, before.parents);
+        const current = await observe(root, path);
+        if (current.sha256 !== expectedSha256 || !sameIdentity(before.identity, current.identity)) {
+          fail('P22_PUBLICATION_PREIMAGE_CHANGED', { path });
+        }
+        await rename(join(root, staged), join(root, path));
+        const after = await observe(root, path);
+        if (after.sha256 !== digest(bytes)) fail('P22_PUBLICATION_POSTIMAGE_CHANGED', { path });
+      } finally {
+        try { await unlink(join(root, staged)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+    });
+  } finally {
+    await releaseLock(ctx, lock);
+  }
+}
+
 function event(journal, type, path = null) {
   const entry = { seq: journal.events.length, type, path, previous_hash: journal.event_head,
     data_hash: hash({ state: journal.state, inventory: journal.inventory, blocked_paths: journal.blocked_paths }) };
@@ -1033,7 +1069,7 @@ function captureMaintenanceBindings(authority, review) {
   const profile = review.reviewManifest.profile;
   const tools = profile === KNOWLEDGE_ADDITION_PROFILE ? KNOWLEDGE_ADDITION_TOOL_URLS : profile === MAP_REFRESH_PROFILE ? MAP_REFRESH_TOOL_URLS : [
     ...(profile === NOTE_RELOCATION_PROFILE ? ['./note-relocation.mjs'] : ['./knowledge-merge.mjs', './reading-first-knowledge.mjs']),
-    '../lib/obsidian-link.mjs', './phase22-publication.mjs',
+    '../lib/obsidian-link.mjs', './phase22-publication.mjs', './phase22-active-version.mjs',
   ];
   return { source_bindings: [inventory],
     tool_bindings: tools.map(path => fileBinding(fileURLToPath(new URL(path, import.meta.url)))),

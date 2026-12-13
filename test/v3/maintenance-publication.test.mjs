@@ -23,12 +23,14 @@ const script = fileURLToPath(new URL('../../scripts/v3/bilingual.mjs', import.me
 const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const publicationFolder = (root, run) => join(root, 'Eval', 'apa-v3', 'runs', run, 'publication');
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
-async function assertLinkEncoderBound(root, run) {
+async function assertMaintenanceToolsBound(root, run) {
   const pointer = await json(join(root, '.apa-v3/phase22/runs', run, 'CURRENT.json'));
   const bundle = await json(join(root, pointer.bundle.path));
-  const encoder = fileURLToPath(new URL('../../scripts/lib/obsidian-link.mjs', import.meta.url));
-  const hash = sha(await readFile(encoder));
-  assert.ok(bundle.tool_bindings.some(row => row.path === encoder && row.sha256 === hash));
+  for (const file of ['lib/obsidian-link.mjs', 'v3/phase22-active-version.mjs']) {
+    const path = fileURLToPath(new URL('../../scripts/' + file, import.meta.url));
+    const hash = sha(await readFile(path));
+    assert.ok(bundle.tool_bindings.some(row => row.path === path && row.sha256 === hash), file);
+  }
 }
 function cli(root, command, run, args, env = process.env) {
   const result = spawnSync(process.execPath, [script, command, '--vault-root', root, '--run', run, ...args], { encoding: 'utf8', env, timeout: 120_000 });
@@ -142,7 +144,7 @@ test('knowledge addition promotes only the approved method links and new shared 
   await writeFile(methodsPath, methodsBytes);
   const result = apply(root, run, candidate.inventory_sha256);
   assert.equal(result.status, 'committed', JSON.stringify(result));
-  await assertLinkEncoderBound(root, run);
+  await assertMaintenanceToolsBound(root, run);
   const committed = await readCommittedGeneration({ vaultRoot: root });
   assert.equal(committed.generation_id, run, JSON.stringify(committed.errors));
   const { reader_presentation, ...updatedPaper } = committed.generation.papers.find(row => row.paper_id === paper.paper_id);
@@ -665,7 +667,7 @@ test('a path-only maintenance plan registers through its owned relocation review
   await assert.rejects(registerBilingualPublication({ vaultRoot: root, run, plan }), { code: 'P22_PUBLICATION_CONTROL_REQUIRED' });
   const candidate = await review(root, run, 'relocate', { papers });
   assert.equal(apply(root, run, candidate.inventory_sha256).status, 'committed');
-  await assertLinkEncoderBound(root, run);
+  await assertMaintenanceToolsBound(root, run);
   const current = await readRegisteredCommit({ vaultRoot: root });
   assert.match(current.generation.papers[0].paths['zh-CN'], /^Wiki\/translations\//);
 });
@@ -701,7 +703,7 @@ test('structured merge retains registered content and permits exact compensation
   const candidate = await review(root, run, 'merge', options);
   const transaction = apply(root, run, candidate.inventory_sha256);
   assert.equal(transaction.status, 'committed', JSON.stringify(transaction));
-  await assertLinkEncoderBound(root, run);
+  await assertMaintenanceToolsBound(root, run);
   const content = await readFile(keepPath, 'utf8');
   assert.match(content, /Existing qualification must survive the merge/);
   assert.match(content, /Existing method source/);

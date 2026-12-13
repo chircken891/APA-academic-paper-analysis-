@@ -31,8 +31,9 @@ function restoreDescribedScope(binding, scope, saved, history) {
 
 function proposalSummary(prepared) {
   const { proposal_sha256 } = prepared;
-  const { files, hashes, counts } = prepared.proposal.entries[0].original.summary;
+  const { files, hashes, counts, unresolved_minor_issues = [] } = prepared.proposal.entries[0].original.summary;
   return { status: 'awaiting_approval', next_operation: 'approve', publishable: false, business_writes: 0,
+    unresolved_minor_issues,
     proposal_sha256, hashes, counts, file_count: files.length, files: files.slice(0, 8).map(({ path, kind, byte_sha256 }) => ({ path, kind, byte_sha256 })) };
 }
 
@@ -72,17 +73,20 @@ export function createPublicationBridge({ assertRoot, runFlags, runNode, reviewW
     return (await queue(binding, 'status', ['--run', binding.runId])).entry;
   }
 
-  async function bounded(binding, short, detail) {
-    if (detail === undefined) return short;
-    const value = { ...short, detail };
-    return Buffer.byteLength(JSON.stringify(value)) <= 8192 ? value : { ...short, response: await saveResponse(binding, value) };
+  async function bounded(binding, short, detail, full = short) {
+    const value = detail === undefined ? full : { ...full, detail };
+    if (short === full && Buffer.byteLength(JSON.stringify(value)) <= 8192) return value;
+    const result = { ...short, response: await saveResponse(binding, value) };
+    if (Buffer.byteLength(JSON.stringify(result)) <= 8192) return result;
+    const { unresolved_minor_issues, ...compact } = result;
+    return { ...compact, unresolved_minor_issue_count: unresolved_minor_issues?.length ?? 0 };
   }
 
-  async function describeProposal(binding, prepared) {
-    const short = proposalSummary(prepared);
-    if (short.file_count === short.files.length) return short;
+  async function describeProposal(binding, prepared, message) {
+    const short = { ...proposalSummary(prepared), ...(message ? { message } : {}) };
+    if (short.file_count === short.files.length) return bounded(binding, short);
     const { files } = prepared.proposal.entries[0].original.summary;
-    return { ...short, response: await saveResponse(binding, { ...short, files }) };
+    return bounded(binding, short, undefined, { ...short, files });
   }
 
   async function rememberReviewed(binding, host) {
@@ -107,6 +111,9 @@ export function createPublicationBridge({ assertRoot, runFlags, runNode, reviewW
     if (!same(data.proposal.entries[0].original.original_source, basis)) fail('APA_OPENCODE_PUBLICATION_CANDIDATE_CHANGED');
     const path = await controlFile(root, working(binding), 'publication-proposal', data);
     binding.publicationProposal = path;
+    if (data.proposal.entries[0].original.summary.unresolved_minor_issues?.length) {
+      binding.publicationScope.afterMessageID = lastUser(await host.getMessages(binding.sessionID)).id;
+    }
     await host.saveBinding();
     return { data, path };
   }
@@ -130,7 +137,7 @@ export function createPublicationBridge({ assertRoot, runFlags, runNode, reviewW
     const proposedAuthorization = message?.id && 'opencode-' + digest(JSON.stringify([binding.sessionID, message.id]));
     const queued = binding.runRoot && await readEntry(binding);
     const recorded = sameRun && queued?.authorization_id === intent.authorization_id && queued.proposal_sha256 === intent.proposal_sha256;
-    if (recorded && queued.status === 'published') return { ...queued, publishable: false, message: nextMessage.published };
+    if (recorded && queued.status === 'published') return bounded(binding, { ...queued, publishable: false, message: nextMessage.published });
     if (recorded && queued.status === 'awaiting_reapproval') {
       return bounded(binding, { ...queued, error: queued.error && { code: queued.error.code },
         publishable: false, next_operation: 'prepare-publication', message: nextMessage.awaiting_reapproval }, queued.error?.details);
@@ -167,8 +174,9 @@ export function createPublicationBridge({ assertRoot, runFlags, runNode, reviewW
       if (queued?.status === 'published' || queued && queued.status !== 'awaiting_reapproval') fail('APA_OPENCODE_PUBLICATION_QUEUE_ALREADY_BOUND');
       if (!saved) {
         saved = await prepare(binding, host, reviewed);
-        return { ...await describeProposal(binding, saved.data),
-          message: '展示本篇文件计数与两项哈希，随后在同一轮调用 approve 登记用户本次回复并推进队列。' };
+        return describeProposal(binding, saved.data, saved.data.proposal.entries[0].original.summary.unresolved_minor_issues?.length
+            ? '请先展示全部待修轻微错误、位置及影响，待用户回复发布后调用 approve。'
+            : '展示本篇文件计数与两项哈希，随后在同一轮调用 approve 登记用户本次回复并推进队列。');
       }
       binding.publicationApproval = { ...currentRun, message_id: message.id, user_reply: message.text,
         authorization_id: proposedAuthorization, proposal_sha256: saved.data.proposal_sha256 };
@@ -199,8 +207,8 @@ export function createPublicationBridge({ assertRoot, runFlags, runNode, reviewW
       : result.status === 'recovery_required' && result.run_id === binding.runId ? result.status
       : entry?.status ?? result.status ?? 'recovery_required';
     const error = result.error ?? entry?.error;
-    const { counts, file_count, hashes } = proposalSummary(saved.data);
-    const publication = { ...entry, status, publishable: false, counts, file_count, hashes, authorization_id, proposal_sha256,
+    const { counts, file_count, hashes, unresolved_minor_issues } = proposalSummary(saved.data);
+    const publication = { ...entry, status, publishable: false, counts, file_count, hashes, unresolved_minor_issues, authorization_id, proposal_sha256,
       ...(error ? { error: { code: error.code } } : {}),
       ...(result.run_id && result.run_id !== binding.runId ? { blocked_by_run_id: result.run_id } : {}),
       ...(wait ? { wait } : {}),
@@ -215,11 +223,11 @@ export function createPublicationBridge({ assertRoot, runFlags, runNode, reviewW
 
   async function prepareForApproval(binding, host) {
     const entry = await readEntry(binding);
-    if (entry?.status === 'published') return { ...entry, message: nextMessage.published, publishable: false };
+    if (entry?.status === 'published') return bounded(binding, { ...entry, message: nextMessage.published, publishable: false });
     if (entry && entry.status !== 'awaiting_reapproval' || binding.publicationApproval && !entry) {
-      return { ...binding.publicationApproval && { authorization_id: binding.publicationApproval.authorization_id,
+      return bounded(binding, { ...binding.publicationApproval && { authorization_id: binding.publicationApproval.authorization_id,
         proposal_sha256: binding.publicationApproval.proposal_sha256 },
-      ...entry, status: entry?.status ?? 'queued', next_operation: 'approve', message: nextMessage[entry?.status ?? 'queued'], publishable: false };
+      ...entry, status: entry?.status ?? 'queued', next_operation: 'approve', message: nextMessage[entry?.status ?? 'queued'], publishable: false });
     }
     const reviewed = await review(binding);
     const saved = !entry && await readProposal(binding, reviewed.basis);

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parserLanguage } from '../preparation-worker.mjs';
+import { parserLanguage, resolveMainLanguage } from '../preparation-worker.mjs';
 import { createPreparation } from '../preparation.mjs';
 
 const english = 'The blue group was observed for three days and the grey group for four. We compared the measurements from these two groups.';
@@ -31,6 +31,17 @@ test('解析产物的语种判定保留无法确定的结果', () => {
   assert.equal(classify('Abbildung eins zeigt zwei Gruppen.'), null);
   assert.equal(classify('目次と図表を比較しました。'), null);
 });
+test('only formal main-paper language is decisive, a bilingual header remains a clue', () => {
+  const zh = '研究比较两个组的观测值，并在相同条件下记录两组的样本数。结果显示两组的样本数有所不同。';
+  const header = parserLanguage([{type:'text',text:zh + english.repeat(2)}]);
+  assert.equal(header, null);
+  const [article, supplement] = [english, zh].map(text => parserLanguage([{type:'text',text}]));
+  assert.equal(resolveMainLanguage({language:article, firstPageHint:supplement}).sourceLanguage,'en');
+  assert.throws(() => resolveMainLanguage({language:article, frozenLanguage:'zh-CN'}), {code:'APA_BATCH_SOURCE_LANGUAGE_CONFLICT'});
+  assert.equal(resolveMainLanguage({language:null, firstPageHint:'zh-CN'}).status,'source-language-required');
+  assert.equal(resolveMainLanguage({language:null, confirmedLanguage:'zh-CN'}).sourceLanguage,'zh-CN');
+});
+
 test('准备查询、同一解析任务恢复及已登记数据交接', {skip: !process.env.APA_PREPARATION_TEST_CHECKOUT}, async t => {
   const root = await mkdtemp(join(tmpdir(), 'APA 中文 空格 '));
   const realParser = process.env.APA_REAL_MINERU_PILOT === '1';

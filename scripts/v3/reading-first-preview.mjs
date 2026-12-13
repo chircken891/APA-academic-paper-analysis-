@@ -9,7 +9,7 @@ const fail = (code, details = {}) => { throw Object.assign(new Error(code), { co
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const collisionKey = value => value.normalize('NFC').toLowerCase();
 const manifestPath = '.apa-v3/presentation.json';
-const pdfPath = value => /\.pdf$/i.test(value);
+const sourceDocumentPath = value => /\.(?:pdf|docx)$/i.test(value);
 const wikiDestination = value => value.replace(/[\[\]]/g, encodeURIComponent);
 const externalLink = value => /^(?:https?:|mailto:|doi:)/i.test(value);
 const markdownLink = /(!?)\[([^\]\n]*)\]\((<[^>\n]+>|[^)\n]+)\)/g;
@@ -70,7 +70,7 @@ function previewSourceLinks(file, dependencies, paths) {
         const target = (alias < 0 ? link : link.slice(0, alias)).trim();
         if (externalLink(target)) return original;
         const { location, relative } = linkDestination(file.path, target);
-        if (!pdfPath(location)) return original;
+        if (!sourceDocumentPath(location)) return original;
         const destination = wikiPath(location, relative);
         if (!dependencies.has(destination)) return original;
         const fragment = target.includes('#') ? target.slice(target.indexOf('#')) : '';
@@ -155,7 +155,7 @@ function boundOriginals(readOnlySources) {
       fail('RF_PREVIEW_READ_ONLY_SOURCES_INVALID', { path: source.vault_path });
     }
     assertReadingSourceUnchanged(source);
-    if (pdfPath(source.vault_path)) originals.set(source.vault_path, {
+    if (sourceDocumentPath(source.vault_path)) originals.set(source.vault_path, {
       path: source.vault_path, sha256: source.sha256, byte_length: source.byte_length,
     });
   }
@@ -174,7 +174,7 @@ async function inspectReadOnlySources(readOnlySources, manifest) {
     const { vaultRoot } = readOnlySources;
     const registry = await readCommittedReadingFirstKnowledgeRegistry({ vaultRoot });
     for (const row of historical) {
-      if (!pdfPath(localPath(row.path))) fail('RF_PREVIEW_READ_ONLY_SOURCES_INVALID', { path: row.path });
+      if (!sourceDocumentPath(localPath(row.path))) fail('RF_PREVIEW_READ_ONLY_SOURCES_INVALID', { path: row.path });
       const { bytes } = readCommittedReadingFirstRegistryResource({ vaultRoot, registry, path: row.path });
       if (bytes.length !== row.byte_length || 'sha256:' + digest(bytes) !== row.sha256) {
         fail('RF_PREVIEW_SOURCE_DEPENDENCY_CHANGED', { path: row.path });
@@ -245,7 +245,7 @@ export async function exportReadingFirstPreview({ outputRoot, identity, views, p
   function add(relative, bytes, kind) {
     localPath(relative);
     const key = collisionKey(relative);
-    if (readOnlySources && (pdfPath(relative) || bytes.subarray(0, 5).toString('ascii') === '%PDF-')) fail('RF_PREVIEW_PDF_ORIGINAL_REQUIRED', { path: relative });
+    if (readOnlySources && (sourceDocumentPath(relative) || bytes.subarray(0, 5).toString('ascii') === '%PDF-')) fail('RF_PREVIEW_PDF_ORIGINAL_REQUIRED', { path: relative });
     if ([collisionKey(manifestPath), ...paths].some(other => key === other || key.startsWith(other + '/') || other.startsWith(key + '/'))) fail('RF_PREVIEW_PATH_COLLISION', { path: relative });
     const resolved = path.resolve(root, ...relative.split('/'));
     if (!resolved.startsWith(root + path.sep)) fail('RF_PREVIEW_PATH_INVALID', { path: relative });
@@ -256,7 +256,7 @@ export async function exportReadingFirstPreview({ outputRoot, identity, views, p
   for (const asset of rendered.generated_assets ?? []) add(asset.path, Buffer.from(asset.content), asset.kind);
   for (const resource of resources) {
     if (history && (knowledgeRegistry.some(row => row.path === resource.path) || history.paper_paths.includes(resource.path))) fail('RF_PREVIEW_HISTORICAL_RESOURCE_CONFLICT', { path: resource.path });
-    if (readOnlySources && (pdfPath(resource.path) || pdfPath(resource.source_path ?? ''))) {
+    if (readOnlySources && (sourceDocumentPath(resource.path) || sourceDocumentPath(resource.source_path ?? ''))) {
       const frozen = readOnlySources.locations.find(row => row.vault_path === resource.path);
       if (!frozen || !sourceDependencies.has(resource.path) || resource.source_path !== frozen.path
         || resource.sha256 !== frozen.sha256 || resource.byte_length !== frozen.byte_length || resource.content !== undefined) {
@@ -336,7 +336,7 @@ export async function exportReadingFirstPreview({ outputRoot, identity, views, p
           if (preserveUnavailable(file, reference, destination, fragment)) continue;
           try {
             const asset = readCommittedReadingFirstRegistryResource({ vaultRoot: historicalKnowledge.vaultRoot, registry: knowledgeRegistry, path: destination });
-            if (readOnlySources && pdfPath(destination)) {
+            if (readOnlySources && sourceDocumentPath(destination)) {
               localPath(destination);
               if (path.resolve(historicalKnowledge.vaultRoot) !== path.resolve(readOnlySources.vaultRoot)) {
                 fail('RF_PREVIEW_READ_ONLY_SOURCES_INVALID', { path: destination });

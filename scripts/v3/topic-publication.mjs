@@ -6,7 +6,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
 import { inspectManagedNote, mergeManagedNote } from './phase22-managed-markdown.mjs';
-import { readCommittedGeneration, assertActiveGeneration, assertIndexGeneration, phase22GenerationPaths } from './phase22-active-version.mjs';
+import { readCommittedGeneration, assertActiveGeneration, assertIndexGeneration, phase22GenerationPaths, inventoryStamp } from './phase22-active-version.mjs';
 import { readCurrentVaultContent } from './current-vault-content.mjs';
 import { buildBilingualIndex } from './phase22-search.mjs';
 import { registeredResearchMapPaths } from './reading-first-index.mjs';
@@ -59,7 +59,6 @@ const toolBindings = (currentContentPolicy = false) => ['./writing-project.mjs',
   '../../Schema/phase22/active-index.schema.json', '../../Schema/phase22/review-manifest.schema.json', '../../Schema/phase22/publication-transaction.schema.json',
   ...(currentContentPolicy ? ['./current-vault-content.mjs'] : [])]
   .map(path => binding(fileURLToPath(new URL(path, import.meta.url))));
-const stamp = rows => rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) }));
 const isHash = value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
 const targetStamp = ({ path, kind, byte_sha256, before_sha256 }) => ({ path, kind, byte_sha256, before_sha256 });
 function readTopicRebase({ topicRebase, candidate, topic, currentGeneration, target, scientificReviewHash }) {
@@ -205,13 +204,13 @@ async function build({ options, base, preimages, restored = false }) {
   add('.apa-v3/phase22/generations/' + generation + '/manifest.json', 'manifest', jsonBytes(reviewManifest));
   output.sort((a, b) => a.path.localeCompare(b.path));
   const hashes = { scientific_review_hash: scientificReviewHash,
-    review_bundle_hash: hash({ reviewManifest, outputs: stamp(output), read_dependencies: dependencies }),
-    output_inventory_hash: hash({ generation, previous_generation: reviewManifest.previous_generation, output: stamp(output), read_dependencies: dependencies }) };
+    review_bundle_hash: hash({ reviewManifest, outputs: inventoryStamp(output), read_dependencies: dependencies }),
+    output_inventory_hash: hash({ generation, previous_generation: reviewManifest.previous_generation, output: inventoryStamp(output), read_dependencies: dependencies }) };
   const review = freeze({ ok: true, status, reviewManifest, outputInventory: output, hashes, diagnostics: [] });
   const source = {};
   const recipe = { options: clone(options),
     base: { ...(base.currentContentPolicy ? { current_content_policy: 'registered-current-1.0' } : {}) } };
-  records.set(review, { source, restored, recipe, sourceBindings, tools, stamp: hash({ reviewManifest, output: stamp(output), hashes }) });
+  records.set(review, { source, restored, recipe, sourceBindings, tools, stamp: hash({ reviewManifest, output: inventoryStamp(output), hashes }) });
   return { review, source };
 }
 
@@ -233,7 +232,7 @@ export function assertTopicPublicationReviewCurrent(review) {
   const record = records.get(review);
   if (!record) fail('P22_REVIEW_NOT_OWNED');
   assertTopicCandidatePending(record.recipe.options.candidate);
-  if (record.stamp !== hash({ reviewManifest: review.reviewManifest, output: stamp(review.outputInventory), hashes: review.hashes })) fail('P22_REVIEW_OUTPUT_INVALIDATED');
+  if (record.stamp !== hash({ reviewManifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes })) fail('P22_REVIEW_OUTPUT_INVALIDATED');
   current(record.sourceBindings); current(record.tools);
   return review;
 }

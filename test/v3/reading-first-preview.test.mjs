@@ -217,6 +217,42 @@ test('exports the fingerprint-bound editor layout and validates its numbered hea
   assert.equal(result.validation.native_obsidian, 'not_run');
 });
 
+test('exports an in-place reference to a registered supplementary file without a page', async t => {
+  const input = await fixture(t), vaultRoot = path.dirname(input.outputRoot);
+  const main = 'Clippings/paper.pdf', supplement = 'Clippings/Supplement (figures).pdf';
+  const ids = ['abstract', 'design', 'methods', 'findings', 'discussion', 'limitations', 'conclusion'];
+  input.presentation.source_pdf = main;
+  input.presentation.sources = [{ id: 'paper', path: main, kind: 'primary' }, { id: 'supplement-1', path: supplement, kind: 'supplementary' }];
+  input.presentation.layout = 'writer-modules-1.0';
+  input.presentation.modules = ids.map(id => ({ id, label: id }));
+  for (const view of input.views) {
+    view.sections = ids.map(id => ({ id, module_id: id, heading: id + ' explanation', paragraphs: ['A complete explanation.'] }));
+    view.sections[3].paragraphs.push('[Main page](apa-source:paper#page=2) and [Fig. S22A](apa-source:supplement-1).');
+    view.placements = { visuals: [{ id: 'figure', section_id: 'findings' }], knowledge: [{ id: 'rate', section_id: 'methods' }] };
+  }
+  await mkdir(path.join(vaultRoot, 'Clippings'));
+  const locations = [];
+  for (const vaultPath of [main, supplement]) {
+    const absolute = path.join(vaultRoot, vaultPath), bytes = Buffer.from('%PDF synthetic ' + vaultPath);
+    await writeFile(absolute, bytes);
+    const { dev, ino, mtimeNs } = await stat(absolute, { bigint: true });
+    const sha256 = 'sha256:' + digest(bytes), byte_length = bytes.length;
+    locations.push({ path: absolute, vault_path: vaultPath, sha256, byte_length,
+      file_identity: { dev: String(dev), ino: String(ino), mtime_ns: String(mtimeNs) } });
+  }
+  input.resources.shift();
+  input.readOnlySources = { vaultRoot, locations };
+  const result = await exportReadingFirstPreview(input);
+  assert.ok(result.files.every(file => !file.endsWith('.pdf')));
+  assert.deepEqual(result.manifest.source_dependencies.map(row => row.path), [main, supplement]);
+  for (const note of result.notes) {
+    const stored = await readFile(path.join(input.outputRoot, note.path), 'utf8');
+    assert.ok(stored.includes('[[' + main + '#page=2|Main page]]'));
+    assert.ok(stored.includes('[[' + supplement + '|Fig. S22A]]'));
+  }
+  assert.equal((await inspectReadingFirstCandidate(result)).status, 'passed');
+});
+
 test('candidate inspection reports changed, missing and additional files independently of links',async t=>{
   const input=await fixture(t), output=await exportReadingFirstPreview(input);
   assert.equal((await inspectReadingFirstCandidate(output)).status,'passed');

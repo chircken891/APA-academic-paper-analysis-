@@ -94,16 +94,31 @@ export async function frozenPayload(descriptor) {
   const bytes = await readFile(instruction);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   if (reference.byte_length !== bytes.length || reference.sha256?.replace(/^sha256:/, '') !== sha256) throw roleError('APA_ROLE_INSTRUCTION_CHANGED');
-  if (descriptor.payload) return { instruction, payload: descriptor.payload };
+  if (descriptor.payload) return { instruction, payload: await restoreValidationInputs(descriptor.runRoot,descriptor.payload) };
   const chunks = bytes.toString('utf8').trimEnd().split(/\r?\n\r?\n/);
   // The two maintained builders serialize the assignment in one JSON block. The scientific
   // builder follows it with an owned-output instruction. Prose and unrecognized keys grant no access.
   const data = chunks.at(-1)?.startsWith('Write only the assigned complete JSON to: ') ? chunks.at(-2) : chunks.at(-1);
-  try {
-    const payload = JSON.parse(data);
-    if (!payload || Array.isArray(payload) || typeof payload !== 'object') throw new Error();
-    return { instruction, payload };
-  } catch { throw roleError('APA_ROLE_ASSIGNMENT_INVALID'); }
+  let payload;
+  try { payload = JSON.parse(data); } catch { throw roleError('APA_ROLE_ASSIGNMENT_INVALID'); }
+  if (!payload || Array.isArray(payload) || typeof payload !== 'object') throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+  return { instruction, payload: await restoreValidationInputs(descriptor.runRoot,payload) };
+}
+
+export async function readFrozenRoleJson(runRoot,ref,code) {
+  const path = frozenPath(runRoot,ref);
+  if (!within(runRoot,path) || !await plainFile(path)) throw roleError(code);
+  const bytes = await readFile(path);
+  if (bytes.length!==ref.byte_length || 'sha256:'+createHash('sha256').update(bytes).digest('hex')!==ref.sha256) throw roleError(code);
+  return JSON.parse(bytes);
+}
+
+async function restoreValidationInputs(runRoot,payload) {
+  const ref = payload.editor_validation_input;
+  if (!ref) return payload;
+  const {views,prior_editor,...extra} = await readFrozenRoleJson(runRoot,ref,'APA_ROLE_EDITOR_BASELINE_CHANGED');
+  if (!Array.isArray(views) || Object.keys(extra).length) throw roleError('APA_ROLE_EDITOR_BASELINE_INVALID');
+  return {...payload,views,...(prior_editor === undefined ? {} : {prior_editor})};
 }
 
 function sourceGrant(source, root, page) {
@@ -113,7 +128,7 @@ function sourceGrant(source, root, page) {
 }
 
 function scopedPdfPages(references, registered, root) {
-  if (!Array.isArray(references) || !references.length || !Array.isArray(registered)) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+  if (!Array.isArray(references) || !Array.isArray(registered)) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
   const grants = new Map();
   for (const reference of references) {
     const { source_id: id, locator } = reference ?? {};
@@ -137,6 +152,11 @@ export async function deriveRoleScope(directory, descriptor) {
   const { runRoot, codeRoot, parseRoot, candidateRoot, assignment, action } = descriptor;
   if (!assignment || !runRoot || !action?.action_id) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
   const { instruction, payload } = await frozenPayload(descriptor);
+  const revisionProfile = payload.revision_submission_profile;
+  if (revisionProfile !== undefined && !['reading-revision-1.1', 'reading-revision-1.2'].includes(revisionProfile)) {
+    throw roleError('APA_ROLE_REVISION_PROFILE_UNSUPPORTED');
+  }
+  const stagedRevision = revisionProfile === 'reading-revision-1.2';
   const out = frozenPath(runRoot, assignment.native_path);
   if (!within(runRoot, out) || !samePath(out, frozenPath(runRoot, descriptor.request.packet?.host_action_scope?.output_path))) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
   const role = assignment.role;
@@ -149,6 +169,14 @@ export async function deriveRoleScope(directory, descriptor) {
   for (const row of payload.view_receipts ?? []) add(row);
   for (const row of payload.support_note_files ?? []) add(row);
 
+  if (role === 'independent-verifier') {
+    for (const row of [...(payload.presentation?.notes ?? []), ...(payload.presentation?.generated_assets ?? [])]) {
+      if (!row.content_ref) continue;
+      const path = frozenPath(runRoot, row.content_ref);
+      if (!within(runRoot, path)) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+      add(path);
+    }
+  }
   const enrichment = Boolean(assignment.source_root);
   const sourceSources = enrichment ? payload.original_sources ?? [] : payload.sources ?? descriptor.sources ?? [];
   const repairPage = payload.original_page_chart_repair?.visual?.locator?.page;
@@ -220,7 +248,8 @@ export async function deriveRoleScope(directory, descriptor) {
   }
 
   const results = payload.results_resources;
-  const resourceReference = results?.resource_manifest ?? descriptor.resultsManifest;
+  const scopedReview = stagedRevision && role === 'independent-verifier' && payload.review_scope === 'local';
+  const resourceReference = scopedReview ? undefined : results?.resource_manifest ?? descriptor.resultsManifest;
   let integrationManifest = null;
   const registeredResults = resolve(runRoot, 'resources', 'results');
   const addImages = catalogue => {
@@ -327,20 +356,61 @@ export async function deriveRoleScope(directory, descriptor) {
   const python = frozenPath(directory, results?.python ?? descriptor.python);
   const writerRevision = ['english-writer', 'chinese-writer'].includes(role)
     && payload.writer_repair_scope?.profile === 'reading-writer-repair-1.0';
+  const catalog = ['english-writer', 'chinese-writer'].includes(role) && !payload.writer_repair_scope
+    && (!revisionProfile || stagedRevision) && payload.handoff?.presentation;
+  const checkedOutput = stagedRevision && !translationFinalization && !reviewScope && !editorRepair;
+  const draftPath = checkedOutput ? out.slice(0, -'.json'.length) + '.draft.json' : undefined;
+  if (checkedOutput) {
+    writes.splice(writes.indexOf(out), 1, draftPath);
+    reads.push(draftPath);
+  }
+  const boundedWriter = Boolean(stagedRevision && writerRevision);
+  if (boundedWriter) {
+    const previousView = frozenPath(runRoot, payload.writer_repair_scope.prior_view_receipt);
+    for (let index = reads.length - 1; index >= 0; index--) {
+      if (samePath(reads[index], instruction) || samePath(reads[index], previousView)
+        || samePath(reads[index],draftPath) || samePath(reads[index],out)) reads.splice(index, 1);
+    }
+  }
+  const reviewReadTargets = stagedRevision ? payload.review_read_targets ?? [] : [];
+  const translationContext = stagedRevision && role === 'translation' && payload.translation_context_ref
+    ? await readFrozenRoleJson(runRoot,payload.translation_context_ref,'APA_ROLE_TRANSLATION_CONTEXT_CHANGED') : undefined;
+  for (const { content_ref: ref } of reviewReadTargets) {
+    const path = frozenPath(runRoot, ref);
+    if (!within(runRoot, path)) throw roleError('APA_ROLE_ASSIGNMENT_INVALID');
+    for (let index = reads.length - 1; index >= 0; index--) {
+      if (samePath(reads[index], path)) reads.splice(index, 1);
+    }
+  }
   return {
     actionID: action.original_action_id ?? action.action_id, instruction, role, runRoot, codeRoot, nodePath: descriptor.nodePath,
     task: assignment, nativePath: reviewScope || editorRepair ? writes[0] : out, reviewScope: Boolean(reviewScope), referenceDocuments,
     reads, writes, readTrees, writeTrees, sources, python, resultRoot,
+    revisionProfile, boundedWriter, draftPath, reviewReadTargets,
+    repairRequirements: stagedRevision ? payload.repair_requirements ?? translationContext?.repair_requirements ?? [] : [],
+    instructionRef: descriptor.request.instruction_file ?? descriptor.request.packet.backend.configuration.instruction_file,
+    ...(catalog?.layout === 'writer-modules-1.0' ? { writerLayout: {
+      sections: (catalog.sections ?? []).map(({ id, module_id }) => ({ id, module_id })),
+      modules: (catalog.modules ?? []).map(row => row.id),
+      visuals: (catalog.visuals ?? []).map(row => row.id),
+      knowledge_content: catalog.knowledge_layout === 'shared-bilingual-1.0' ? (catalog.knowledge ?? []).map(row => row.id) : [],
+    } } : {}),
+    ...(role === 'results' && !enrichment && Array.isArray(payload.result_module_inventory) ? {
+      resultModules: { inventory: payload.result_module_inventory, sources: results.sources },
+    } : {}),
+    ...(revisionProfile && ['english-writer', 'chinese-writer', 'reading-editor', 'translation'].includes(role)
+      && (!stagedRevision || writerRevision || role === 'reading-editor' || role === 'translation' && translationInput?.reuse_fingerprint)
+      ? { revisionInstruction: descriptor.request.instruction_file ?? descriptor.request.packet.backend.configuration.instruction_file } : {}),
     ...(editorRepair ? { editorRepair } : {}),
     ...(writerRevision ? { writerRevision: descriptor.request.instruction_file ?? descriptor.request.packet.backend.configuration.instruction_file } : {}),
     ...(role === 'translation' ? { translationFinalization, translationInput } : {}),
     ...(translationRepair?.rejection.code === translationKnowledgeCode ? { translationLinkRepair: translationRepair } : {}),
     ...(translationRepair?.rejection.code === translationEnrichmentCode ? { translationEnrichmentRepair: translationRepair } : {}),
-    ...(role === 'integration' ? { integrationManifest } : {}),
+    ...(role === 'integration' ? { integrationManifest, mapLanguage: payload.source_language ?? null } : {}),
     ...(resultRoot ? { resultManifest: {
       native: frozenPath(runRoot, results.native_manifest_path), owned: frozenPath(runRoot, results.owned_manifest_path),
       figuresDir: results.figures_dir,
-    } } : {}),
+    }, resultSources: results.sources } : {}),
   };
 }
 

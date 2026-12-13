@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { encodeObsidianLinkComponent as headingAnchor } from '../lib/obsidian-link.mjs';
-import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit } from './phase22-active-version.mjs';
+import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit, inventoryStamp } from './phase22-active-version.mjs';
 import { createPhase22ContractValidator } from './phase22-contract-loader.mjs';
 import { inspectManagedNote } from './phase22-managed-markdown.mjs';
 import { buildBilingualIndex } from './phase22-search.mjs';
@@ -29,7 +29,6 @@ const json = value => Buffer.from(JSON.stringify(value) + '\n');
 const fail = (code, details = {}) => { throw Object.assign(new Error(code), { code, details }); };
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(value);
 const toolHashes = () => Object.fromEntries(MAP_REFRESH_TOOL_URLS.map(path => [new URL(path).pathname.split('/').at(-1), sha(readFileSync(new URL(path)))]));
-const inventoryStamp = rows => rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) }));
 const stamp = review => hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes });
 const reference = (path, bytes) => ({ path, byte_sha256: sha(bytes), byte_length: bytes.length });
 // Previously generated notes can still contain over-encoded heading anchors.

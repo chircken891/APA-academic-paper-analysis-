@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateReadingFirstEditor, readingFirstViewsFingerprint } from '../../scripts/v3/reading-first-editor.mjs';
+import { validateReadingFirstEditor, readingFirstViewsFingerprint, readingEditorRevisionImpact } from '../../scripts/v3/reading-first-editor.mjs';
 import * as editorApi from '../../scripts/v3/reading-first-editor.mjs';
 import { assertEditorRepairScope } from '../../scripts/v3/reading-first-repair-scope.mjs';
 const views=['en','zh-CN'].map(language=>({language,sections:[{id:'abstract',module_id:'abstract',paragraphs:['Original abstract.']},{id:'design',module_id:'design',paragraphs:['The design supports the main finding.']}]}));
@@ -10,6 +10,21 @@ test('reading editor binds accepted bilingual views and preserves prose via meta
   const value=editor(); assert.equal(validate(value),value);
   assert.equal(readingFirstViewsFingerprint([...views].reverse()),value.views_fingerprint);
   assert.throws(()=>validate({...value,views_fingerprint:'stale'}),/FINGERPRINT_INVALID/);
+});
+test('1.2 finds semantic Editor dependencies when every prior anchor still resolves',()=>{
+  const before = structuredClone(views);
+  before[0].sections[1].heading='Study design';
+  before[0].sections[1].paragraphs=['The design supports the main finding in 8 participants.'];
+  const after = structuredClone(before);
+  after[0].sections[1].paragraphs[0]='The design supports the main finding in 18 participants.';
+  const prior=editor();
+  assert.deepEqual(editorApi.changedEditorAnchors(prior,before,after),[]);
+  const impact = readingEditorRevisionImpact(prior,before,after,{});
+  assert.deepEqual(impact.changed_objects.map(row=>[row.language,row.section_id]),[['en','design']]);
+  const [change] = impact.changed_objects;
+  assert.match(change.before.paragraphs[0].text,/8 participants/);
+  assert.match(change.after.paragraphs[0].text,/18 participants/);
+  assert.deepEqual(change.editor_fields,[['languages','en','overview',0],['languages','en','sections',0],['languages','en','methods',0]]);
 });
 test('reading editor rejects invented emphasis, changed abstract and unresolved method references',()=>{
   const changed=editor();changed.languages.en.sections[0].emphasis[0].text='invented';assert.throws(()=>validate(changed),/EMPHASIS_INVALID/);
@@ -395,4 +410,19 @@ test('Editor retry diagnostics collect argument length violations and retain a l
   ];
   assert.deepEqual(editorApi.inspectReadingFirstEditorDiagnostics(options), expected);
   assert.throws(() => validateReadingFirstEditor(options), expected[0]);
+});
+
+test('Editor collects every stale anchor for the bilingual draft while formal validation stays strict', () => {
+  const value = editor();
+  const section = value.languages.en.sections[0];
+  section.emphasis.push({paragraph_index:0,text:'unmatched emphasis'});
+  section.subheadings.push({before_paragraph:900,heading:'Missing paragraph'});
+  const chi = value.languages['zh-CN'].sections[0];
+  chi.emphasis.push({paragraph_index:900,text:'失效加粗'});
+  const options = {editor:value,views,presentation:{knowledge:[{id:'method'}]}};
+  const diagnostics = editorApi.inspectReadingFirstEditorDiagnostics(options);
+  assert.deepEqual(diagnostics.map(row=>row.code),['READING_FIRST_EDITOR_EMPHASIS_INVALID',
+    'READING_FIRST_EDITOR_SUBHEADING_INVALID','READING_FIRST_EDITOR_EMPHASIS_INVALID']);
+  assert.ok(diagnostics.every(row=>row.details?.field.startsWith('languages.')));
+  assert.throws(()=>validateReadingFirstEditor(options),{code:'READING_FIRST_EDITOR_EMPHASIS_INVALID'});
 });

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkStructuredClaims, checkIdeas, checkDraft, synthesisPrompt, moduleNumber, validateSynthesisOutput, compactKnowledge, ideaCoverage, prepareSynthesisMaterials } from '../../scripts/v3/library-synthesis.mjs';
 import { synthesisMapFromSnapshot } from '../../scripts/v3/library-map.mjs';
+import { appendFileSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readingFirstIndexFixture } from './helpers/reading-first-index-fixtures.mjs';
@@ -34,6 +35,7 @@ test('synthesis uses one observed generation and later requests read fresh notes
   const next = await readingFirstIndexFixture(t, { vaultRoot, suffix: 'b' });
   await next.save(await next.build());
   await assert.rejects(synthesisMapFromSnapshot(editedSnapshot, options), { code: 'P22_GENERATION_CHANGED' });
+  await assert.rejects(validateSynthesisOutput({ ...options, generationId: afterEdit.generation_id, materials: afterEdit, output: {} }), { code: 'P24_GENERATION_CHANGED' });
   const fresh = await prepareSynthesisMaterials(options);
   assert.equal(fresh.inventory.generation_id, next.generation.generation_id);
   assert.equal(fresh.knowledge.generation_id, next.generation.generation_id);
@@ -176,6 +178,17 @@ test('WQ-28 draft and review preparation carry section rules and supplied result
   const review = await prepareLibraryQuery({ ...inputs, mode: 'review', draftText: 'Original paragraph.' });
   assert.equal(review.task.evidence.materials.draft_text, 'Original paragraph.');
   assert.match(review.task.prompt, /不改原文/);
+
+  const options = { ...inputs, mode: 'draft', section: 'related-work' };
+  await assert.rejects(prepareSynthesisMaterials({ ...options, projectId: 'unknown' }), { code: 'WQ_PROJECT_CONTEXT_AMBIGUOUS' });
+  await assert.rejects(prepareSynthesisMaterials({ ...options, projectId: 'unknown', writingContext: undefined }), { code: 'WQ_PROJECT_NOT_REGISTERED' });
+  // The context is consumed after the initial observation and before citation validation.
+  const edited = { ...writingContext, get projectData() {
+    appendFileSync(join(fixture.vaultRoot, path), '\nHuman edit during preparation.\n');
+    return writingContext.projectData;
+  } };
+  await assert.rejects(prepareSynthesisMaterials({ ...options, writingContext: edited }), { code: 'P23_CURRENT_CHANGED' });
+  await assert.rejects(prepareSynthesisMaterials(options), { code: 'WQ_PROJECT_CITATION_INVALID' });
 });
 
 test('knowledge prompt projection stays bounded and exposes recovery for omitted rows', () => {

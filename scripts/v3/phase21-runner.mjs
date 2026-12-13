@@ -10,13 +10,12 @@ import { getRunControlForDispatch } from './owned-artifact-store.mjs';
 import { recordEvidenceCase, validateEvaluationApprovalPacket } from './phase21-evaluation-driver.mjs';
 import { assertReadingSourceOutputPath, assertReadingSourceUnchanged } from './reading-source-policy.mjs';
 import { parseOpenCodeGoResponse } from './opencode-go-executor.mjs';
-import { DEFAULT_APA_REASONING_EFFORT, APA_VERIFIER_ROLES, resolveApaRoleModel, validateApaRoleModelPolicy, hostDispatchArgumentsMatch, validHostDispatch, extractHostTaskHandle, OPENCODE_GO_ACTION, OPENCODE_GO_BACKEND, OPENCODE_GO_ENDPOINT, OPENCODE_GO_EXECUTION_VERSION, validExternalApiBudget, openCodeGoRoleCapability, validHostApiAuthorization } from '../apa-model-policy.mjs';
+import { DEFAULT_APA_REASONING_EFFORT, APA_SCIENCE_ROLES, APA_VERIFIER_ROLES, resolveApaRoleModel, validateApaRoleModelPolicy, hostDispatchArgumentsMatch, validHostDispatch, extractHostTaskHandle, OPENCODE_GO_ACTION, OPENCODE_GO_BACKEND, OPENCODE_GO_ENDPOINT, OPENCODE_GO_EXECUTION_VERSION, validExternalApiBudget, openCodeGoRoleCapability, validHostApiAuthorization } from '../apa-model-policy.mjs';
 import { observeHostRoleModel } from '../lib/apa-host-role-model.mjs';
 import { hostApiPathsCovered } from '../lib/reading-preflight.mjs';
 import { validateHostReceiptEvidence } from './reading-host-evidence.mjs';
 
-const READING_FIRST_ROLE_ORDER = ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'integration'];
-const READING_FIRST_HOST_ROLES = [...READING_FIRST_ROLE_ORDER, 'comparison', 'ledger', 'english-writer', 'chinese-writer', 'translation', 'reading-editor', 'independent-verifier'];
+const READING_FIRST_HOST_ROLES = [...APA_SCIENCE_ROLES, 'comparison', 'ledger', 'english-writer', 'chinese-writer', 'translation', 'reading-editor', 'independent-verifier'];
 export const INSTRUCTION_PATH_DISPATCH_PROFILE = 'instruction-path-1.0';
 const ROLE_ORDER = ['source-check', 'evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'comparison', 'integration', 'ledger'];
 const SHA256 = /^sha256:[0-9a-f]{64}$/;
@@ -594,7 +593,7 @@ function parseHostJson(raw) {
 /** Drives a declared finite sequence through Plan 04 controls, never a duplicate scheduler. */
 export async function runFiniteRoleSequence({ run, dispatchContext, artifactStore, actions, approvedBudget, retryPolicy, dependencies = {} } = {}) {
   const binding = getRunControlForDispatch({dispatchContext,runId:run?.run_id})?.reading_first_binding;
-  const roleOrder = binding?.profile === 'reading-first-1.0' ? READING_FIRST_ROLE_ORDER : ROLE_ORDER;
+  const roleOrder = binding?.profile === 'reading-first-1.0' ? APA_SCIENCE_ROLES : ROLE_ORDER;
   if (run?.workflow_profile === 'reading-first-1.0' && !binding) fail('READING_FIRST_CONTROL_REQUIRED');
   if (!Array.isArray(actions) || actions.length !== roleOrder.length) fail('DECLARED_ROLE_ACTIONS_REQUIRED');
   const advance = dependencies.advanceRun ?? controlledAdvanceRun;

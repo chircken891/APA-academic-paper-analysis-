@@ -206,6 +206,10 @@ async function run() {
 
 export async function retryReadingSessionCleanup(execution, event) {
   const { terminal } = execution;
+  if (terminal.status === 'published' && event.kind === 'retry-eval-retention') {
+    const { advanceEvalRetention } = await import('./reading-eval-retention.mjs');
+    return { terminal, eval_retention: await advanceEvalRetention({ vaultRoot: execution.repoRoot, run: execution.runId }) };
+  }
   const status = event.kind === 'terminate' ? 'terminated' : event.kind === 'close-with-limits' ? 'completed_with_limits' : null;
   if (status !== terminal.status || event.authorization_id !== terminal.authorization_id || event.user_reply !== terminal.user_reply) fail('READING_SESSION_TERMINATED');
   const { cleanupReadingRuntimeRun } = await import('./reading-runtime-cleanup.mjs');

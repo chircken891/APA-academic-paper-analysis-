@@ -38,6 +38,107 @@ test("明确阅读请求识别带盘符、中文、空格和引号的本地路�
   assert.equal(readingIntent({ text: "这里讨论 APA 阅读方法", skills: [{ id: skillName }] }).selected, true)
 })
 
+test("带标签的多篇输入保留先行附件、DOCX 和跨篇共享归属", () => {
+  const shared = String.raw`D:\Clippings\supp.docx`
+  const input = `用 APA 阅读
+第一篇
+补充材料：“${shared}”
+主文：“${source}”
+第二篇
+主文：“${secondSource}”
+补充材料：“${shared}”、“${shared}”`
+  assert.deepEqual(readingIntent({text: input}).papers, [
+    {pdf: source, supplements: [shared]}, {pdf: secondSource, supplements: [shared]},
+  ])
+})
+
+test("未分组的原始路径须先看首页，跨重载后仅接受与首页一致的归属", async t => {
+  const h = await hostFixture(t)
+  const id = "ses_inspect_sources"
+  const text = `用 APA 阅读 "${source}" "${secondSource}"`
+  h.addSession(id)
+  await h.prompt(id, "first", {text})
+  h.histories.set(id, [{type: "user", id: "first", text}])
+  const step = async args => JSON.parse((await h.toolDefinitions.get("apa_step").execute(args, {sessionID: id})).content)
+  const status = async () => JSON.parse((await h.toolDefinitions.get("apa_status").execute({}, {sessionID: id})).content)
+  assert.equal((await status()).next_operation, "inspect-sources")
+  assert.equal((await step({operation: "batch-prepare"})).status, "inspect-sources")
+  const [key] = h.storage.keys()
+  const current = h.storage.get(key)
+  assert.equal(current.batchId, undefined)
+  const identity = "Research on urban air quality"
+  h.storage.set(key, {...current, sourcePreviews: {
+    1: {path: source, header: "Supplementary Information " + identity, sha256: "a"},
+    2: {path: secondSource, header: "Article " + identity, sha256: "b"},
+  }})
+  await h.restart()
+  const groups = source_groups => step({operation: "group-sources", source_groups})
+  assert.equal((await groups([{main: 1, supplements: [2], identity}])).status, "await-source-grouping")
+  assert.equal((await groups([{main: 2, supplements: [1], identity}])).next_operation, "prepare")
+  assert.equal((await status()).paper_count, 1)
+  assert.deepEqual(h.storage.get(key).sourcePaths, [secondSource, source])
+  assert.equal(h.storage.get(key).sourcePreviews, undefined)
+})
+
+test("已送达的多组澄清保留原批次并登记新归属", async t => {
+  const h = await hostFixture(t)
+  const id = "ses_regroup"
+  const shared = String.raw`D:\Clippings\shared.pdf`
+  const initial = `用 APA 阅读 "${source}" "${secondSource}" "${shared}"`
+  h.addSession(id)
+  await h.prompt(id, "first", {text: initial})
+  h.histories.set(id, [{type: "user", id: "first", text: initial}])
+  const status = () => h.toolDefinitions.get("apa_status").execute({}, {sessionID: id})
+  await status()
+  const [key] = h.storage.keys()
+  h.storage.set(key, {...h.storage.get(key), batchId: "old", runId: "old", batchPrepared: true})
+  const text = `第一篇主文 "${source}"；第二篇补充材料 "${shared}"，主文 "${secondSource}"`
+  h.histories.get(id).push({type: "assistant", id: "guess", text})
+  await status()
+  assert.equal(h.storage.get(key).regroupRequest, undefined)
+  h.histories.get(id).push({type: "user", id: "accepted", text})
+  await status()
+  assert.deepEqual(h.storage.get(key).regroupRequest, {messageID: "accepted", papers: [
+    {pdf: source, supplements: []}, {pdf: secondSource, supplements: [shared]},
+  ]})
+  assert.equal(h.storage.get(key).batchId, "old")
+})
+
+test("原会话重载后按用户确认的文件名前缀将补充材料归入主文", async (t) => {
+  const h = await hostFixture(t)
+  const sessionID = "ses_supplement"
+  h.addSession(sessionID)
+  const supplement = String.raw`D:\Clippings\S-Li_1.pdf`
+  const main = String.raw`D:\Clippings\Li.pdf`
+  const text = `用 APA 阅读 "${supplement}" "${main}"`
+  const activation = { type: "user", id: "activate", text }
+  const clarification = { type: "user", id: "clarify", text: "同一篇，S-是补充材料" }
+  await h.prompt(sessionID, activation.id, { text })
+  const status = () => h.toolDefinitions.get("apa_status").execute({}, { sessionID })
+  const binding = () => [...h.storage.values()][0]
+  h.histories.set(sessionID, [activation, { ...clarification, type: "assistant" }])
+  await status()
+  assert.equal(binding().sourceMode, undefined)
+  const [key] = h.storage.keys()
+  const original = binding()
+  await h.restart()
+  h.histories.set(sessionID, [activation, clarification])
+  await status()
+  assert.equal(binding().sourceMode, "supplements")
+  assert.deepEqual(binding().sourcePaths, [main, supplement])
+  assert.equal(binding().admittedMessages?.length ?? 0, 0)
+
+  h.storage.set(key, { ...original, runId: "old-batch", batchId: "old-batch", batchPrepared: true })
+  await status()
+  assert.deepEqual(binding().sourcePaths, [supplement, main])
+  assert.deepEqual(binding().supplementGrouping, { sourcePaths: [main, supplement], messageID: clarification.id })
+  assert.equal(binding().runId, "old-batch")
+
+  h.storage.set(key, { ...original, sourcePaths: [...original.sourcePaths, secondSource] })
+  await status()
+  assert.equal(binding().sourceMode, undefined)
+})
+
 test("继续必须属于当前暂停、实际入列且在提醒序号之后", () => {
   const sessionID = "ses_selected"
   const current = { run_id: "run_a", pause_id: "pause_a", boundary_id: "after_review", host_session_id: sessionID }
@@ -73,6 +174,30 @@ test("普通会话保留工具，已绑定会话过滤工具并保留原有拒�
   await host.context.evaluate(deny)
   assert.deepEqual(deny, { sessionID: "ses_selected", action: "apa_status", effect: "deny", message: "configured" })
   assert.equal(host.toolDefinitions.get("apa_status").options.codemode, false)
+})
+
+test("工具执行入口拒绝额外顶层字段、缺参、额外嵌套字段及错误类型", async t => {
+  const host = await hostFixture(t)
+  host.addSession("ses_shape")
+  await host.prompt("ses_shape","msg_activate",{text:intent,skills:[{id:skillName}]})
+  const call = async (name,args) => JSON.parse((await host.toolDefinitions.get(name).execute(args,{sessionID:"ses_shape"})).content)
+  const role = args => call("apa_reading_role",args)
+  const input = await role({operation:"describe-assignment",unknown:true})
+  assert.equal(input.code,"APA_TOOL_INPUT_INVALID")
+  assert.equal(input.field,"input.unknown")
+  assert.deepEqual(input.example,{operation:"describe-assignment"})
+  const missing = await role({operation:"read-page",source:"main",dpi:144})
+  assert.equal(missing.field,"input.page")
+  assert.equal(missing.actual_type,"missing")
+  const region = {id:"panel",path:"panel.png",page:1,bbox:[0,0,100,100],filename:"extra.png"}
+  const nested = await role({operation:"render-regions",source:"main",regions:[region]})
+  assert.equal(nested.field,"input.regions[0].filename")
+  assert.ok(nested.allowed.includes("path"))
+  const type = await role({operation:"read-page",source:"main",page:"1"})
+  assert.equal(type.field,"input.page")
+  assert.equal(type.actual_type,"string")
+  assert.equal((await call("apa_step",{operation:"next",unknown:true})).field,"input.unknown")
+  await assert.rejects(call("apa_step",{operation:"authorize-continuation",total_limit:10}),/APA_OPENCODE_CONTINUATION_ARGUMENTS_INVALID/u)
 })
 
 test("状态区分只读预检、实际阻塞和仍待核对的角色回执", async (t) => {

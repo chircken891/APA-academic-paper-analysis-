@@ -91,3 +91,63 @@ export function applyScopedPresentationText(presentation, updates, language) {
     localized[language] = current.slice(0, start) + after + current.slice(start + before.length);
   }
 }
+
+// References retain the reason a field was selected. Section and figure placements can be shared
+// by multiple panels; a reference does not grant a replacement or resolve a scientific issue.
+export function resultCorrectionReferences({ presentation, modules = [], views = [], editor, scope, gaps = [], resolutions = [], panelKeys, language }) {
+  if (!presentation || !scope?.length) return [];
+  const result = [];
+  for (const row of scope) {
+    const answer = resolutions.find(item => item.gap_id === row.gap_id);
+    if (answer?.status !== 'recovered') continue;
+    const sectionIds = new Set(answer.target_sections ?? gaps.find(gap => gap.id === row.gap_id)?.target_sections ?? []);
+    for (const { visual_id, panel } of row.chart_panels ?? []) {
+      const visual = presentation.visuals?.find(item => item.id === visual_id);
+      if (!visual) continue;
+      const fields = [], add = (owner, address, relation) => fields.push({ owner, address, relation });
+      const charts = (visual.chart_types ?? []).map((chart, index) => ({ chart, index }))
+        .filter(({ chart }) => panelKeys(chart.panel).includes(panel));
+      const knowledge = new Set(charts.map(({ chart }) => chart.knowledge_id));
+      for (const { chart, index } of charts) {
+        for (const field of ['label', 'panel_label']) if (chart[field]) add('results', ['visuals', visual_id, 'chart_types', index, field], 'registered_panel');
+      }
+      for (const field of ['caption', 'reading_note']) if (visual[field]) add('results', ['visuals', visual_id, field], 'registered_figure');
+      const number = (visual.label?.[language] ?? visual.id).match(/(?:fig(?:ure)?\.?\s*|图\s*)(S?\d+)/iu)?.[1];
+      const marker = number && /^[a-z]$/iu.test(panel ?? '') && new RegExp('(?:fig(?:ure)?\\.?\\s*|图\\s*)' + number + '\\s*\\(?'+ panel +'\\)?(?![a-z0-9])', 'iu');
+      for (const view of views) {
+        const owner = view.language === language ? 'writer' : 'translation';
+        for (const section of view.sections ?? []) {
+          for (const [index, paragraph] of (section.paragraphs ?? []).entries()) {
+            if (marker && marker.test(paragraph)) add(owner, [view.language, 'sections', section.id, 'paragraphs', index], 'explicit_panel_mention');
+          }
+          if (sectionIds.has(section.id)) add(owner, [view.language, 'sections', section.id], 'resolution_target_section');
+        }
+        for (const placement of view.placements?.visuals ?? []) {
+          if (placement.id === visual_id) add(owner, [view.language, 'placements', 'visuals', visual_id, placement.section_id], 'figure_placement');
+        }
+      }
+      for (const [lang, view] of Object.entries(editor?.languages ?? {})) {
+        for (const method of view.methods ?? []) {
+          if (method.knowledge_ids?.some(id => knowledge.has(id)) || method.section_ids?.some(id => sectionIds.has(id))) {
+            add('reading-editor', [lang, 'methods', method.id], 'method_index_reference');
+          }
+        }
+        const block = view.visuals?.find(item => item.id === visual_id);
+        for (const [index, note] of (block?.notes ?? []).entries()) {
+          add('reading-editor', [lang, 'visuals', visual_id, 'notes', index], 'figure_reading_note');
+          add(lang === language ? 'writer' : 'translation', [lang, 'sections', note.section_id, 'paragraphs', note.paragraph_index], 'reading_note_anchor');
+        }
+      }
+      for (const claim of editor?.argument?.claims ?? []) {
+        if (!sectionIds.has(claim.section_id)) continue;
+        add('reading-editor', ['argument', 'claims', claim.id], 'section_reference');
+        for (const finding of claim.finding_ids ?? []) {
+          if (editor.argument.stage_map?.finding_text?.[finding]) add('reading-editor', ['argument', 'stage_map', 'finding_text', finding], 'claim_finding_reference');
+        }
+      }
+      result.push({ gap_id: row.gap_id, visual_id, panel, source_id: visual.source_id, locator: visual.locator,
+        module_ids: modules.filter(module => module.section_ids?.some(id => sectionIds.has(id))).map(module => module.id), fields });
+    }
+  }
+  return result;
+}

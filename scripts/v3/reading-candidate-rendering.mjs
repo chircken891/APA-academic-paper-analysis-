@@ -54,6 +54,10 @@ export function candidateInventoryIdentity(row) {
 
 export function verifyCandidateRenderings(runRoot, inventories) {
   for (const row of inventories ?? []) {
+    if (Object.hasOwn(row, 'content_ref')) {
+      if (row.content_ref?.sha256 !== row.presentation_fingerprint) invalid(row.content_ref?.path);
+      readCandidateRendering(runRoot, row.content_ref);
+    }
     if (!Object.hasOwn(row, 'rendering_ref')) continue;
     if (Object.hasOwn(row, 'rendering')) invalid(row.rendering_ref?.path);
     readCandidateRendering(runRoot, row.rendering_ref);

@@ -4,8 +4,9 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { checkRunRoot, controlFile, createNodeRunner, digest, fail, ownedFile, readJson } from './bridge-runtime.mjs';
-import { batchMemberOwner, claimBatchMember, createBatchMembers, markBatchOrigin } from './bridge-batch.mjs';
+import { batchMemberOwner, claimBatchMember, createBatchMembers, markBatchOrigin, regroupBatchSources } from './bridge-batch.mjs';
 import { collectRuntimeEvidence, modelSelector } from './bridge-preflight.mjs';
+import { groupSources, inspectSources, inspection, needsGrouping } from './bridge-sources.mjs';
 import { createPreparation } from './preparation.mjs';
 import { selectedHostRoles, hostApiApproval } from './bridge-host-api.mjs';
 import { frozenPayload } from './roles-materials.mjs';
@@ -23,6 +24,10 @@ const fields = (object, keys) => Object.fromEntries(keys.filter(key => object?.[
 const actionFields = ['action', 'kind', 'status', 'code', 'role', 'stage', 'run_id', 'action_id', 'original_action_id',
   'execution_id', 'input_fingerprint', 'port', 'host_action', 'host_handle', 'boundary_id', 'pause_id', 'publishable'];
 const sha256 = /^sha256:[a-f0-9]{64}$/u;
+const editorLocationFields = new Map([
+  ['READING_FIRST_EDITOR_EMPHASIS_INVALID', ['field']],
+  ['READING_FIRST_EDITOR_ARGUMENT_RELATIONS_INVALID', ['from_stage', 'to_stage']],
+]);
 const lastMessage = (binding, regex) => binding.admittedMessages?.findLast(row => row.messageID && regex.test(row.text));
 const authority = (binding, row) => 'opencode-' + digest(JSON.stringify([binding.sessionID, row.messageID]));
 const registeredSourceRepairs = { includeRepairs: true, enrichmentPolicy: { sources: [], allow_targeted_methods: false } };
@@ -33,6 +38,7 @@ const notices = {
   'already-read': '本库已登记同一来源。可使用 APA 库内查询。',
   'path-required': '请在本会话提供 Clippings 中的 PDF 绝对路径。',
   'batch-required': '已登记多份论文路径。请通过 batch-prepare 为每篇准备独立的阅读运行。',
+  'single-reading': '主文和补充材料同属一篇。请调用 prepare 推进原会话。',
 };
 
 export const budgetReplyPattern = /^授权(?:(每篇)|本篇)?阅读(?:\s+([1-9]\d*)\s*次任务\s*[，,])?\s*总调用\s+([1-9]\d*)\s*次$/u;
@@ -132,7 +138,7 @@ function pageJson(data, offset = 0, identity) {
 }
 
 const prepareSummary = result => bounded({
-  ...fields(result, ['status', 'reason', 'run_id', 'error', 'job', 'sourceLanguage', 'source', 'basis', 'existing', 'matches', 'source_path', 'target_path', 'budget']),
+  ...fields(result, ['status', 'reason', 'run_id', 'source_id', 'first_page_hint', 'error', 'job', 'sourceLanguage', 'source', 'basis', 'existing', 'matches', 'source_path', 'target_path', 'budget']),
   ...(result.message || notices[result.status] ? { message: result.message ?? notices[result.status] } : {}),
 });
 
@@ -363,8 +369,9 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
 
   async function recordEvent(binding, event, { rawResult, host } = {}) {
     const flags = await runFlags(binding);
+    const scopeRecord = binding.roleDispatches?.find(row => row.action.action_id === event.action_id);
     if (event.kind === 'continuation-intent') {
-      const scope = binding.roleDispatches?.find(row => row.action.action_id === event.action_id)?.scope;
+      const scope = scopeRecord?.scope;
       if (scope?.role === 'results' && scope.resultRoot) {
         event = { ...event, message: event.message + '\n先在当前 Results 子会话调用 apa_reading_role 的 describe-assignment，读取本次返回的材料和裁图说明。用 render-regions 完成尚缺的裁图，通过 write-output 写入指定的资源清单，将回执中的 resource_manifest 填入 Results 产物。已有草稿沿用，按本次实际工具回执判断进度。' };
       }
@@ -388,12 +395,20 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     const location = await controlFile(await assertRoot(), working(binding), 'event', event);
     const raw = Buffer.isBuffer(rawResult) || typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult);
     if (!raw || raw.length === 0) fail('APA_OPENCODE_HOST_RECEIPT_EMPTY');
+    const scope = scopeRecord?.scope;
+    const draft = event.kind === 'result' && scope?.role === 'reading-editor' && scope.task?.task_id === 'presentation'
+      ? await ownedFile(binding.runRoot, scope.nativePath).then(path => readFile(path)).catch(() => null)
+      : null;
     try {
       return await call('event', [...flags, '--input', location, '--raw-result', '-', '--export-dir', exportDir(binding)], { input: raw });
     } catch (error) {
+      const recovery = error.details?.recovery;
+      if (draft && !recovery?.validation && recovery?.action === 'continuation-intent'
+          && recovery.action_id === event.action_id && recovery.code === error.code && editorLocationFields.has(error.code)) {
+        const validation = await editorValidationLocation(binding, scopeRecord, draft, error.code).catch(() => null);
+        if (validation) recovery.validation = validation;
+      }
       if (event.kind === 'result' && error.code === 'RF_OBSIDIAN_KNOWLEDGE_APPLICATION_INVALID') {
-        const scope = binding.roleDispatches?.find(row => row.action.action_id === event.action_id)?.scope;
-        const recovery = error.details?.recovery;
         const diagnosis = scope?.role === 'translation' && recovery?.action === 'continuation-intent' && recovery.knowledge_id && recovery.section_id
           ? '请沿原 Translation 句柄续接，在小节 ' + recovery.section_id + ' 恢复知识链接 apa-knowledge:' + recovery.knowledge_id + '，提交后 collect。'
           : scope?.role === 'translation'
@@ -403,6 +418,32 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       }
       throw error;
     }
+  }
+
+  async function editorValidationLocation(binding, record, draft, code) {
+    const descriptor = await inspectAction(binding, record.action);
+    if (descriptor.assignment.role !== 'reading-editor' || descriptor.assignment.task_id !== 'presentation') return;
+    const path = await ownedFile(binding.runRoot, resolve(binding.runRoot, descriptor.assignment.native_path));
+    if (path !== record.scope.nativePath || (await lstat(path)).nlink !== 1 || !draft.equals(await readFile(path))) return;
+    const { payload } = await frozenPayload(descriptor);
+    const { views, presentation, output_schema } = payload;
+    const editor = JSON.parse(draft.toString('utf8'));
+    if (!Array.isArray(views) || !presentation || editor.schema_version !== output_schema) return;
+    const validator = await ownedFile(descriptor.codeRoot, join(descriptor.codeRoot, 'scripts/v3/reading-first-editor.mjs'));
+    const result = await runNode(['--input-type=module', '--eval', [
+      "import { readFileSync } from 'node:fs'",
+      "const { validateReadingFirstEditor } = await import(process.argv[1])",
+      "let result = {}",
+      "try { validateReadingFirstEditor(JSON.parse(readFileSync(0, 'utf8'))) }",
+      "catch (error) { result = { code: error.code, details: error.details } }",
+      "process.stdout.write(JSON.stringify(result))",
+    ].join('\n'), pathToFileURL(validator).href], {
+      input: { editor, views, presentation, ...descriptor.editorValidationOptions },
+    });
+    if (result.code !== code) return;
+    const keys = editorLocationFields.get(code);
+    if (keys.every(key => typeof result.details?.[key] === 'string' && result.details[key].length > 0
+      && result.details[key].length <= 200)) return fields(result.details, keys);
   }
 
   async function explainTranslationAcceptance(binding, result) {
@@ -502,6 +543,10 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       continuation,
       manifest: executed.manifest,
       codeRoot: executed.manifest.code_root,
+      ...(assignment.role === 'reading-editor' ? { editorValidationOptions: {
+        expandedMethodIndex: setup?.expanded_method_index,
+        stagedResearchMap: setup?.staged_research_map,
+      } } : {}),
       runRoot,
       parseRoot: prepared.paths.parseRoot,
       candidateRoot: checkpoint?.state.candidateInventories?.at(-1)?.outputRoot ?? prepared.paths.candidateRoot,
@@ -518,7 +563,14 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     if (session?.id !== binding.sessionID || session.fork || session.parentID ||
       binding.batchPrepared && binding.batchId === binding.batchMember.batchId) fail('APA_OPENCODE_BATCH_MEMBER_INDEPENDENT_REQUIRED');
     const member = await batchMembers.read(root, binding.batchMember);
+    if (member.status === 'source-conflict' || binding.sourceConflict) {
+      binding.sourceConflict = member.status === 'source-conflict' ? member : null;
+      await save(binding, host);
+    }
     if (member.status !== 'prepared') return { member };
+    const actualModel = modelSelector(host?.hostContext?.model ?? session.model);
+    if (!actualModel) fail('APA_OPENCODE_CURRENT_MODEL_UNKNOWN');
+    if (actualModel.replace(/#default$/, '') !== member.options.sessionContext.model.replace(/#default$/, '')) fail('APA_OPENCODE_BATCH_FROZEN_MODEL_REQUIRED');
     if (member.started && !binding.batchMemberAttachment) {
       return { member: { status: 'reconcile', run_id: member.run_id, reason: 'APA_OPENCODE_BATCH_MEMBER_HOST_ASSOCIATION_REQUIRED' } };
     }
@@ -530,6 +582,8 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     binding.runId = member.run_id;
     binding.runRoot = member.run_root;
     binding.sourcePaths = member.sources.map(source => source.path);
+    binding.sourceGrouping = { basis: member.source_grouping?.basis ?? 'batch-record', language_hint: member.source_grouping?.language_hint,
+      sources: member.sources.map(({id, path, sha256}) => ({id, path, sha256})) };
     binding.batchMemberHostApiAuthorization = member.options.hostApiAuthorization ?? null;
     binding.batchMemberAttachment = { runRoot: member.run_root, batchRunSha256: member.batch_run_sha256 };
     await save(binding, host);
@@ -538,11 +592,25 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
 
   async function prepare(binding, host) {
     if (!binding.activationConfirmed) fail('APA_OPENCODE_INPUT_NOT_ADMITTED');
+    if (binding.batchId && binding.supplementGrouping) {
+      const root = await assertRoot();
+      await regroupBatchSources({ root, binding, batchMembers });
+      binding.supersededBatchId = binding.batchId;
+      binding.sourceMode = 'supplements';
+      binding.sourcePaths = binding.supplementGrouping.sourcePaths;
+      delete binding.supplementGrouping;
+      delete binding.batchId;
+      delete binding.batchPrepared;
+      delete binding.runId;
+      delete binding.preparationStatus;
+      await save(binding, host);
+    }
     const attachment = binding.batchMember ? await attachMember(binding, host) : undefined;
     const member = attachment?.member;
     if (member && member.status !== 'prepared') return { result: member };
     if (member?.started) return { result: { status: 'already-started', run_id: member.run_id } };
-    if (!member && binding.sourcePaths?.length > 1 && binding.sourceMode !== 'supplements') {
+    if (needsGrouping(binding)) return { result: inspection };
+    if (!member && (binding.sourceMode === 'batch' || binding.sourcePaths?.length > 1 && binding.sourceMode !== 'supplements')) {
       return { result: { status: 'batch-required' } };
     }
     binding.runId ??= 'apa-oc-' + digest(JSON.stringify([binding.sessionID, binding.activationMessageID])).slice(0, 24);
@@ -622,23 +690,106 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     return output;
   }
 
-  async function batch(binding, host, operation, index) {
+  // Connected groups must move together when an old primary becomes a shared attachment.
+  function regroupComponents(previous, next) {
+    const paths = paper => [paper.pdf, ...(paper.supplements ?? [])];
+    const used = new Set();
+    const changed = next.map((paper, index) => {
+      const same = previous.findIndex((old, pos) => !used.has(pos) && JSON.stringify(paths(old)) === JSON.stringify(paths(paper)));
+      if (same >= 0) used.add(same);
+      return { index, same, files: paths(paper) };
+    });
+    const unchanged = new Set(changed.filter(row => row.same >= 0).map(row => row.same));
+    const remaining = changed.filter(row => row.same < 0).map(row => ({indices: [row.index],
+      originals: previous.flatMap((old, index) => !unchanged.has(index) && paths(old).some(file => row.files.includes(file)) ? [index] : [])}));
+    const components = [];
+    while (remaining.length) {
+      const group = remaining.shift();
+      for (let pos = 0; pos < remaining.length;) {
+        const other = remaining[pos];
+        if (other.originals.some(id => group.originals.includes(id))) {
+          group.indices.push(...other.indices);
+          group.originals = [...new Set([...group.originals, ...other.originals])];
+          remaining.splice(pos, 1);
+          pos = 0;
+        } else pos++;
+      }
+      components.push(group);
+    }
+    return {changed, components};
+  }
+
+  async function regroupMembers(root, cli, binding, host) {
+    const {papers, messageID} = binding.regroupRequest;
+    const previous = binding.regroupRequest.previousPapers ?? binding.papers ?? binding.sourcePaths.map(pdf => ({pdf, supplements: []}));
+    const {changed, components} = regroupComponents(previous, papers);
+    const originals = binding.regroupRequest.previousSelections ?? previous.map((_, index) => ({batchId: binding.batchId, memberIndex: index + 1}));
+    const selections = changed.map(row => row.same < 0 ? null : originals[row.same]);
+    for (const group of components) {
+      const replacementBatchId = 'batch-oc-' + digest(JSON.stringify([binding.batchId, messageID, group.indices])).slice(0, 24);
+      try {
+        if (!group.originals.length) fail('APA_OPENCODE_BATCH_REGROUPING_SOURCES_CHANGED');
+        const previousMembers = group.originals.map(i => originals[i]);
+        if (previousMembers.some(member => !member?.batchId || member.blocked)
+          || new Set(previousMembers.map(member => member.batchId)).size > 1) fail('APA_OPENCODE_BATCH_REGROUPING_SOURCES_CHANGED');
+        await batchMembers.supersedeGroup(root, previousMembers,
+          {originSessionID: binding.sessionID, messageID, replacementBatchId});
+        const child = {...binding, batchId: replacementBatchId, runId: replacementBatchId, batchPrepared: false,
+          regroupRequest: null, regroupSelections: null, replacement: true, sourceMessageID: messageID,
+          papers: group.indices.map(i => papers[i]), sourceMode: 'batch'};
+        const prepared = await batch(child, {...host, saveBinding: async () => {}}, 'batch-prepare');
+        group.indices.forEach((i, index) => {
+          selections[i] = {batchId: replacementBatchId, memberIndex: index + 1,
+            ...(prepared.paper_count ? {} : {blocked: prepared.status})};
+        });
+      } catch (error) {
+        for (const i of group.indices) selections[i] = {blocked: error.code ?? 'APA_OPENCODE_BATCH_REGROUPING_FAILED',
+          previous_members: group.originals.map(pos => pos + 1)};
+      }
+    }
+    binding.regroupSelections = selections;
+    await save(binding, host);
+    return regroupStatus(root, cli, binding, host);
+  }
+
+  async function regroupStatus(root, cli, binding, host, index, offset = 0) {
+    const results = new Map();
+    const papers = [];
+    for (const selection of binding.regroupSelections) {
+      if (selection.blocked) { papers.push({status: 'blocked', error: selection.blocked, selection}); continue; }
+      if (!results.has(selection.batchId)) results.set(selection.batchId,
+        await runNode([cli, 'status', '--root', root, '--batch', selection.batchId], {acceptPartial: true}));
+      const result = results.get(selection.batchId);
+      papers.push({...result.papers[selection.memberIndex - 1], selection});
+    }
+    return batchProjection({batch_id: binding.batchId, papers,
+      publication_complete: papers.length > 0 && papers.every(row => row.verification?.status === 'passed')}, index, offset, root, host);
+  }
+
+  async function batch(binding, host, operation, index, offset = 0) {
     const root = await assertRoot();
     const cli = join(root, 'scripts', 'v3', 'reading-batch-cli.mjs');
     if (operation === 'batch-status') {
-      const id = binding.batchId ?? binding.batchMember?.batchId;
+      const id = binding.batchId ?? binding.batchMember?.batchId ?? binding.supersededBatchId;
       if (!id) fail('APA_OPENCODE_BATCH_NOT_PREPARED');
       if (binding.batchMember && index !== undefined && index !== binding.batchMember.memberIndex) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
-      return batchProjection(await runNode([cli, 'status', '--root', root, '--batch', id], { acceptPartial: true }),
-        index ?? binding.batchMember?.memberIndex);
+      if (await batchMembers.isSuperseded(root, id)) return { batch_id: id, status: 'superseded',
+        message: '该批次已归并为原会话中的单篇阅读。请在原会话继续。' };
+      if (binding.regroupSelections && !binding.batchMember) return regroupStatus(root, cli, binding, host, index, offset);
+      if (binding.batchMember && offset) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
+      const status = await runNode([cli, 'status', '--root', root, '--batch', id], { acceptPartial: true });
+      return batchProjection(status, index ?? binding.batchMember?.memberIndex, offset, root, host);
     }
     if (operation === 'batch-prepare') {
       if (binding.batchMember) fail('APA_OPENCODE_BATCH_MEMBER_INDEPENDENT_REQUIRED');
+      if (binding.supplementGrouping || binding.sourceMode === 'supplements') return prepareSummary({ status: 'single-reading' });
+      if (needsGrouping(binding)) return inspection;
       const budget = trustedBudget(binding);
       if (!budget?.perPaper) return { status: 'await-budget', message: '请在本会话回复“授权每篇阅读 N 次任务，总调用 M 次”。' };
-      const sourcePaths = binding.sourcePaths ?? [];
-      if (binding.sourceMode === 'supplements' || sourcePaths.length < 2 ||
-          sourcePaths.some(path => !isAbsolute(path) || !/\.pdf$/i.test(path))) fail('APA_OPENCODE_BATCH_SOURCES_REQUIRED');
+      if (binding.regroupRequest) return regroupMembers(root, cli, binding, host);
+      const groups = binding.papers ?? [];
+      if (!binding.batchPrepared && (groups.length < (binding.replacement ? 1 : 2) || groups.some(({pdf, supplements = []}) => !isAbsolute(pdf) || !/\.pdf$/i.test(pdf)
+        || supplements.some(path => !isAbsolute(path) || !/\.(?:pdf|docx)$/i.test(path))))) fail('APA_OPENCODE_BATCH_SOURCES_REQUIRED');
       const session = await host?.getSession?.(binding.sessionID);
       const model = modelSelector(host?.hostContext?.model ?? binding.hostContext?.model ?? session?.model);
       if (!model) fail('APA_OPENCODE_CURRENT_MODEL_UNKNOWN');
@@ -654,12 +805,19 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
         const { perPaper, ...allowedBudget } = effective;
         const hostChoices = selectedHostRoles(config);
         const needsHost = Object.keys(hostChoices).length > 0;
-        const canonical = needsHost ? await batchMembers.sourceScopes(root, sourcePaths) : [];
-        const scoped = sourcePaths.map((pdf, index) => {
-          const allowed = canonical[index] ? hostApiApproval(binding, hostChoices, [canonical[index]]) : undefined;
-          return { pdf, ...(allowed ? { hostApiAuthorization: allowed } : {}) };
-        });
-        if (needsHost && scoped.some((paper, index) => canonical[index] && !paper.hostApiAuthorization)) {
+        const scoped = [];
+        let missingHostScope = false;
+        for (const {pdf, supplements = []} of groups) {
+          const canonical = needsHost ? await batchMembers.sourceScopes(root, [pdf, ...supplements]) : [];
+          const complete = needsHost && canonical.every(Boolean);
+          const allowed = complete ? hostApiApproval(binding, hostChoices, canonical) : undefined;
+          if (complete && !allowed) missingHostScope = true;
+          const groupingIdentity = binding.groupingIdentity?.[pdf];
+          scoped.push({pdf, supplements, ...(groupingIdentity ? {groupingIdentity,
+            firstPageHint: binding.mainLanguageHints?.[pdf], groupingHashes: [pdf, ...supplements].map(path => binding.groupedHashes[path])} : {}), sourceMessageId: binding.sourceMessageID ?? binding.activationMessageID,
+            ...(allowed ? {hostApiAuthorization: allowed} : {})});
+        }
+        if (missingHostScope) {
           return { status: 'await-host-authorization', roles: Object.keys(hostChoices) };
         }
         const file = await controlFile(root, working(binding), 'batch-manifest', {
@@ -673,22 +831,53 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
           .catch(error => { if (error.code !== 'READING_BATCH_ALREADY_EXISTS') throw error; });
         binding.batchPrepared = true;
         await save(binding, host);
-        if (prepared) return batchProjection(prepared);
+        if (prepared) return dispatchPrepared(root, prepared, host);
       }
     }
-    return batchProjection(await runNode([cli, 'status', '--root', root, '--batch', binding.batchId], { acceptPartial: true }), index);
+    return dispatchPrepared(root, await runNode([cli, 'status', '--root', root, '--batch', binding.batchId], { acceptPartial: true }), host);
   }
 
-  function batchProjection(result, index) {
-    const rows = result.papers.map((row, offset) => ({
+  async function dispatchPrepared(root, result, host) {
+    for (const [index, row] of result.papers.entries()) {
+      if (row.status !== 'prepared') continue;
+      try {
+        row.dispatch = await batchMembers.dispatch(root, {batchId: result.batch_id, memberIndex: index + 1}, host);
+      } catch (error) {
+        row.dispatch = { status: 'blocked', code: error.code ?? 'APA_OPENCODE_BATCH_DISPATCH_FAILED' };
+      }
+    }
+    return batchProjection(result, undefined, 0, root, host);
+  }
+
+  async function batchProjection(result, index, offset, root, host) {
+    const rows = result.papers.map(row => ({
       ...fields(row, ['run_id', 'source_paths', 'status', 'stage', 'budget',
-        'pending_decision', 'next_action', 'error', 'publication_queue']),
-      ...(row.status === 'prepared' ? { resume_input: '用 APA 阅读批次 ' + result.batch_id + ' 第 ' + (offset + 1) + ' 篇' } : {}),
+        'pending_decision', 'next_action', 'error', 'match_basis', 'error_details_ref', 'selection', 'publication_queue', 'verification', 'dispatch']),
     }));
     if (index !== undefined && (!Number.isSafeInteger(index) || index < 1 || index > rows.length)) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
-    return bounded({ batch_id: result.batch_id, paper_count: rows.length,
-      ...(index === undefined ? { papers: rows.slice(0, 8) } : { member_index: index, paper: rows[index - 1] }),
-    });
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= rows.length || (index !== undefined && offset)) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
+    const page = { batch_id: result.batch_id, paper_count: rows.length, publication_complete: result.publication_complete === true };
+    const start = index === undefined ? offset : index - 1;
+    const chunk = [];
+    for (let pos = start; pos < Math.min(rows.length, start + (index === undefined ? 8 : 1)); pos++) {
+      const row = rows[pos];
+      const association = row.run_id && await batchMembers.association(root,
+        row.selection ?? {batchId: result.batch_id, memberIndex: pos + 1}, row.run_id);
+      if (association) row.association = association;
+      if (row.status === 'prepared' && association?.status === 'unclaimed' && (!row.dispatch || row.dispatch.status === 'manual')) {
+        row.resume_input = '用 APA 阅读批次 ' + (row.selection?.batchId ?? result.batch_id) + ' 第 ' + (row.selection?.memberIndex ?? pos + 1) + ' 篇';
+      }
+      if (association?.status === 'claimed' && host?.batchMemberSummary) {
+        const summary = await host.batchMemberSummary(association.session_id, row.run_id);
+        if (summary) row.candidate = summary;
+      }
+      if (!fits({...page, papers: [...chunk, row], next_offset: pos + 1})) {
+        if (chunk.length) break;
+        chunk.push({...fields(row, ['run_id', 'status', 'stage']), detail_ref: '.runtime/apa-reading-batches/' + result.batch_id + '.json'});
+      } else chunk.push(row);
+    }
+    if (index !== undefined) return {...page, member_index: index, paper: chunk[0]};
+    return {...page, papers: chunk, ...(start + chunk.length < rows.length ? {next_offset: start + chunk.length} : {})};
   }
 
   async function inspectRebind(binding, host, proposalPath, { onlyWhenSupported = false } = {}) {
@@ -794,7 +983,7 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     let supplied;
     try { supplied = JSON.parse(message.text.replace(/^批准修订\s+/u, '')); }
     catch { fail('APA_OPENCODE_REVISION_APPROVAL_INVALID'); }
-    const keys = ['request', 'repair_owner', 'scientific', 'target_entries', 'repair_scope', 'affected_paths'];
+    const keys = ['request', 'repair_owner', 'scientific', 'target_entries', 'repair_scope', 'affected_paths', 'review_issue_refs'];
     if (Object.keys(supplied).some(key => !keys.includes(key)) ||
         typeof supplied.request !== 'string' || !supplied.request.trim() ||
         !['writer', 'editor', 'renderer'].includes(supplied.repair_owner) || typeof supplied.scientific !== 'boolean' ||
@@ -850,6 +1039,7 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
 
   async function status(binding) {
     if (binding.batchMember && !binding.batchMemberAttachment) return batch(binding, undefined, 'batch-status');
+    if (needsGrouping(binding)) return inspection;
     const { pause, blocker } = await inspectPause(binding);
     const action = fields(binding.lastAction, ['action', 'kind', 'status', 'code', 'stage', 'role', 'boundary_id',
       'pause_id', 'message', 'publishable', 'summary']);
@@ -864,7 +1054,8 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       && report.authorization_id === publish.authorization_id && report.proposal_sha256 === publish.proposal_sha256) {
       publish = { ...publish, ...report };
     }
-    return bounded({ run_id: binding.runId, ...(binding.batchId ? { batch_id: binding.batchId } : {}),
+    if (binding.sourceConflict) return binding.sourceConflict;
+    return bounded({ run_id: binding.runId, ...(binding.sourceGrouping ? {source_grouping: 'confirmed'} : {}), ...(binding.batchId ? { batch_id: binding.batchId } : {}),
       ...(binding.preparationStatus ?? { status: binding.kind }), ...action, pause,
       ...(publish ? { publication: { ...fields(publish, ['status', 'authorization_id', 'proposal_sha256', 'generation',
         'result_path', 'verification_path', 'transaction_id', 'wait']),
@@ -878,15 +1069,36 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     if (args.member_index !== undefined && operation !== 'batch-status') fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
     if (args.action_id !== undefined && operation !== 'inspect-action' ||
         args.response_id !== undefined && operation !== 'read-response' ||
-        args.offset !== undefined && !['inspect-action', 'read-response'].includes(operation)) fail('APA_OPENCODE_RESPONSE_REFERENCE_INVALID');
+        args.offset !== undefined && !['inspect-action', 'read-response', 'batch-status', 'inspect-sources'].includes(operation)) fail('APA_OPENCODE_RESPONSE_REFERENCE_INVALID');
     if (args.annotations !== undefined && operation !== 'annotate-review-scope') fail('APA_OPENCODE_SCOPE_ANNOTATION_INVALID');
     if ((args.total_limit !== undefined || args.resume_verifier !== undefined) && operation !== 'inspect-continuation') {
+      if (operation === 'authorize-continuation') {
+        const code = 'APA_OPENCODE_CONTINUATION_OPTIONS_INVALID';
+        throw Object.assign(new Error(code + ' 登记已有批准时只传 operation="authorize-continuation"。total_limit 和 resume_verifier 仅供 inspect-continuation 使用。'), { code });
+      }
       fail('APA_OPENCODE_CONTINUATION_OPTIONS_INVALID');
     }
     if (operation === 'status') return status(binding);
     if (binding.kind !== 'main' || host?.sessionID !== binding.sessionID) fail('APA_OPENCODE_ORIGINAL_SESSION_REQUIRED');
     if (!binding.activationConfirmed) fail('APA_OPENCODE_INPUT_NOT_ADMITTED');
+    if (args.explicit_preview !== undefined && (operation !== 'inspect-sources' || typeof args.explicit_preview !== 'boolean')) {
+      fail('APA_OPENCODE_SOURCE_PREVIEW_INVALID');
+    }
+    if (binding.batchMember && ['inspect-sources', 'resume'].includes(operation)) {
+      const { member } = await attachMember(binding, host);
+      if (member.status !== 'prepared') return prepareSummary(member);
+    }
+    if (operation === 'inspect-sources') return inspectSources(await assertRoot(), batchMembers, binding, args.offset, args.explicit_preview === true);
+    if (operation === 'group-sources') return groupSources(binding, args.source_groups);
+    if (!binding.runRoot && !binding.batchPrepared && binding.groupedHashes && ['prepare', 'create'].includes(operation)) {
+      const current = await batchMembers.sourceIdentities(await assertRoot(), binding.sourcePaths);
+      if (current.some((source, i) => !source || source.sha256 !== binding.groupedHashes[binding.sourcePaths[i]])) {
+        fail('APA_OPENCODE_GROUPED_SOURCE_CHANGED');
+      }
+    }
     if (['preflight', 'next', 'resume'].includes(operation)) {
+      if (binding.batchId && binding.supplementGrouping) return { ...prepareSummary({ status: 'single-reading' }),
+        next_operation: 'prepare' };
       if (binding.batchMember && !binding.batchMemberAttachment) {
         const { member } = await attachMember(binding, host);
         if (member.status !== 'prepared') return prepareSummary(member);
@@ -895,7 +1107,7 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       if ((binding.batchMember || prepared?.status === 'ready') && !await executionExists(binding)) {
         if (prepared && prepared.status !== 'ready') return prepared;
         return { status: prepared?.status ?? 'prepared', run_id: binding.runId, next_operation: 'create',
-          message: '请在原会话调用 apa_step 的 create 操作。该操作会核对解析结果并创建本篇阅读运行。' };
+          message: (binding.sourceGrouping ? '本篇主文及附件归属已确认，沿用统筹分组。' : '') + '请在原会话调用 apa_step 的 create 操作。该操作会核对解析结果并创建本篇阅读运行。' };
       }
     }
     switch (operation) {
@@ -934,9 +1146,16 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       case 'rebind': return rebind(binding, host);
       case 'inspect-knowledge': return inspectKnowledge(binding);
       case 'user-revision': return userRevision(binding, host);
-      case 'prepare-publication': return publication.prepareForApproval(binding, host);
+      case 'prepare-publication': {
+        const summary = await publication.prepareForApproval(binding, host);
+        if (binding.batchMember && summary.hashes && binding.publicationProposal) {
+          binding.batchProposalSummary = {path: binding.publicationProposal, proposal_sha256: summary.proposal_sha256, hashes: summary.hashes};
+          await save(binding, host);
+        }
+        return summary;
+      }
       case 'approve': return publication.approve(binding, host);
-      case 'batch-prepare': case 'batch-status': return batch(binding, host, operation, args.member_index);
+      case 'batch-prepare': case 'batch-status': return batch(binding, host, operation, args.member_index, args.offset);
       case 'continue-role': {
         if (binding.lastAction?.action !== 'wait') fail('APA_OPENCODE_CONTINUATION_UNAVAILABLE');
         const { action_id, host_handle } = binding.lastAction;

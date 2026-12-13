@@ -318,7 +318,8 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
     explanations: [{ statement: 'The fixed threshold separates validation and evaluation.', attribution: 'author_interpretation', sources: [cutoffLocator] }] };
   for (const role of input.role_artifacts) {
     const value = { context: 'Registered synthetic scientific output for ' + role,
-      ...(contentComplete && ['results', 'interpretation', 'integration'].includes(role) ? { result_modules: [{ ...resultModule,
+      ...(contentComplete && role === 'evidence' ? { source_abstract: { status: 'reported', text: 'Synthetic abstract.', source: cutoffLocator } } : {}),
+      ...(contentComplete && ['evidence', 'results', 'interpretation', 'integration'].includes(role) ? { result_modules: [{ ...resultModule,
         ...(role === 'integration' ? { section_ids: ['findings'], upstream_refs: ['results', 'interpretation'].map(role => ({ role, module_id: resultModule.id })) } : {}) }] } : {}),
       ...(role === 'integration' ? { presentation: originalLanguage ? originalLanguageFixture(presentation, originalLanguage) : presentation,
         ...ownedRegistration, ...(methodsFirst ? { method_steps: commentary ? [] : cutoffSteps } : {}) } : {}) };

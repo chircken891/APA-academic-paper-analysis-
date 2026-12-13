@@ -566,6 +566,23 @@ test('visual page links use registered main and supplement sources in both langu
   }
 });
 
+test('Writer layout links directly to registered supplementary files in both languages', () => {
+  const data = writerInput();
+  data.presentation.sources.push(
+    { id: 'supplement-1', kind: 'supplementary', path: 'Clippings/Supplement (figures).pdf' },
+    { id: 'appendix', kind: 'supplement', path: 'Clippings/Supplement (tables).docx' },
+  );
+  for (const view of data.views) {
+    view.sections[3].paragraphs.push('[S22A](apa-source:supplement-1), [Tables](apa-source:appendix), [Figure S1](apa-source:supplement-1#page=4).');
+  }
+  for (const note of renderReadingFirstObsidian(data).notes) {
+    assert.ok(note.content.includes('[S22A](../../Clippings/Supplement%20%28figures%29.pdf)'));
+    assert.ok(note.content.includes('[Tables](../../Clippings/Supplement%20%28tables%29.docx)'));
+    assert.ok(note.content.includes('[Figure S1](../../Clippings/Supplement%20%28figures%29.pdf#page=4)'));
+    assert.ok(note.content.includes('[Source](../../Raw/paper.pdf#page=2)'));
+  }
+});
+
 test('shared knowledge keeps registered PDF pages when another paper reuses the node', () => {
   const first = writerInput();
   first.presentation.knowledge_layout = 'shared-bilingual-1.0';
@@ -680,6 +697,16 @@ for (const [name, mutate, code] of [
   ['unknown figure placement', value => { value.views[0].placements.visuals[0].id = 'missing'; }, 'RF_OBSIDIAN_PLACEMENT_INVALID'],
   ['bad language-specific offset', value => { value.views[1].placements.knowledge[0].after_paragraph = 2; }, 'RF_OBSIDIAN_PLACEMENT_INVALID'],
   ['unknown source', value => { value.views[0].sections[0].paragraphs = ['[page](apa-source:missing#page=2)']; }, 'RF_OBSIDIAN_REFERENCE_INVALID'],
+  ['unregistered bare source', value => { value.views[0].sections[0].paragraphs = ['[source](apa-source:missing)']; }, 'RF_OBSIDIAN_REFERENCE_INVALID'],
+  ['bare main source', value => { value.views[0].sections[0].paragraphs = ['[source](apa-source:paper)']; }, 'RF_OBSIDIAN_REFERENCE_INVALID'],
+  ['bare source without a supplementary identity', value => {
+    value.presentation.sources.push({ id: 'appendix', kind: 'authoritative_method', path: 'Raw/appendix.pdf' });
+    value.views[0].sections[0].paragraphs = ['[source](apa-source:appendix)'];
+  }, 'RF_OBSIDIAN_REFERENCE_INVALID'],
+  ['unsupported supplementary fragment', value => {
+    value.presentation.sources.push({ id: 'supplement-1', kind: 'supplementary', path: 'Raw/supplement.pdf' });
+    value.views[0].sections[0].paragraphs = ['[source](apa-source:supplement-1#S22A)'];
+  }, 'RF_OBSIDIAN_REFERENCE_INVALID'],
   ['invalid source page', value => { value.views[0].sections[0].paragraphs = ['[page](apa-source:paper#page=0)']; }, 'RF_OBSIDIAN_REFERENCE_INVALID'],
   ['unknown inline figure', value => { value.views[0].sections[0].paragraphs = ['[figure](apa-visual:missing)']; }, 'RF_OBSIDIAN_REFERENCE_INVALID'],
 ]) test(`Writer layout rejects ${name}`, () => {

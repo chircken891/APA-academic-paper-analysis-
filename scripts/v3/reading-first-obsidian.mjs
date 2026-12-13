@@ -140,6 +140,10 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
     if (!section || (item.after_paragraph !== undefined && (!Number.isInteger(item.after_paragraph) || item.after_paragraph < 0 || (language ? [language] : languages).some(lang => item.after_paragraph >= views.find(view => view.language === lang).sections[section.indices[lang]].paragraphs.length)))) fail('RF_OBSIDIAN_PLACEMENT_INVALID');
   }
   const sources = new Map();
+  function isSupplementarySource(source) {
+    const kind = source?.kind ?? source?.source_kind ?? source?.id;
+    return source?.path !== p.source_pdf && ['supplement', 'supplementary', 'supplementary-material'].includes(kind);
+  }
   if (writerLayout) for (const source of p.sources ?? []) {
     requireId(source.id); vaultPath(source.path);
     if (sources.has(source.id) || !/^(?:Raw|Clippings)\/.+\.(?:pdf|docx)$/i.test(source.path)) fail('RF_OBSIDIAN_SOURCE_INVALID');
@@ -204,10 +208,8 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
     const sourceRows = (p.sources ?? []).filter(source => source.path === sourcePath);
     const source = visual.source_id === undefined ? (sourceRows.length === 1 ? sourceRows[0] : undefined)
       : sourceRows.find(row => row.id === visual.source_id);
-    const sourceKind = source?.kind ?? source?.source_kind ?? source?.id;
-    const supplementary = sourcePath !== p.source_pdf && ['supplement', 'supplementary', 'supplementary-material'].includes(sourceKind);
     if (visual.locator?.kind === 'docx-figure') return language === 'en' ? `Supplementary figure ${visual.locator.figure}` : `补充文件图${visual.locator.figure}`;
-    return supplementary ? (language === 'en' ? `Supplementary p. ${visualPage(visual)}` : `补充材料第${visualPage(visual)}页`)
+    return isSupplementarySource(source) ? (language === 'en' ? `Supplementary p. ${visualPage(visual)}` : `补充材料第${visualPage(visual)}页`)
       : (language === 'en' ? `Original p. ${visualPage(visual)}` : `原文第${visualPage(visual)}页`);
   }
   const visualSourceHref = (target, visual) => href(target, visualSources.get(visual.id)) + (visual.locator?.kind === 'docx-figure' ? '' : '#page=' + visualPage(visual));
@@ -334,10 +336,14 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
     }).join('') + (indexBeforeMethods ? '' : '\n');
     const resolveReferences = text => text.replace(/\[([^\]\n]+)\]\((apa-[^)]+)\)/g, (_, text, reference) => {
       let destination;
-      const source = /^apa-source:([a-z][a-z0-9-]*)#page=([1-9][0-9]*)$/.exec(reference);
+      const source = /^apa-source:([a-z][a-z0-9-]*)(?:#page=([1-9][0-9]*))?$/.exec(reference);
       const visual = /^apa-visual:([a-z][a-z0-9-]*)$/.exec(reference);
       const concept = /^apa-knowledge:([A-Za-z][A-Za-z0-9-]*)$/.exec(reference);
-      if (source && sources.has(source[1]) && Number.isSafeInteger(Number(source[2]))) destination = href(target, sources.get(source[1])) + '#page=' + source[2];
+      if (source && sources.has(source[1])) {
+        const [, id, page] = source;
+        if (page && Number.isSafeInteger(Number(page))) destination = href(target, sources.get(id)) + '#page=' + page;
+        if (page === undefined && isSupplementarySource(p.sources.find(row => row.id === id))) destination = href(target, sources.get(id));
+      }
       else if (visual) {
         const id = referencedVisualId(visual[1]);
         if (id) destination = visualLink(id);

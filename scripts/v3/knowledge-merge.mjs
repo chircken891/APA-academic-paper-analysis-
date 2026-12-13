@@ -8,7 +8,7 @@ import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
 import { freezePhase22Value } from './phase22-freeze.mjs';
 import { assertActiveGeneration, assertActiveIndexContract, assertRegisteredCommit, INDEX_READING_FIRST_PROFILE,
   KNOWLEDGE_ALIASES_PATH, normalizeIndexPath, parseRegisteredKnowledgeAliases, phase22GenerationPaths,
-  PHASE22_COMMIT_PATH, readRegisteredCommit, verifyReadingFirstPresentation } from './phase22-active-version.mjs';
+  PHASE22_COMMIT_PATH, readRegisteredCommit, verifyReadingFirstPresentation, inventoryStamp } from './phase22-active-version.mjs';
 import { readKnowledgeMergePreimages } from './phase22-publication.mjs';
 import { assertReadingFirstPublicationManifest, registeredResearchMapPaths } from './reading-first-index.mjs';
 import { bindPublishedKnowledgeReferences, registeredKnowledgeReference } from './reading-first-knowledge.mjs';
@@ -50,7 +50,6 @@ function toolHashes() {
     '../../Schema/phase22/publication-transaction.schema.json'].map(path => [path, sha(readFileSync(new URL(path, import.meta.url)))]));
 }
 
-function inventoryStamp(rows) { return rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) })); }
 function stamp(review) { return hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes }); }
 function freezeReview(result) {
   for (const row of result.outputInventory) Object.freeze(row);

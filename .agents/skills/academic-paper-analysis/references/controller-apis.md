@@ -56,7 +56,7 @@ An explicitly authorized reading-first continuation may adopt the source-languag
 
 ## Controller coordination boundary
 
-Controller must not parse, extract or read PDF bodies, pages or figures, including while waiting for MinerU. Monitor the original parser task and its logs/output readiness; retain that process and parser route. File existence, paths, byte lengths and SHA-256 are registration checks. Assign scientific interpretation and original-page checks to the existing responsible science roles. The targeted error lookups below concern control metadata and validation diagnostics and do not authorize Controller source reading.
+The Controller may inspect the text, pages and figures of user-specified PDFs in every APA reading, including while MinerU runs. Preserve explicit source assignments. For ungrouped files, inspect their content and match titles, authors, DOIs and supplement headings before dispatching one session per paper. Ask only about unresolved assignments. Keep the original MinerU job for formal parsing and the existing science roles and budget for scientific verification.
 
 ## Controller context budget
 

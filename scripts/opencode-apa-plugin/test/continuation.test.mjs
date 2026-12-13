@@ -38,8 +38,16 @@ async function fixture(t, changes = {}) {
     import { readFileSync } from 'node:fs';
     const report = JSON.parse(await readFile(${JSON.stringify(reportFile)}, 'utf8'));
     if (process.argv[2] === 'inspect-continuation') console.log(JSON.stringify(report));
+    else if (process.argv[2] === 'next') console.log(JSON.stringify({
+      action: 'complete', status: report.status, publishable: false, continuation: report,
+    }));
     else {
       const { authorization, kind } = JSON.parse(readFileSync(0, 'utf8'));
+      if (kind === 'inspect-runtime-rebind') {
+        console.log(JSON.stringify({ previous_runtime_fingerprint: report.checkpoint_fingerprint,
+          current_runtime_fingerprint: report.checkpoint_fingerprint }));
+        process.exit(0);
+      }
       if (kind !== 'authorize-continuation' || authorization.checkpoint_fingerprint !== report.checkpoint_fingerprint) {
         console.log(JSON.stringify({ error: { code: 'READING_FIRST_CONTINUATION_AUTHORIZATION_INVALID' } }));
         process.exit(1);
@@ -97,6 +105,11 @@ test('the original session selects 39 or 43 for the same five remaining actions'
     await assert.rejects(f.invoke('authorize-continuation', { approval: selected.approval_reply }), /APPROVAL_REQUIRED/);
     f.user('approval', selected.approval_reply);
     f.restart();
+    for (const args of [{total_limit:total}, {resume_verifier:true}]) {
+      await assert.rejects(f.invoke('authorize-continuation', args), error =>
+        error.code === 'APA_OPENCODE_CONTINUATION_OPTIONS_INVALID' && error.message.includes('只传 operation'));
+    }
+    assert.deepEqual(await f.events(), []);
     const approved = await f.invoke('authorize-continuation');
     f.restart();
     f.user('replayed-approval', selected.approval_reply);
@@ -122,6 +135,40 @@ test('a moved checkpoint requires a fresh selection and approval', async t => {
   f.user('next-selection', '43');
   const next = await f.invoke('inspect-continuation');
   assert.notEqual(next.proposal, first.proposal);
+  await assert.rejects(f.invoke('authorize-continuation'), /APPROVAL_REQUIRED/);
+  assert.deepEqual(await f.events(), []);
+});
+
+test('a continuation blocked by scientific scope stops with an explicit message and clears stale proposals', async t => {
+  const f = await fixture(t);
+  await f.invoke('inspect-continuation');
+  f.user('limit', '43');
+  const prior = await f.invoke('inspect-continuation');
+  assert.match(prior.proposal, /^sha256:/);
+  await f.changeReport({ can_continue: false, reason: 'READING_FIRST_CONTINUATION_SCIENCE_SCOPE_UNAUTHORIZED',
+    remaining_task_keys: [], required_additional_calls: null, recommended_additional_calls: null,
+    includes_local_review: false, max_additional_review_rounds: undefined, original_page_results_repair: undefined,
+    issues: [{ id: 'issue-1', detail: '需要核对范围。'.repeat(1500) }] });
+
+  const result = await f.invoke('next');
+  assert.equal(result.action, 'complete');
+  assert.equal(result.publishable, false);
+  assert.match(result.message, /当前没有可派发的续接动作/);
+  assert.match(result.message, /不要向用户索要续接批准、建议调整预算或重复调用续接工具/);
+  assert.match(result.message, /检查点指纹不能用作续接提案/);
+  const blocked = await f.invoke('inspect-continuation');
+  assert.equal(blocked.message, result.message);
+  assert.equal(blocked.can_continue, false);
+  assert.equal(blocked.remaining_action_count, 0);
+  assert.equal(blocked.budget.total_limit, report.budget.total_limit);
+  assert.equal(blocked.proposal, undefined);
+  assert.equal(blocked.approval_reply, undefined);
+  assert.equal(blocked.recommended_total_limit, undefined);
+  assert.equal(blocked.next_operation, undefined);
+  assert.equal(f.binding().continuationProposal, null);
+  assert.equal(f.binding().continuationLimitRequest, null);
+  f.user('prior-approval', prior.approval_reply);
+  f.user('checkpoint-approval', '批准续接 ' + checkpoint);
   await assert.rejects(f.invoke('authorize-continuation'), /APPROVAL_REQUIRED/);
   assert.deepEqual(await f.events(), []);
 });

@@ -89,7 +89,7 @@ async function projectFrom(snapshot, projectId, repoRoot) {
   if (!project) fail('WQ_PROJECT_NOT_REGISTERED', { project_id: projectId });
   const note = getCurrentNote(snapshot, project.path);
   const { readWritingProject } = await import('./writing-project.mjs');
-  const current = await readWritingProject({ repoRoot, projectId, generationId: snapshot.generation_id });
+  const current = await readWritingProject({ repoRoot, projectId, generationId: snapshot.generation_id, currentSnapshot: snapshot });
   if (current.content_sha256 !== note.sha256) fail('P23_CURRENT_CHANGED', { path: project.path });
   return { ...structuredClone(current.project), current_markdown: note.body.replace(/<!--[\s\S]*?-->/g, ''), sha256: note.sha256, citation_changes: current.diagnostics, section_changes: current.section_changes };
 }
@@ -110,7 +110,8 @@ export async function prepareSynthesisMaterials({ repoRoot, mode = 'answer', que
   let project = await projectFrom(snapshot, projectId, repoRoot);
   if (writingContext) {
     const { validateWritingProjectData } = await import('./writing-project.mjs');
-    await validateWritingProjectData({ repoRoot, generationId: snapshot.generation_id, projectData: writingContext.projectData, adoptedSources: writingContext.adoptedSources });
+    await validateWritingProjectData({ repoRoot, generationId: snapshot.generation_id, currentSnapshot: snapshot,
+      projectData: writingContext.projectData, adoptedSources: writingContext.adoptedSources });
     project = { ...structuredClone(writingContext.projectData), question, status: 'unsaved_context', ...(text(writingContext.current_markdown) ? { current_markdown: writingContext.current_markdown } : {}) };
   }
   if (['draft', 'review'].includes(mode) && !project) fail('WQ_PROJECT_CONTEXT_REQUIRED');

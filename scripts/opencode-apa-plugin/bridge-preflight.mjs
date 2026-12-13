@@ -52,7 +52,7 @@ function nativeDispatch(saved, schema, agents) {
   return dispatch;
 }
 
-async function selectedPython(root, parser) {
+export async function selectedPython(root, parser) {
   if (!parser?.runtime_home) return undefined;
   const executable = process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python';
   const path = resolve(root, parser.python ?? join(parser.runtime_home, 'venv', executable));

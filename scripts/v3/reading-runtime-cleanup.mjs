@@ -333,7 +333,7 @@ function verifiedBytes(bytes, row) {
 }
 
 async function archive(ctx, path, bytes, kind) {
-  const compressed = kind === 'historical';
+  const compressed = kind === 'historical' || ctx.compressEvidence === true;
   const body = compressed ? gzipSync(bytes) : bytes;
   const directory = join(ctx.evidenceRoot, 'host', 'runtime-cleanup');
   await inspectPath(ctx.repoRoot, directory, 'directory', { create: true });
@@ -355,7 +355,7 @@ async function currentPaths(ctx) {
   const visit = value => {
     if (typeof value === 'string') {
       const path = resolve(ctx.repoRoot, value);
-      if (inside(temporary, path) || inside(snapshots, path)) paths.push(path);
+      if (inside(temporary, path) || inside(snapshots, path) || ctx.protectEval && inside(join(ctx.repoRoot, 'Eval'), path)) paths.push(path);
     } else if (value && typeof value === 'object') Object.values(value).forEach(visit);
   };
   visit(current.generation);
@@ -714,12 +714,137 @@ async function deleteRetired(ctx, plan, { base, targets }, claim) {
   return { retained, removed, snapshots };
 }
 
+async function prepareEvalInventory(ctx, controller, plan, terminal) {
+  const { runId, runRoot } = ctx;
+  const { data, actor } = controller;
+  const setup = data.prepared.runControl.reading_first_binding.configured_setup;
+  const archived = plan.archives.find(row => row.kind === 'reading-host-record');
+  const head = archived && resolve(ctx.repoRoot, archived.original_path);
+  if (!head || !inside(join(runRoot, 'control'), head)) fail('READING_EVAL_HEAD_REQUIRED');
+  const bytes = await readFile(head);
+  if (!verifiedBytes(bytes, archived)) fail('READING_EVAL_HEAD_CHANGED');
+  const checkpoint = JSON.parse(bytes);
+  const { registeredEvalOutputs } = await import('./reading-eval-outputs.mjs');
+  const { files, retained } = await registeredEvalOutputs({ ...ctx, controller: data, checkpoint });
+  const protectedRefs = new Set();
+  // Rebind approvals and host transfers can refer to an entire earlier receipt chain.
+  for (const name of await readdir(join(runRoot, 'control'))) {
+    if (!/^session-state-\d+\.json$/.test(name)) continue;
+    const session = await readRecord(runRoot, join(runRoot, 'control', name));
+    for (const match of JSON.stringify(session).matchAll(/reading-checkpoint-\d+(?:\.json)?/g)) {
+      protectedRefs.add(match[0].replace(/\.json$/, ''));
+    }
+  }
+  const tasks = data.brokerConfig.authorized_bindings.filter(row => row.run_id === runId && row.actor_id === actor
+    && row.role === 'control' && /^[1-9]\d*$/.test(row.revision)
+    && row.artifact_path === 'control/reading-checkpoint-' + row.revision + '.json').sort((a,b) => a.revision-b.revision);
+  let foundHead = false;
+  for (const task of tasks) {
+    const id = 'reading-checkpoint-' + task.revision;
+    const receipt = await readRecord(runRoot, join(runRoot, '.phase21-receipts', id + '.json'));
+    if (!receipt || receipt.schema_version !== 'phase21-owned-artifact-receipt-1.0' || receipt.artifact_id !== id
+      || receipt.run_id !== runId || receipt.owner_actor_id !== actor || receipt.role !== 'control'
+      || receipt.path !== task.artifact_path || receipt.revision !== task.revision || !hashValue(receipt.sha256)) {
+      fail('READING_EVAL_CHECKPOINT_RECEIPT', { id });
+    }
+    const path = join(runRoot, task.artifact_path);
+    if (path === head) {
+      if (!verifiedBytes(bytes, receipt)) fail('READING_EVAL_HEAD_CHANGED');
+      foundHead = true;
+      break;
+    }
+    if (Number(task.revision) <= 3 || protectedRefs.has(id)) {
+      retained.push({ path, reason: 'bootstrap-or-bound-checkpoint' });
+    } else {
+      files.push({ path, kind: 'checkpoint', sha256: receipt.sha256, byte_length: receipt.byte_length });
+    }
+  }
+  if (!foundHead) fail('READING_EVAL_HEAD_REQUIRED');
+  for (const row of files) assertCleanupOutput(ctx, row);
+  return { run_id: runId, policy: setup.eval_retention, publication: terminal.publication,
+    head: { path: head, sha256: archived.sha256 }, files, retained };
+}
+
+// Recheck the durable queue and the producer's sealed inventory under the same per-run lock as publication.
+export async function consumeReadingEvalPlan({ repoRoot, runId }) {
+  const runRoot = join(repoRoot, 'Eval', 'apa-v3', 'runs', runId);
+  const ctx = await bindRun({ repoRoot, runId, runRoot });
+  if (ctx.runRoot !== ctx.evidenceRoot || !await inspectPath(ctx.repoRoot, runRoot, 'directory')) fail('READING_EVAL_RUN');
+  return withReadingRuntimeConsumer(ctx, async () => {
+    const { evalRetentionPolicy, validatedEvalPolicy } = await import('./reading-eval-policy.mjs');
+    const { readEvalPublicationGate } = await import('./reading-eval-retention.mjs');
+    const file = join(runRoot, 'eval-retention-plan.json');
+    const observe = path => [path, pathState(repoRoot, path, 'file')?.version];
+    const anchors = [join(runRoot, 'control', 'science-state.json'), join(runRoot, TERMINAL_FILE),
+      join(runRoot, RESULT_FILE), join(runRoot, 'publication', 'VERIFICATION.json'), join(repoRoot, 'AGENTS.md'),
+      join(repoRoot, '.runtime', 'apa-publication-queue', 'publication-queue.json')].map(observe);
+    const gate = await readEvalPublicationGate({ repoRoot, runId });
+    if (!gate.ready) return gate;
+    const result = await readRecord(runRoot, join(runRoot, RESULT_FILE));
+    const policy = validatedEvalPolicy(result?.eval_retention);
+    if (!policy || result.status !== 'complete' || result.run_id !== runId || result.terminal !== 'published'
+      || !json(result).equals(json(gate.cleanup))) fail('READING_EVAL_PLAN_REQUIRED');
+    const terminal = await readReadingRuntimeTerminal(ctx);
+    if (terminal?.status !== 'published' || terminal.publication.transaction_id !== gate.transaction_id
+      || terminal.publication.generation !== gate.generation) fail('READING_EVAL_PUBLICATION_CHANGED');
+    await publicationEvidence(ctx, terminal.publication);
+    const controller = await readCleanupController(ctx);
+    const binding = controller?.data.prepared.runControl.reading_first_binding;
+    const science = result.archives.find(row => row.kind === 'science-host-record');
+    if (!binding || !science || !verifiedBytes(controller.bytes, science)
+      || !json(binding.configured_setup.eval_retention).equals(json(policy))) fail('READING_EVAL_HEAD_CHANGED');
+    let digest = gate.plan_sha256;
+    if (!digest && result.eval_retention.status === 'retained') {
+      // A transient producer failure may precede the first seal. Keep the queue and terminal receipts immutable.
+      const retry = join(runRoot, 'eval-retention-retry.json');
+      const cleanup_sha256 = sha(json(result));
+      if (!await inspectPath(runRoot, retry, 'file')) {
+        const bytes = json(await prepareEvalInventory(ctx, controller, result, terminal));
+        await writeImmutable(file, bytes);
+        await writeImmutable(retry, json({ cleanup_sha256, plan_sha256: sha(bytes) }));
+      }
+      anchors.push(observe(retry));
+      const seal = await readRecord(runRoot, retry);
+      if (seal?.cleanup_sha256 !== cleanup_sha256) fail('READING_EVAL_PLAN_CHANGED');
+      digest = seal.plan_sha256;
+    }
+    anchors.push(observe(file));
+    const plan = await readRecord(runRoot, file);
+    if (!hashValue(digest) || plan?.run_id !== runId || sha(json(plan)) !== digest
+      || !json(plan.policy).equals(json(policy)) || !json(plan.publication).equals(json(terminal.publication))) {
+      fail('READING_EVAL_PLAN_CHANGED');
+    }
+    anchors.push(observe(plan.head.path));
+    if (!await inspectPath(runRoot, plan.head.path, 'file')
+      || sha(await readFile(plan.head.path)) !== plan.head.sha256) fail('READING_EVAL_HEAD_CHANGED');
+    const protection = await captureProtection({ ...ctx, protectEval: true });
+    if (!protection || protection.refs.some(row => row.run_id === runId)) fail('READING_EVAL_BUSY');
+    const paths = [...protection.paths, ...gate.protectedPaths];
+    const execute = policy.mode === 'automatic' && evalRetentionPolicy(repoRoot).mode === 'automatic';
+    const checkGuard = row => !protects(paths, row.path) && protection.current()
+      && anchors.every(([path, version]) => version && pathState(repoRoot, path, 'file')?.version === version);
+    const { reclaimEvalFiles } = await import('./reading-eval-storage.mjs');
+    const { rows, ...summary } = await reclaimEvalFiles({ ...ctx, files: plan.files, execute, checkGuard });
+    const details = { ...summary, plan_sha256: digest, kept: plan.retained.length,
+      eligible_bytes: rows.reduce((n,row) => n + (row.status === 'eligible' ? row.byte_length : 0), 0),
+      blocked: rows.filter(row => ['pending','retryable'].includes(row.status)).map(({path,code}) => ({path,code})) };
+    if (summary.status === 'complete') {
+      const { newly_removed, newly_removed_bytes, newly_archived_bytes, peak_additional_bytes, ...stable } = details;
+      await writeImmutable(join(runRoot, 'eval-retention-result.json'), json(stable));
+    }
+    return details;
+  });
+}
+
 async function finishCleanup(ctx, manifest, terminal, ref) {
   const resultPath = join(ctx.runRoot, RESULT_FILE), planPath = join(ctx.runRoot, PLAN_FILE);
   const previous = await readRecord(ctx.runRoot, resultPath);
   if (previous) return previous;
   const controller = await readCleanupController(ctx);
   ctx.readOnlySources = readOnlyCleanupSources(controller?.data);
+  const policy = controller?.data.prepared.runControl.reading_first_binding.configured_setup?.eval_retention;
+  ctx.compressEvidence = policy?.profile === 'reading-eval-retention-1.0' && policy.mode === 'automatic' && terminal.status === 'published'
+    && (await import('./reading-eval-policy.mjs')).evalRetentionPolicy(ctx.repoRoot).mode === 'automatic';
   let plan = await readRecord(ctx.runRoot, planPath);
   if (!plan) {
     if (!ref) fail('READING_RUNTIME_SNAPSHOT_REFERENCE_REQUIRED');
@@ -766,7 +891,20 @@ async function finishCleanup(ctx, manifest, terminal, ref) {
   }
   checkRetirementRecord(ctx, claim, retirement.targets, RETIRED_FILE);
   const { retained, removed, snapshots } = await deleteRetired(ctx, plan, retirement, claim);
+  // Freeze the exact producer inventory before publishing the cleanup receipt. No Eval files are removed here.
+  let retention;
+  if (policy && terminal.status === 'published' && ctx.evidenceRoot === ctx.runRoot) {
+    try {
+      const inventory = await prepareEvalInventory(ctx, controller, plan, terminal);
+      const bytes = json(inventory);
+      await writeImmutable(join(ctx.runRoot, 'eval-retention-plan.json'), bytes);
+      retention = { ...policy, plan_sha256: sha(bytes), count: inventory.files.length };
+    } catch (error) {
+      retention = { ...policy, status: 'retained', code: error.code ?? error.message };
+    }
+  }
   const result = { profile: PROFILE, status: 'complete', run_id: ctx.runId, terminal: terminal.status,
+    ...(retention ? { eval_retention: retention } : {}),
     snapshot_hash: manifest.snapshot_hash, snapshot_status: snapshots[0].status, snapshots, removed, retained, archives: plan.archives };
   await writeImmutable(resultPath, json(result));
   return result;

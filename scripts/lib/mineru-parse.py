@@ -18,7 +18,12 @@ def main():
     from mineru.parser.writer import DataWriter, FileBasedDataWriter
     from mineru.render import render_content_list
 
-    result = parse(args.source, tier=args.tier, page_range=args.pages)
+    if args.source.suffix.lower() == '.docx':
+        if args.pages != 'all':
+            arguments.error('DOCX input requires full-document parsing.')
+        result = parse(args.source, tier=args.tier)
+    else:
+        result = parse(args.source, tier=args.tier, page_range=args.pages)
     if args.read_only_input:
         output = args.output.absolute()
         if output.resolve() != output:

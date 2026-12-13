@@ -4,8 +4,9 @@ import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectApaConfig, resolveApaConfig } from '../lib/apa-config.mjs';
-import { DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, configuredReadingProfile, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
+import { CURRENT_REVISION_SUBMISSION, DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, configuredReadingProfile, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
 import { SOURCE_ONLY_LANGUAGE_HANDOFF } from './reading-language-handoff.mjs';
+import { evalRetentionPolicy } from './reading-eval-policy.mjs';
 import { deriveConfiguredMaxCalls } from './configured-reading.mjs';
 import { createConfiguredApaRoleModelPolicy, validHostApiAuthorization } from '../apa-model-policy.mjs';
 import { assertReadingFirstRegisteredSourcesCurrent } from './reading-first-publication.mjs';
@@ -88,31 +89,29 @@ function sameBibliography(a, b) {
   return null;
 }
 
-function rejectDuplicates(rows, registered, metadata) {
+function rejectDuplicateMember(row, earlierRows, registered, metadata) {
   const published = [...metadata.sources, ...metadata.rawSources];
   const objects = registered?.generation.objects.filter(row => row.kind === 'asset' && row.path.startsWith('Clippings/')) ?? [];
-  for (const [index, row] of rows.entries()) {
-    const { input, sources = [] } = row;
+  const { input, sources = [] } = row;
+  for (const source of sources) {
+    const match = [...objects, ...published].find(item => item.sha256 === source.sha256);
+    if (match) fail('READING_BATCH_DUPLICATE_SOURCE', { source: source.path, existing: match.path, basis: 'sha256' });
+  }
+  const paper = registered?.generation.papers.find(item => item.paper_id === input.paperId);
+  if (paper) fail('READING_BATCH_DUPLICATE_SOURCE', { source: input.pdf, existing: paper.paper_id, basis: 'paper_id' });
+  for (const existing of published) {
+    const basis = sameBibliography(input, existing);
+    if (basis) fail('READING_BATCH_DUPLICATE_SOURCE', { source: input.pdf, existing: existing.path, basis });
+  }
+  for (const earlier of earlierRows) {
+    const basis = input.pdf === earlier.input.pdf ? 'path'
+      : input.paperId && input.paperId === earlier.input.paperId ? 'paper_id'
+      : sameBibliography(input, earlier.input);
+    if (basis) fail('READING_BATCH_DUPLICATE_SOURCE', { source: input.pdf, existing: earlier.input.pdf, basis });
     for (const source of sources) {
-      const match = [...objects, ...published].find(item => item.sha256 === source.sha256);
-      if (match) fail('READING_BATCH_DUPLICATE_SOURCE', { source: source.path, existing: match.path, basis: 'sha256' });
-    }
-    const paper = registered?.generation.papers.find(item => item.paper_id === input.paperId);
-    if (paper) fail('READING_BATCH_DUPLICATE_SOURCE', { source: input.pdf, existing: paper.paper_id, basis: 'paper_id' });
-    for (const existing of published) {
-      const basis = sameBibliography(input, existing);
-      if (basis) fail('READING_BATCH_DUPLICATE_SOURCE', { source: input.pdf, existing: existing.path, basis });
-    }
-    for (const earlier of rows.slice(0, index)) {
-      const basis = input.pdf === earlier.input.pdf ? 'path'
-        : input.paperId && input.paperId === earlier.input.paperId ? 'paper_id'
-        : sameBibliography(input, earlier.input);
-      if (basis) fail('READING_BATCH_DUPLICATE_SOURCE', { source: input.pdf, existing: earlier.input.pdf, basis });
-      for (const source of sources) {
-        const duplicate = earlier.sources?.find(item => item.sha256 === source.sha256
-          && (source.id === 'paper' || item.id === 'paper'));
-        if (duplicate) fail('READING_BATCH_DUPLICATE_SOURCE', { source: source.path, existing: duplicate.path, basis: 'sha256' });
-      }
+      const duplicate = earlier.sources?.find(item => item.sha256 === source.sha256
+        && (source.id === 'paper' || item.id === 'paper'));
+      if (duplicate) fail('READING_BATCH_DUPLICATE_SOURCE', { source: source.path, existing: duplicate.path, basis: 'sha256' });
     }
   }
 }
@@ -120,7 +119,7 @@ function rejectDuplicates(rows, registered, metadata) {
 function startupPrompt(marker, cli) {
   return [
     '请在独立会话继续此篇已批准的 APA 阅读。读取准备记录中的来源路径、SHA-256、预算、模型身份及已选指令版本。',
-    '按原单篇流程核对来源与本宿主能力，依据原文确定语言，再用已批准的来源准备解析证据和 scientificInput。',
+    '本篇主文与附件归属已确认。核对来源指纹与本宿主能力，沿用分组，按需预读。依据正式解析的主文核验语言。',
     '如宿主限流，保留会话、原检查点及宿主回传，按宿主允许的时间从原动作恢复。未知派发结果先核对原调用。',
     '准备完成后调用冻结代码中的 reading-session CLI create，传入冻结参数、实际宿主证据和科学输入。',
     JSON.stringify({ run_id: marker.run_id, run_root: marker.run_root, run_record: join(marker.run_root, BATCH_RUN_FILE), cli }),
@@ -149,7 +148,13 @@ export async function prepareReadingBatch({ vaultRoot, batchId = 'batch-' + rand
     rows.push(row);
     try {
       row.sources.push(await identifySource(input.pdf, 'paper', true));
-      for (const [i, path] of (input.supplements ?? []).entries()) row.sources.push(await identifySource(path, 'supplement-' + (i + 1), false));
+      for (const path of new Set(input.supplements ?? [])) {
+        const supplement = await identifySource(path, 'supplement-' + row.sources.length, false);
+        if (supplement.sha256 === row.sources[0].sha256) fail('READING_BATCH_DUPLICATE_SOURCE',
+          { source: supplement.path, existing: row.sources[0].path, basis: 'sha256' });
+        if (!row.sources.some(item => item.sha256 === supplement.sha256)) row.sources.push(supplement);
+      }
+      rejectDuplicateMember(row, rows.slice(0, index).filter(earlier => !earlier.error), registered, metadata);
       row.options = budgetOptions(input, defaults, inspection.config.reading.presentation_mode);
       const { roles } = resolveApaConfig({ config: inspection.config, repoRoot: root, mainSession: row.options.sessionContext,
         hostProfile: input.hostProfile ?? defaults.hostProfile, sourceLanguage: row.options.sourceLanguage });
@@ -160,12 +165,14 @@ export async function prepareReadingBatch({ vaultRoot, batchId = 'batch-' + rand
       row.error = { code: errorCode(error), ...(error.details ? { details: error.details } : {}) };
     }
   }
-  rejectDuplicates(rows, registered, metadata);
   const location = await batchLocation(root, batchId, true);
   let manifest, firstRunRoot;
   const runsRoot = resolve(root, inspection.config.paths.runs);
+  const evalRetention = evalRetentionPolicy(root);
   const result = { schema_version: PROFILE, batch_id: batchId, vault_root: root, runs_root: runsRoot, snapshot_hash: null,
-    papers: rows.map(row => ({ run_id: row.runId, run_root: row.runRoot, status: 'preparing' })) };
+    papers: rows.map(row => ({ run_id: row.runId, run_root: row.runRoot, status: 'preparing',
+      source_paths: [row.input.pdf, ...new Set(row.input.supplements ?? [])],
+      ...(row.input.sourceMessageId ? {source_message_id: row.input.sourceMessageId} : {}) })) };
   try {
     await writeFile(location, batchRecord(result), { flag: 'wx' });
   } catch (error) {
@@ -179,6 +186,12 @@ export async function prepareReadingBatch({ vaultRoot, batchId = 'batch-' + rand
       if (row.error) throw row.error;
       const prepared = prepareReadingSources({ repoRoot: root, scientificInput: { sources: sources.map(
         (source, index) => index === 0 ? { ...source, doi: input.doi, title: input.title } : source) }, sourceMatchMetadata: metadata });
+      if (input.groupingIdentity !== undefined && (typeof input.groupingIdentity !== 'string'
+        || normalize(input.groupingIdentity).length < 8 || input.groupingIdentity.length > 900
+        || !Array.isArray(input.groupingHashes) || input.groupingHashes.length !== prepared.scientificInput.sources.length
+        || prepared.scientificInput.sources.some((item, i) => item.sha256 !== input.groupingHashes[i]))) {
+        fail('APA_OPENCODE_GROUPED_SOURCE_CHANGED');
+      }
       assertReadingSourceOutputPath(runRoot, prepared.source_locations, { tree: true, vaultRoot: root });
       await mkdir(runsRoot, { recursive: true });
       await directory(runsRoot);
@@ -189,9 +202,14 @@ export async function prepareReadingBatch({ vaultRoot, batchId = 'batch-' + rand
           marker = { schema_version: 'reading-batch-run-1.0', vault_root: root, batch_id: batchId,
             run_id: runId, run_root: runRoot, snapshot_hash: captured.snapshot_hash, snapshot_fingerprint: captured.fingerprint,
             configuration_fingerprint: inspection.fingerprint, options,
+            eval_retention: evalRetention,
             ...(row.frozenRolePolicy ? { role_model_policy: row.frozenRolePolicy } : {}),
+            ...(input.sourceMessageId ? {source_message_id: input.sourceMessageId} : {}),
+            source_grouping: input.groupingIdentity ? { basis: 'first-page', identity: input.groupingIdentity,
+              ...(['en', 'zh-CN'].includes(input.firstPageHint) ? {language_hint:input.firstPageHint} : {}) }
+              : { basis: 'explicit' },
             sources: prepared.scientificInput.sources, source_access: READ_ONLY_SOURCE_ACCESS, source_locations: prepared.source_locations,
-            ...(isContentCompleteReadingProfile(options.instructionProfile) ? { language_handoff: SOURCE_ONLY_LANGUAGE_HANDOFF } : {}),
+            ...(isContentCompleteReadingProfile(options.instructionProfile) ? { language_handoff: SOURCE_ONLY_LANGUAGE_HANDOFF, revision_submission_profile: CURRENT_REVISION_SUBMISSION } : {}),
             ...(input.paperId ? { paper_id: input.paperId } : {}) };
           const bytes = batchRecord(marker);
           writeFileSync(join(runRoot, BATCH_RUN_FILE), bytes, { flag: 'wx' });
@@ -225,19 +243,33 @@ function rawRows(record) {
   })).filter(row => typeof row.path === 'string' && row.path.startsWith('Raw/'));
 }
 
-async function paperStatus(root, row, queue) {
+async function paperStatus(root, row, queue, batchId) {
   const initial = projectBatchCheckpoint({ runId: row.run_id, stage: 'prepare', status: row.status, budget: {
     total_limit: row.budget?.max_total_calls, total_used: row.status === 'prepared' ? 0 : null,
     observed_calls: row.status === 'prepared' ? 0 : null, issued_unconfirmed: row.status === 'prepared' ? 0 : null,
     remaining_total: row.budget?.max_total_calls,
   } });
-  let summary = initial, raw = [], publication = null, terminalStatus = null;
+  const queueIndex = queue.findIndex(item => item.run === row.run_id);
+  const entry = queue[queueIndex];
+  let summary = initial, raw = [], publication = null, verification = null, terminalStatus = null;
   if (row.status === 'prepared') {
     try {
       if (!isAbsolute(row.run_root) || await realpath(row.run_root) !== row.run_root) fail('READING_BATCH_RUN_RECORD_INVALID');
       summary = await readBatchCheckpoint(row.run_root, row.run_id) ?? initial;
       const verified = await readBatchJson(join(root, 'Eval', 'apa-v3', 'runs', row.run_id, 'publication', 'VERIFICATION.json'));
       if (verified?.status === 'passed') {
+        if (verified.ok === true && verified.transaction_id && verified.generation
+          && /^sha256:[0-9a-f]{64}$/u.test(verified.hashes?.review_hash)
+          && /^sha256:[0-9a-f]{64}$/u.test(verified.hashes?.output_inventory_hash)
+          && (!entry || entry.status === 'published' && entry.result?.transaction_id === verified.transaction_id
+            && entry.result?.generation === verified.generation)
+          && Array.isArray(verified.verified_files) && verified.verified_files.length
+          && verified.verified_files.every(file => typeof file?.path === 'string' && /^sha256:[0-9a-f]{64}$/u.test(file.sha256)
+            && Number.isSafeInteger(file.byte_length) && file.byte_length >= 0)) {
+          verification = { transaction_id: verified.transaction_id, generation: verified.generation, status: 'passed',
+            verified_file_count: verified.verified_files.length, review_hash: verified.hashes?.review_hash,
+            output_inventory_hash: verified.hashes?.output_inventory_hash, derived_approval: Boolean(verified.rebase_record_path), path: 'Eval/apa-v3/runs/' + row.run_id + '/publication/VERIFICATION.json' };
+        }
         raw = rawRows(verified);
         publication = 'published';
       }
@@ -249,8 +281,6 @@ async function paperStatus(root, row, queue) {
       summary = { ...initial, status: 'status_unavailable', error: errorCode(error) };
     }
   }
-  const queueIndex = queue.findIndex(item => item.run === row.run_id);
-  const entry = queue[queueIndex];
   if (entry?.status === 'published') {
     raw = rawRows(entry.result);
     publication = 'published';
@@ -259,6 +289,10 @@ async function paperStatus(root, row, queue) {
     delete summary.action_id;
     summary = { ...summary, ...(publication ? { stage: 'publication' } : {}), status: publication ?? terminalStatus,
       pending_decision: null, next_action: null, task: null };
+  } else if (['queued', 'deferred', 'applying'].includes(entry?.status)) {
+    delete summary.action_id;
+    summary = { ...summary, stage: 'publication', status: entry.status, task: null, pending_decision: null,
+      next_action: entry.status === 'deferred' ? 'resolve-dependency' : 'wait', error: entry.error?.code ?? null };
   } else if (entry?.status === 'awaiting_reapproval') {
     delete summary.action_id;
     summary = { ...summary, stage: 'publication', status: entry.status, next_action: 'await-user', task: null,
@@ -269,8 +303,15 @@ async function paperStatus(root, row, queue) {
   }
   const error = row.error?.code;
   return { ...summary,
-    ...(error ? { error } : {}),
-    publication_queue: entry ? { status: entry.status, position: entry.status === 'published' ? null
+    ...(error ? { error, ...(row.error.details ? { error_details_ref: '.runtime/apa-reading-batches/' + batchId + '.json',
+      match_basis: row.error.details.basis } : {}) } : {}), verification,
+    publication_queue: entry ? { status: entry.status, approval_sha256: entry.approval_sha256, authorization_id: entry.authorization_id,
+      ...(entry.error?.code ? {reason: String(entry.error.code).slice(0,128)} : {}),
+      ...(entry.actual_position ? {actual_position:entry.actual_position} : {}),
+      ...(entry.bypassed_runs?.length ? {bypassed_count:entry.bypassed_runs.length} : {}),
+      ...(entry.error?.details?.dependencies?.length ? {dependency_count:entry.error.details.dependencies.length} : {}),
+      ...(entry.origin_authorization_id ? {origin_authorization_id: entry.origin_authorization_id} : {}),
+      proposal_sha256: entry.proposal_sha256, hashes: entry.hashes, position: entry.status === 'published' ? null
       : queue.slice(0, queueIndex + 1).filter(item => item.status !== 'published').length } : null,
     raw_supplement_count: raw.length, raw,
   };
@@ -286,11 +327,17 @@ export async function readReadingBatchStatus({ vaultRoot, batchId } = {}) {
     || batch.papers.some(row => !identifier(row.run_id) || row.run_root !== join(batch.runs_root, row.run_id))) {
     fail('READING_BATCH_RECORD_INVALID', { batch_id: batchId });
   }
-  const { entries } = await readReadingFirstPublicationQueue({ vaultRoot: root });
-  const papers = await Promise.all(batch.papers.map(row => paperStatus(root, row, entries)));
+  const { entries, approvals } = await readReadingFirstPublicationQueue({ vaultRoot: root });
+  const byApproval = new Map(approvals.map(approval => [approval.authorization.authorization_id, approval]));
+  const queue = entries.map(entry => {
+    const approval = byApproval.get(entry.authorization_id);
+    const approved = approval?.proposal.entries.find(row => row.input.run === entry.run);
+    return {...entry, proposal_sha256: approval?.proposal_sha256, hashes: approved?.original.summary.hashes};
+  });
+  const papers = await Promise.all(batch.papers.map(row => paperStatus(root, row, queue, batchId)));
   const raw_supplements = papers.flatMap(row => row.raw.map(item => ({ run_id: row.run_id, ...item })));
   const summaries = papers.map(({ raw, ...row }) => row);
   if (summaries.some(row => Buffer.byteLength(JSON.stringify(row), 'utf8') > 8192)) fail('READING_BATCH_SUMMARY_SIZE_EXCEEDED');
   return { schema_version: PROFILE, batch_id: batchId, snapshot_hash: batch.snapshot_hash,
-    papers: summaries, raw_supplements };
+    publication_complete: summaries.length > 0 && summaries.every(row => row.verification?.status === 'passed'), papers: summaries, raw_supplements };
 }

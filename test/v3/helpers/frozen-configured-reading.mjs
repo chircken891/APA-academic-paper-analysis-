@@ -82,3 +82,18 @@ export async function createFrozenReading23(options) {
   const input = { ...options, instructionProfile: 'configured-reading-2.3' };
   return createReadingSession(input, await prepareReadingSessionExecution(input));
 }
+
+export async function createFrozenRevision11Reading24(options) {
+  const checkout = join(options.repoRoot, 'frozen-reading-24-revision-11');
+  for (const path of ['scripts', 'Schema', 'prompts', 'docs/apa-v3', 'Templates/apa-v3', 'package.json']) {
+    await cp(join(codeRoot,path),join(checkout,path),{recursive:true});
+  }
+  const file = join(checkout,'scripts/lib/reading-profiles.mjs');
+  const source = await readFile(file,'utf8');
+  const frozen = source.replace(/^(export const CURRENT_REVISION_SUBMISSION = )'reading-revision-1\.2';/m,"$1'reading-revision-1.1';");
+  assert.notEqual(frozen,source);
+  await writeFile(file,frozen);
+  const {prepareReadingSessionExecution} = await import(pathToFileURL(join(checkout,'scripts/v3/reading-session-cli.mjs')).href);
+  const input = {...options,instructionProfile:currentProfile};
+  return createReadingSession(input,await prepareReadingSessionExecution(input));
+}

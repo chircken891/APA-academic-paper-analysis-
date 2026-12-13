@@ -14,7 +14,7 @@ export function createPreparation({ directory, runNode }) {
         runId, sessionID: binding.sessionID, activationMessageID: binding.activationMessageID,
         paths: binding.sourcePaths, authorized: Boolean(budget?.authorizationId && budget?.maxTotalCalls),
         authorizationId: budget?.authorizationId, hostProfile: host?.hostProfile, language,
-        codeRoot: binding.batchMemberCodeRoot, frozenLanguage: binding.batchMemberSourceLanguage,
+        codeRoot: binding.batchMemberCodeRoot, firstPageHint: binding.sourceGrouping?.language_hint, frozenLanguage: binding.batchMemberSourceLanguage,
         configurationFingerprint: binding.batchMemberConfigurationFingerprint,
       };
       return runNode([worker, 'prepare', directory], { input: request, cwd: directory });

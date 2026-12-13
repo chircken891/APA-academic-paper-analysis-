@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { access, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import test from 'node:test';
 import { createBridge } from '../bridge.mjs';
-import { createNodeRunner } from '../bridge-runtime.mjs';
 import { createRoles } from '../roles.mjs';
 
 const checkout = fileURLToPath(new URL('../../../', import.meta.url));
@@ -17,7 +18,7 @@ const parentID = 'ses_bilingualparent';
 const rolesOrder = ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'integration',
   'english-writer', 'translation', 'reading-editor', 'independent-verifier'];
 
-async function createProject(t, report) {
+async function createProject(t) {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'APA 双语 '));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const code = ['scripts', 'Schema', 'prompts', 'docs/apa-v3', 'Templates/apa-v3', 'config/opencode-go-models.json', 'package.json'];
@@ -56,29 +57,21 @@ async function createProject(t, report) {
     file_read: observed, input: observed, results_tools: {
       python: { ...observed, path: python }, libraries: { ...observed, names: ['fitz'] }, visual_read: observed, file_read: observed,
     } };
-  const runId = 'bilingual-fixture';
-  const runRoot = join(directory, 'runs', runId);
   const clippings = join(directory, 'Clippings');
-  const paper = join(clippings, '虚构 阈值.pdf');
-  const sourceBytes = Buffer.from('Synthetic paper: validation fold thresholds of 4 and 8, fixed threshold of 6; 8 of 10 in the independent cohort.');
   await mkdir(clippings);
-  await writeFile(paper, sourceBytes);
-  const source = { id: 'paper', path: paper, sha256: sha(sourceBytes), byte_length: sourceBytes.length };
-  report.source_sha256 = source.sha256;
-  const createInput = { repoRoot: directory, runId, sourceLanguage: 'en', maxCalls: 8, maxTotalCalls: 14,
-    includeRepairs: true, sessionContext: { model: 'fixture/local' }, evidence, hostProfile, authorizationId: 'bilingual-synthetic',
-    scientificInput: { profile: 'reading-first-1.0', identity: { run_id: runId, paper_id: 'pap_' + source.sha256.slice(7,39) },
-      sources: [source], context: 'Synthetic held-out cohort reading fixture.', role_artifacts: rolesOrder.slice(0,6) } };
-  const { runNode } = createNodeRunner(directory, process.execPath);
-  const action = await runNode([join(directory, 'scripts', 'v3', 'reading-session-cli.mjs'), 'create', '--input', '-',
-    '--export-dir', join(directory, '.tmp', 'opencode-apa-plugin', runId, 'actions')], { input: createInput });
-  const main = { runId, runRoot, sessionID: parentID, kind: 'main', activationConfirmed: true, pendingAction: action,
-    runtimeEvent: { kind: 'runtime-evidence', hostProfile, evidence } };
-  return { directory, runId, runRoot, source, main, action };
+  const papers = await Promise.all(['河流队列','湖泊队列'].map(async (name,index)=>{
+    const pdf = join(clippings,name+'.pdf');
+    const supplement = join(clippings,(index===0 ? '湖泊附件名' : '河流附件名')+'.pdf');
+    await writeFile(pdf,'Synthetic paper '+index+': fold thresholds 4 and 8, fixed threshold 6, 8 of 10 in a separate cohort.');
+    await writeFile(supplement,'Synthetic supplement '+index+': methods appendix for '+name+'.');
+    return {pdf,supplements:[supplement]};
+  }));
+  return {directory,papers,hostProfile,evidence};
 }
 
 function adaptHost(directory, main) {
   const bridge = createBridge({ directory, options: { nodePath: process.execPath } });
+  const parentID = main.sessionID;
   const bindings = new Map([[parentID, main]]), sessions = new Map();
   const updateBinding = async (id, update) => {
     const next = await update(bindings.get(id));
@@ -89,17 +82,74 @@ function adaptHost(directory, main) {
     assert.equal(await roles.authorize({ binding: bindings.get(event.sessionID), event }), true,
       'permission denied: ' + JSON.stringify(event));
   } } };
-  const roles = createRoles({ directory, ctx, bridge, loadBinding: async id => bindings.get(id), updateBinding,
-    getSession: async id => sessions.get(id) });
+  let roles;
+  const restartRoles = () => {
+    roles = createRoles({ directory, ctx, bridge, loadBinding: async id => bindings.get(id), updateBinding,
+      getSession: async id => sessions.get(id) });
+  };
+  restartRoles();
   const controller = () => bindings.get(parentID);
-  const host = { sessionID: parentID, saveBinding: async value => bindings.set(parentID, value) };
+  const host = { ...batchHost(parentID), saveBinding: async value => bindings.set(parentID, value) };
   const invoke = operation => bridge.invoke({ operation, binding: controller(), host });
-  return { bridge, bindings, controller, host, invoke, roles, sessions };
+  return { bridge, bindings, controller, host, invoke, get roles() { return roles; }, sessions, restartRoles };
+}
+
+const model = {id:'local',providerID:'fixture'};
+const batchHost = sessionID => ({sessionID,hostContext:{model},getSession:async id=>({id,model})});
+
+async function prepareBatch(fixture,report) {
+  const {directory,papers,hostProfile,evidence} = fixture;
+  const bridge = createBridge({directory,options:{nodePath:process.execPath}});
+  const runtimeEvent = sessionID => ({kind:'runtime-evidence',hostProfile,
+    evidence:{...evidence,current_host:{...evidence.current_host,session_id:sessionID}}});
+  const origin = {kind:'main',sessionID:parentID,activationConfirmed:true,activationMessageID:'bilingual-batch',
+    sourcePaths:[papers[1].supplements[0],papers[0].pdf,papers[0].supplements[0],papers[1].pdf],papers,
+    runtimeEvent:runtimeEvent(parentID),
+    admittedMessages:[{messageID:'budget',text:'授权每篇阅读 8 次任务，总调用 14 次'}]};
+  const batch = await bridge.invoke({operation:'batch-prepare',binding:origin,host:batchHost(parentID)});
+  assert.equal(batch.paper_count,2,JSON.stringify(batch));
+  assert.ok(batch.papers.every(row=>row.status==='prepared'),JSON.stringify(batch));
+  report.batch = {id:batch.batch_id,order:batch.papers.map(row=>row.run_id)};
+  const members = await Promise.all(batch.papers.map(async(row,index)=>{
+    const sessionID = 'ses_bilingual' + (index+1);
+    const host = batchHost(sessionID);
+    const main = {kind:'main',sessionID,activationConfirmed:true,activationMessageID:'batch-member-'+(index+1),
+      batchMember:{batchId:batch.batch_id,memberIndex:index+1},runtimeEvent:runtimeEvent(sessionID)};
+    const invoke = operation => bridge.invoke({operation,binding:main,host});
+    const admitted = await invoke('resume');
+    assert.equal(admitted.run_id,row.run_id,JSON.stringify(admitted));
+    assert.equal(admitted.status,'prepared',JSON.stringify(admitted));
+    const confirmed = await invoke('inspect-sources');
+    assert.equal(confirmed.status,'sources-confirmed',JSON.stringify(confirmed));
+    assert.equal(confirmed.first_page_extractions,0,JSON.stringify(confirmed));
+    assert.deepEqual(main.sourcePaths,[papers[index].pdf,...papers[index].supplements]);
+    const marker = JSON.parse(await readFile(join(main.runRoot,'reading-batch-run.json'),'utf8'));
+    const parseRoot = join(directory,'parse',main.runId);
+    const jobRoot = join(directory,'.tmp','opencode-apa-prepare',main.runId);
+    await mkdir(parseRoot,{recursive:true});
+    await mkdir(jobRoot,{recursive:true});
+    const parsed = Buffer.from('[]');
+    await writeFile(join(parseRoot,'content.json'),parsed);
+    await writeFile(join(jobRoot,'request.json'),JSON.stringify({
+      activation:JSON.stringify([main.sessionID,main.activationMessageID,main.sourcePaths]),
+      authorizationId:marker.options.authorizationId,sources:marker.sources,parseRoot,runRoot:main.runRoot,
+    }));
+    await writeFile(join(jobRoot,'result.json'),JSON.stringify({
+      status:'complete',language:'en',artifacts:[{path:'content.json',sha256:sha(parsed)}],
+    }));
+    const created = await invoke('create');
+    const action = created.action==='dispatch' ? created : await invoke('next');
+    assert.equal(action.action,'dispatch',JSON.stringify({created,action}));
+    return {directory,main,action,runRoot:main.runRoot,runId:main.runId,sources:marker.sources,
+      placement:confirmed.basis,firstPageExtractions:confirmed.first_page_extractions};
+  }));
+  assert.equal(new Set(members.map(row=>row.main.sessionID)).size,2);
+  return members;
 }
 
 const fixturePng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aX8AAAAASUVORK5CYII=', 'base64');
 
-test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach reviewed candidate', async t => {
+test('bilingual APA CLI: independent batch members finish reading and hand off to fresh publication preparation', async t => {
   try {
     await access(helper);
   } catch (error) {
@@ -107,21 +157,73 @@ test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach r
     return t.skip('完整 APA checkout 提供 reading-first 双语夹具及会话 CLI。');
   }
   if (!process.env.APA_BILINGUAL_PLUGIN_TEST) return t.skip('Set APA_BILINGUAL_PLUGIN_TEST=1 in a full APA checkout.');
-  const report = { status: 'fail', fixture: 'Synthetic PDF text, role output and host callbacks. Actual plugin bridge, role filesystem tools, Node 24 APA CLI and rendered candidate.',
-    roles: [], pauses: [], checks: [] };
+  const report = { status: 'fail', fixture: 'Synthetic source bytes, parse output, role output and host callbacks. Actual plugin bridge, role filesystem tools, Node 24 APA CLI and rendered candidates.',
+    members:[] };
   try {
     const { reviewedReadingFirstFixture, originalLanguageFixture, originalLanguageFixtureViews } = await import(pathToFileURL(helper).href);
     const { readingFirstViewsFingerprint } = await import(pathToFileURL(join(checkout, 'scripts/v3/reading-first-editor.mjs')).href);
-    const f = await createProject(t, report);
-    const h = adaptHost(f.directory, f.main);
-    const { directory, runRoot, source, runId } = f;
+    const project = await createProject(t);
+    const members = await prepareBatch(project,report);
+    const results = await Promise.allSettled(members.map(f=>{
+      const member = {run_id:f.runId,session_id:f.main.sessionID,source_sha256:f.sources.map(source=>source.sha256),
+        placement:f.placement,first_page_extractions:f.firstPageExtractions,roles:[],pauses:[],checks:[]};
+      report.members.push(member);
+      return runBilingual(t, f, member,{reviewedReadingFirstFixture,originalLanguageFixture,originalLanguageFixtureViews,readingFirstViewsFingerprint});
+    }));
+    const failures = results.filter(row=>row.status==='rejected');
+    if (failures.length) throw new AggregateError(failures.map(row=>row.reason),failures.map(row=>String(row.reason)).join('; '));
+    const {directory} = project;
+    const official = async () => {
+      const result = {};
+      for (const name of ['Wiki','Figures','.apa-v3/phase22']) {
+        try {
+          const files=await readdir(join(directory,name),{recursive:true,withFileTypes:true});
+          result[name]=Object.fromEntries(await Promise.all(files.filter(file=>file.isFile()).map(async file=>{
+            const path=join(file.parentPath,file.name);
+            return [relative(directory,path),sha(await readFile(path))];
+          })));
+        } catch (error) { if(error.code!=='ENOENT') throw error; result[name]=null; }
+      }
+      return result;
+    };
+    const before = await official();
+    const {stdout,stderr} = await promisify(execFile)(process.execPath,[join(directory,'scripts','v3','reading-first-publication-queue-cli.mjs'),
+      'prepare','--batch',report.batch.id,'--vault-root',directory,'--evidence-mode','synthetic'],
+    {cwd:directory,encoding:'utf8',maxBuffer:10*1024*1024});
+    const prepared = JSON.parse(stdout);
+    report.publication = {status:prepared.status,selection:prepared.selection,members:prepared.members,
+      proposal_sha256:prepared.proposal_sha256,metrics:prepared.preparation_metrics,cli_stderr:stderr,
+      business_writes:prepared.business_writes,model_calls:prepared.model_calls};
+    assert.equal(prepared.status,'awaiting_approval',JSON.stringify(prepared.members));
+    assert.deepEqual(prepared.proposal.entries.map(row=>row.input.run),report.batch.order);
+    assert.deepEqual(prepared.members.map(row=>row.status),['ready','ready']);
+    assert.equal(new Set(prepared.members.map(row=>row.paper_id)).size,2);
+    assert.ok(prepared.proposal.entries.every(row=>row.input.resources.length>=1));
+    assert.deepEqual(await official(),before);
+    assert.equal(prepared.business_writes,0);
+    assert.equal(prepared.model_calls,0);
+    report.publication.official_bytes_unchanged = true;
+    report.status = 'pass';
+  } catch (error) {
+    report.error = String(error);
+    throw error;
+  } finally {
+    if (process.env.APA_BILINGUAL_PLUGIN_REPORT) await writeFile(process.env.APA_BILINGUAL_PLUGIN_REPORT, JSON.stringify(report, null, 2) + '\n');
+  }
+});
+
+async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLanguageFixture,originalLanguageFixtureViews,readingFirstViewsFingerprint}) {
+    const h = adaptHost(f.directory,f.main);
+    const {directory,runRoot,runId,sources} = f;
+    const source = sources[0];
+    const parentID = f.main.sessionID;
     const figurePath = 'Figures/' + runId + '/figure.png';
     const template = await reviewedReadingFirstFixture(t, { instructionProfile: 'configured-reading-2.4', figurePath });
     const views = originalLanguageFixtureViews(template.views, template.presentationCatalog, 'en');
     template.editor.views_fingerprint = readingFirstViewsFingerprint(views);
     const presentation = originalLanguageFixture(template.presentationCatalog, 'en');
     presentation.source_pdf = 'Clippings/' + basename(source.path);
-    presentation.sources = [{ id: 'paper', path: presentation.source_pdf, kind: 'main' }];
+    presentation.sources = sources.map((row,index)=>({id:row.id,path:'Clippings/'+basename(row.path),kind:index?'supplement':'main'}));
     presentation.visuals = presentation.visuals.map(visual => ({ ...visual, source_id: 'paper', locator: { kind: 'pdf-page', page: 1 } }));
     const resourcesRoot = join(runRoot, 'resources', 'results');
     const image = join(resourcesRoot, 'figure.png');
@@ -134,7 +236,7 @@ test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach r
     })) });
     const ref = { path: join(runRoot, 'science', 'results-resources.json'), resources_root: resourcesRoot,
       sha256: sha(manifest), byte_length: Buffer.byteLength(manifest) };
-    const controlOutside = join(directory, 'isolated sibling.json');
+    const controlOutside = join(directory, 'isolated sibling '+runId+'.json');
     await writeFile(controlOutside, '{"protected":true}');
     let action = f.action;
     let turn = 0;
@@ -164,14 +266,15 @@ test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach r
       report.roles.push(row);
       assert.equal(await h.roles.authorize({ binding: h.controller(), event: toolEvent }), true);
       await h.roles.before({ binding: h.controller(), event: toolEvent });
-      const childID = 'ses_child' + turn;
+      const childID = parentID + 'child' + turn;
       const childSession = { id: childID, parentID, agent: fixtureAgent };
       h.sessions.set(childID, childSession);
       const binding = await h.roles.onPrompt({ session: childSession, parentBinding: h.controller(),
         event: { messageID: 'child-' + turn, prompt: { text: 'You are a subagent spawned by another session.\n' + instruction } } });
       assert.equal(binding.scope.role, role);
+      let callNumber = 0;
       const tool = (operation, args = {}) => h.roles.operate({ binding, operation, args,
-        context: { id: operation, messageID: 'child-' + turn, sessionID: childID, agent: fixtureAgent } });
+        context: { id: operation + '-' + (++callNumber), messageID: 'child-' + turn, sessionID: childID, agent: fixtureAgent } });
       const read = async (path, verify) => {
         const result = await tool('read-assignment', { path });
         verify?.(result);
@@ -180,13 +283,19 @@ test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach r
       };
       const instructionResponse = await read(instruction);
       assert.equal(typeof JSON.parse(instructionResponse.content).text, 'string');
-      await assert.rejects(tool('read-assignment', { path: controlOutside }), /APA_ROLE_PATH_DENIED/);
-      await assert.rejects(tool('write-output', { path: controlOutside, content: '{}' }), /APA_ROLE_PATH_DENIED/);
+      const denied = async call => {
+        const receipt = JSON.parse((await call).content);
+        assert.equal(receipt.status, 'rejected', JSON.stringify(receipt));
+        assert.equal(receipt.code, 'APA_ROLE_PATH_DENIED');
+      };
+      await denied(tool('read-assignment', { path: controlOutside }));
+      await denied(tool('write-output', { path: controlOutside, content: '{}' }));
 
       let output;
       if (rolesOrder.slice(0,6).includes(role)) {
         const upstream = template.handoff.science.find(item => item.receipt.role === role).content;
         output = { role, text: 'synthetic',
+          ...(upstream.source_abstract ? { source_abstract: upstream.source_abstract } : {}),
           ...(upstream.result_modules ? { result_modules: upstream.result_modules } : {}),
           ...(upstream.method_steps ? { method_steps: upstream.method_steps } : {}) };
         if (role === 'results') {
@@ -202,8 +311,7 @@ test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach r
         output = views.find(view => view.language === 'en');
       } else if (role === 'translation') {
         for (const key of ['source_view_path','translation_context_path']) await read(join(runRoot, descriptor.assignment[key]));
-        await assert.rejects(tool('write-output', { path: join(runRoot, descriptor.assignment.progress_path), content: '{}' }),
-          /APA_ROLE_PATH_DENIED/);
+        await denied(tool('write-output', { path: join(runRoot, descriptor.assignment.progress_path), content: '{}' }));
         output = views.find(view => view.language === 'zh-CN');
       } else if (role === 'reading-editor') {
         for (const language of ['en','zh-CN']) {
@@ -224,7 +332,24 @@ test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach r
       }
       assert.ok(output, role);
       const native = join(runRoot, descriptor.assignment.native_path);
-      await tool('write-output', { path: native, content: JSON.stringify(output) });
+      if (role==='english-writer') {
+        const invalid = JSON.parse((await tool('write-output',{path:binding.scope.draftPath,content:'{'})).content);
+        assert.equal(invalid.code,'APA_ROLE_OUTPUT_INVALID',JSON.stringify(invalid));
+        row.injected_error = invalid.code;
+        await assert.rejects(access(binding.scope.draftPath),{code:'ENOENT'});
+      }
+      const saved = JSON.parse((await tool('write-output', { path: binding.scope.draftPath, content: JSON.stringify(output) })).content);
+      assert.notEqual(saved.status, 'rejected', JSON.stringify(saved));
+      if (role==='english-writer') {
+        const stale = JSON.parse((await tool('check-output',{base_fingerprint:'sha256:'+'0'.repeat(64)})).content);
+        assert.equal(stale.code,'APA_ROLE_REVISION_STALE',JSON.stringify(stale));
+        row.stale_precheck = stale.code;
+        h.restartRoles();
+        await assert.rejects(access(native),{code:'ENOENT'});
+      }
+      const checked = JSON.parse((await tool('check-output')).content);
+      assert.equal(checked.status, 'ready-for-collection', JSON.stringify(checked));
+      row.checked = checked.status;
       row.native = relative(runRoot, native).replaceAll('\\','/');
       if (role === 'translation') {
         const response = JSON.parse((await tool('translation-checkpoint')).content);
@@ -241,6 +366,11 @@ test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach r
       const accepted = JSON.parse((await h.roles.operate({ binding: h.controller(), operation: 'collect',
         args: { action_id: action.action_id } })).content);
       assert.deepEqual(accepted, [{ action_id: action.action_id, status: 'accepted' }]);
+      if (role==='english-writer') {
+        const replayed = JSON.parse((await h.roles.operate({binding:h.controller(),operation:'collect',args:{action_id:action.action_id}})).content);
+        assert.deepEqual(replayed,accepted);
+        row.replay_kept_receipt = true;
+      }
       row.accepted = true;
       action = await h.invoke('next');
     }
@@ -262,11 +392,4 @@ test('bilingual APA CLI: scoped Writer, Translation, Editor and Verifier reach r
     report.final = { status: action.status, publishable: action.publishable, budget: action.summary?.budget,
       notes: notes.map(path => path.replaceAll('\\','/')), note_sha256: [sha(en),sha(zh)] };
     report.checks.push('two notes contain registered figure and same comparison', 'adjacent fixture never modified');
-    report.status = 'pass';
-  } catch (error) {
-    report.error = String(error);
-    throw error;
-  } finally {
-    if (process.env.APA_BILINGUAL_PLUGIN_REPORT) await writeFile(process.env.APA_BILINGUAL_PLUGIN_REPORT, JSON.stringify(report, null, 2) + '\n');
-  }
-});
+}

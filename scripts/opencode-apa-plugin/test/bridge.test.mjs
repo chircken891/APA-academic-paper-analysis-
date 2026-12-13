@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -26,6 +26,62 @@ test('budget comes from a delivered user authorization and retains per-paper sco
   assert.match(trustedBudget(binding).authorizationId, /^opencode-[a-f0-9]{64}$/);
   binding.admittedMessages.push({ messageID: 'overflow', text: '授权本篇阅读 4 次任务，总调用 999999999999999999 次' });
   assert.throws(() => trustedBudget(binding), { code: 'APA_OPENCODE_BUDGET_INVALID' });
+});
+
+test('Editor rejection restores the frozen validator location without changing the draft or decision', async t => {
+  const directory = await temp(t);
+  const runId = 'editor-diagnostic';
+  const runRoot = join(directory, 'runs', runId);
+  const cliDir = join(directory, 'scripts', 'v3');
+  const codeRoot = join(directory, 'snapshot');
+  const validatorDir = join(codeRoot, 'scripts', 'v3');
+  const nativePath = join(runRoot, 'native', 'presentation.json');
+  const instructionPath = join(runRoot, 'instructions', 'presentation.txt');
+  for (const path of [cliDir, validatorDir, join(runRoot, 'control'), join(runRoot, 'native'), join(runRoot, 'instructions')])
+    await mkdir(path, { recursive: true });
+  const action = { action_id: 'editor-action' };
+  const draft = '{"schema_version":"reading-editor-1.5"}';
+  const code = 'READING_FIRST_EDITOR_ARGUMENT_RELATIONS_INVALID';
+  const recovery = { action: 'continuation-intent', action_id: action.action_id, code };
+  await writeFile(join(cliDir, 'reading-session-cli.mjs'), `
+    export async function readReadingSessionExecution() {
+      return ${JSON.stringify({ runId, manifest: { code_root: codeRoot } })};
+    }
+    if (process.argv[2] === 'event') {
+      console.error(${JSON.stringify(JSON.stringify({ code, recovery }))});
+      process.exitCode = 1;
+    }
+  `);
+  await writeFile(join(validatorDir, 'reading-first-editor.mjs'), `
+    export function validateReadingFirstEditor({ editor, views, presentation, expandedMethodIndex, stagedResearchMap }) {
+      if (editor.schema_version !== 'reading-editor-1.5' || views.length !== 2 || presentation.map.steps[0].id !== 'step-1'
+          || expandedMethodIndex !== false || stagedResearchMap !== true) throw new Error('wrong inputs');
+      throw Object.assign(new Error('invalid relation'), { code: '${code}',
+        details: { from_stage: 'organoid-check', to_stage: 'glucose-csc', private_text: 'omit' } });
+    }
+  `);
+  const payload = { views: [{ language: 'en' }, { language: 'zh-CN' }], presentation: { map: { steps: [{ id: 'step-1' }] } },
+    staged_research_map: true, output_schema: 'reading-editor-1.5' };
+  const instruction = 'Frozen Editor instruction\n\n' + JSON.stringify(payload);
+  await writeFile(instructionPath, instruction);
+  await writeFile(nativePath, draft);
+  const assignment = { role: 'reading-editor', task_id: 'presentation', native_path: 'native/presentation.json' };
+  await writeFile(join(runRoot, 'control', 'science-state.json'), JSON.stringify({ data: {
+    prepared: { runControl: { run_id: runId, reading_first_binding: { configured_setup: {
+      expanded_method_index: false, staged_research_map: true,
+    } } }, paths: {}, scientificInput: {} },
+    entries: { presentation: { task: assignment, request: { emittedStep: action,
+      instruction_file: { path: instructionPath, sha256: digest(instruction), byte_length: Buffer.byteLength(instruction) } } } },
+  } }));
+  const bridge = createBridge({ directory });
+  const binding = { runId, runRoot, roleDispatches: [{ action, scope: { role: 'reading-editor', task: assignment, nativePath } }] };
+  const collect = () => bridge.recordEvent(binding, { kind: 'result', action_id: action.action_id }, { rawResult: 'fixture receipt' });
+  await assert.rejects(collect(), {
+    code, details: { exit_code: 1, recovery: { ...recovery, validation: { from_stage: 'organoid-check', to_stage: 'glucose-csc' } } },
+  });
+  assert.equal(await readFile(nativePath, 'utf8'), draft);
+  await writeFile(instructionPath, instruction + '\nchanged');
+  await assert.rejects(collect(), { code, details: { exit_code: 1, recovery } });
 });
 
 test('Results continuation carries the resource handoff; an empty evidence list cannot solicit approval', async t => {

@@ -2,9 +2,26 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import fitz
+
+MAX_PIXELS = 8_000_000
+
+
+class PdfRegionPixelLimit(ValueError):
+    def __init__(self, field, width, height, suggested_dpi):
+        super().__init__('APA_ROLE_PIXEL_LIMIT')
+        self.details = {
+            'field': field, 'width': width, 'height': height,
+            'max_pixels': MAX_PIXELS, 'suggested_dpi': suggested_dpi,
+        }
+
+
+def region_pixels(box, dpi, rotation):
+    matrix = fitz.Matrix(dpi / 72, dpi / 72).prerotate(rotation)
+    return matrix, (box * matrix).irect
 
 
 def render_regions(source, regions, output_root):
@@ -15,7 +32,7 @@ def render_regions(source, regions, output_root):
     prepared = []
     with fitz.open(source) as document:
         destinations = set()
-        for region in regions:
+        for index, region in enumerate(regions):
             page_number = region['page']
             if not isinstance(page_number, int) or not 1 <= page_number <= len(document):
                 raise ValueError('PDF_REGION_PAGE_INVALID')
@@ -33,9 +50,18 @@ def render_regions(source, regions, output_root):
             if str(target).casefold() in destinations or target.exists():
                 raise ValueError('PDF_REGION_TARGET_EXISTS')
             destinations.add(str(target).casefold())
-            prepared.append((region, page, box, target, dpi, rotation))
-        for region, page, box, target, dpi, rotation in prepared:
-            matrix = fitz.Matrix(dpi / 72, dpi / 72).prerotate(rotation)
+            matrix, pixels = region_pixels(box, dpi, rotation)
+            if pixels.width * pixels.height > MAX_PIXELS:
+                suggested = min(dpi - 1, math.floor(dpi * math.sqrt(MAX_PIXELS / (pixels.width * pixels.height))))
+                while suggested >= 72:
+                    _, size = region_pixels(box, suggested, rotation)
+                    if size.width * size.height <= MAX_PIXELS:
+                        break
+                    suggested -= 1
+                raise PdfRegionPixelLimit(f'regions[{index}].dpi', pixels.width, pixels.height,
+                                          suggested if suggested >= 72 else None)
+            prepared.append((region, page, box, target, dpi, rotation, matrix))
+        for region, page, box, target, dpi, rotation, matrix in prepared:
             image = page.get_pixmap(matrix=matrix, clip=box, alpha=False)
             data = image.tobytes('png')
             target.parent.mkdir(parents=True, exist_ok=True)

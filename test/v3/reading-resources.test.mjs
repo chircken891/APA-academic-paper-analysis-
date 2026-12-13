@@ -19,6 +19,20 @@ test('resource registry validates source and image fingerprints and unique targe
   const row = { id: 'fig-s4', source_id: source.id, locator: { kind: 'docx-figure', figure: 'S4', paragraph: 4 }, source_path: image, path: 'Figures/paper/fig-s4.png', sha256: hash('image'), byte_length: 5, parent: { path: parent, sha256: source.sha256, byte_length: 6 } };
   const args = { manifest: { version: 'reading-resources-1.0', resources: [row] }, resourcesRoot: output, sources: [source] };
   assert.equal(module.validateReadingResources(args).length, 1);
+  const bytes = JSON.stringify(args.manifest);
+  const ref = { path: join(root, 'resources.json'), resources_root: output, byte_length: Buffer.byteLength(bytes), sha256: hash(bytes) };
+  writeFileSync(ref.path, bytes);
+  const presentation = { sources: [{ id: source.id, path: 'source.docx' }], visuals: [structuredClone(row)] };
+  const resolve = (overrides = {}) => module.resolveVisualSources({ presentation, ref, sources: [source],
+    vaultRoot: root, originals: presentation.visuals, ...overrides });
+  assert.equal(resolve().visuals[0].source_path, 'source.docx');
+  assert.equal(presentation.visuals[0].source_path, image);
+  assert.throws(() => resolve({ ref: { ...ref, sha256: hash('changed') } }), /RF_RESOURCE_INVALID/);
+  for (const patch of [{ source_path: parent }, { source_id: 'other' }, { path: 'Figures/b.png' },
+    { locator: { ...row.locator, paragraph: 6 } }]) {
+    const visuals = [{ ...row, ...patch }];
+    assert.throws(() => resolve({ originals: visuals, presentation: { ...presentation, visuals } }), /RF_RESOURCE_INVALID/);
+  }
   assert.throws(() => module.validateReadingResources({ ...args, manifest: { ...args.manifest, resources: [row, { ...row, id: 'fig-s5' }] } }));
   assert.throws(() => module.validateReadingResources({ ...args, manifest: { ...args.manifest, resources: [{ ...row, source_path: parent }] } }));
   assert.throws(() => module.validateReadingResources({ ...args, manifest: { ...args.manifest, resources: [{ ...row, locator:{kind:'pdf-page',page:1} }] } }));

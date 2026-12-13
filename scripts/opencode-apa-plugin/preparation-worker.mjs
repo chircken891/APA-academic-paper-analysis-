@@ -52,13 +52,21 @@ export function parserLanguage(content) {
   return null;
 }
 
+export function resolveMainLanguage({language, frozenLanguage, confirmedLanguage, firstPageHint}) {
+  if (frozenLanguage && language && language !== frozenLanguage) fail('APA_BATCH_SOURCE_LANGUAGE_CONFLICT');
+  const selected = language ?? frozenLanguage ?? confirmedLanguage;
+  if (['en','zh-CN'].includes(selected)) return {sourceLanguage:selected};
+  return {status:'source-language-required', ...(firstPageHint ? {first_page_hint:firstPageHint} : {}),
+    reason:'正式解析未能确定原文语言。请核对本篇主文与已有首页依据，仍有歧义再请用户确认。'};
+}
+
 async function sourceInputs(root, paths, codeRoot) {
   const { readRegisteredSourceMatchMetadata, prepareReadingSources, findClippingsByHash } =
     await projectModule(codeRoot, 'v3/reading-source-policy.mjs');
   const registry = await readRegisteredSourceMatchMetadata({ vaultRoot: root });
   const sources = [];
   for (const [index, path] of paths.entries()) {
-    if (!isAbsolute(path) || !/\.pdf$/i.test(path) || !(await lstat(path)).isFile()) fail('APA_PDF_PATH_REQUIRED');
+    if (!isAbsolute(path) || !(index === 0 ? /\.pdf$/i : /\.(pdf|docx)$/i).test(path) || !(await lstat(path)).isFile()) fail('APA_PDF_PATH_REQUIRED');
     const file = await realpath(path);
     const id = index === 0 ? 'paper' : 'supplement-' + index;
     const info = { id, path: file, ...await fileFingerprint(file) };
@@ -96,7 +104,7 @@ async function parseJob(root, runId) {
     if (!runtime.ok) fail('APA_MINERU_' + runtime.reason);
     const configuration = { formula: true, pipeline: 'pipeline', table: true, runtime_selection: job.parser };
     const port = createCurrentMineruBaselinePort({ vaultRoot: root, modelFreeParser: true, readOnlySources: job.locations });
-    const artifacts = [];
+    const artifacts = [], outputRegistrations = [];
     for (const source of job.sources) {
       const { path, sha256, byte_length } = source;
       const output = join(job.parseRoot, source.id);
@@ -112,13 +120,31 @@ async function parseJob(root, runId) {
       };
       const observed = await port.run(packet);
       await record(join(dir, source.id + '-parser-receipt.json'), { packet, observed });
+      // Frozen plugin snapshots from before Eval retention have no producer registration module.
+      const retentionCode = join(codeRoot, 'scripts', 'v3', 'reading-eval-policy.mjs');
+      try {
+        if ((await lstat(retentionCode)).isFile()) {
+          const { evalRetentionPolicy } = await projectModule(codeRoot, 'v3/reading-eval-policy.mjs');
+          const { registerEvalParserOutput } = await projectModule(codeRoot, 'v3/reading-eval-outputs.mjs');
+          const setup = { eval_retention: evalRetentionPolicy(root), knowledge_registry: { vault_root: root },
+            paths: { runRoot: job.runRoot, parseRoot: job.parseRoot } };
+          const registration = await registerEvalParserOutput({ repoRoot: root, runRoot: job.runRoot,
+            runId, setup, packet, observed, sourceId: source.id });
+          outputRegistrations.push({ source_id: source.id, ...registration });
+        }
+      } catch (error) {
+        if (!(error.code === 'ENOENT' && error.path === retentionCode)) {
+          outputRegistrations.push({ source_id: source.id, status: 'retained', reason: error.code ?? 'parser-registration-failed' });
+        }
+      }
       const text = observed.output_inventory.find(item => item.path === 'content_list.json');
       if (!text) fail('APA_MINERU_CONTENT_LIST_MISSING');
       artifacts.push({ sourceID: source.id, path: source.id + '/' + text.path, sha256: text.sha256 });
     }
     const main = join(job.parseRoot, artifacts[0].path);
     const language = parserLanguage(await readJson(main));
-    await record(join(dir, 'result.json'), { status: 'complete', artifacts, language });
+    await record(join(dir, 'result.json'), { status: 'complete', artifacts, language,
+      ...(outputRegistrations.length ? { eval_output_registrations: outputRegistrations } : {}) });
   } catch (error) {
     await record(join(dir, 'result.json'), { status: 'parse-failed', reason: String(error.code ?? error.message).slice(0, 500) });
   }
@@ -181,10 +207,10 @@ async function prepare(root, input) {
     return { status: 'await-parse', job: dir };
   }
   if (result.status !== 'complete') return { ...result, job: dir };
-  if (input.frozenLanguage && result.language && result.language !== input.frozenLanguage) fail('APA_BATCH_SOURCE_LANGUAGE_CONFLICT');
-  const sourceLanguage = result.language ?? input.frozenLanguage ?? (input.language?.source ? input.language.value : null);
-  if (!['en', 'zh-CN'].includes(sourceLanguage)) return { status: 'source-language-required', job: dir,
-    reason: '解析产物未能确定原文语言。核对原件后可回复“原文语言：英语”或“原文语言：中文”。' };
+  const resolved = resolveMainLanguage({language:result.language, frozenLanguage:input.frozenLanguage,
+    confirmedLanguage:input.language?.source ? input.language.value : null, firstPageHint:input.firstPageHint});
+  if (resolved.status) return {...resolved, job:dir};
+  const {sourceLanguage} = resolved;
   const { APA_SCIENCE_ROLES } = await projectModule(codeRoot, 'apa-model-policy.mjs');
   const files = result.artifacts.map(item => item.path);
   for (const item of result.artifacts) {

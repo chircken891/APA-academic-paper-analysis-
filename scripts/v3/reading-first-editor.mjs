@@ -195,16 +195,102 @@ export function validateReadingFirstEditor(options) {
 
 export function inspectReadingFirstEditorDiagnostics(options) {
   const diagnostics = [];
-  const checkText = argumentText.bind(null, details => {
-    if (diagnostics.length < 32) diagnostics.push({ code:'READING_FIRST_EDITOR_ARGUMENT_TEXT_INVALID', details });
-  });
+  const report = (suffix, details) => {
+    if (diagnostics.length < 32) diagnostics.push({ code:'READING_FIRST_EDITOR_' + suffix, details });
+  };
+  const checkText = argumentText.bind(null, details => report('ARGUMENT_TEXT_INVALID',details));
   try {
-    checkReadingFirstEditor(options, checkText);
+    checkReadingFirstEditor(options, checkText, report);
   } catch (error) {
     if (!error.code?.startsWith('READING_FIRST_EDITOR_')) throw error;
     diagnostics.push({ code:error.code, ...(error.details ? { details:error.details } : {}) });
   }
   return diagnostics;
+}
+
+export function changedEditorAnchors(editor,previousViews,views) {
+  const result = [];
+  for (const view of views) {
+    const lang = view.language, presentation = editor.languages[lang];
+    const original = previousViews?.find(row=>row.language===lang)?.sections;
+    if (!original || !presentation) continue;
+    const inspect = (sectionId,index,path,excerpt) => {
+      const old = original.find(row=>row.id===sectionId)?.paragraphs[index];
+      const current = view.sections.find(row=>row.id===sectionId)?.paragraphs ?? [];
+      if (!old || old===current[index]) return;
+      const relocated = current.indexOf(old);
+      if (excerpt ? current[index]?.includes(excerpt) : current[index] && relocated<0) return;
+      result.push({language:lang,section_id:sectionId,path,paragraph_index:index,
+        ...(relocated>=0 && relocated===current.lastIndexOf(old) ? {matching_paragraph:relocated} : {})});
+    };
+    for (const [i,section] of presentation.sections.entries()) {
+      const path=['languages',lang,'sections',i];
+      section.emphasis.forEach((row,j)=>inspect(section.section_id,row.paragraph_index,[...path,'emphasis',j],row.text));
+      section.subheadings.forEach((row,j)=>inspect(section.section_id,row.before_paragraph,[...path,'subheadings',j]));
+    }
+    for (const [i,visual] of presentation.visuals.entries()) (visual.notes ?? []).forEach((row,j)=>
+      inspect(row.section_id,row.paragraph_index,['languages',lang,'visuals',i,'notes',j]));
+  }
+  return result;
+}
+
+export function readingEditorRevisionImpact(editor, previousViews, views, presentation) {
+  const fingerprintsDiffer = (before, after) => fingerprintV3Json(before ?? null) !== fingerprintV3Json(after ?? null);
+  const result = [];
+  const fallback = [];
+  for (const view of views) {
+    const language = view.language, prior = previousViews?.find(item=>item.language===language);
+    const edition = editor.languages?.[language];
+    if (!prior || !edition) { fallback.push(language); continue; }
+    const previous = new Map(prior.sections.map(section=>[section.id,section]));
+    const current = new Map(view.sections.map(section=>[section.id,section]));
+    for (const id of new Set([...previous.keys(), ...current.keys()])) {
+      const before = previous.get(id), after = current.get(id);
+      if (!fingerprintsDiffer(before,after)) continue;
+      const paths = [];
+      const select = (field, predicate) => (edition[field] ?? []).forEach((row,index) => {
+        if (predicate(row)) paths.push(['languages',language,field,index]);
+      });
+      select('overview', row=>row.section_id===id || row.section_ids?.includes(id));
+      select('sections', row=>row.section_id===id);
+      select('methods', row=>row.section_ids?.includes(id));
+      select('visuals', row=>row.notes?.some(note=>note.section_id===id) ||
+        [prior,view].some(version=>version.placements?.visuals?.some(item=>item.id===row.id && item.section_id===id)));
+      for (const field of ['question','conclusion']) if (editor.argument?.[field]?.section_id===id) {
+        paths.push(['argument',field,'text',language]);
+      }
+      const findings = (presentation?.map?.findings ?? []).filter(row=>row.section_id===id);
+      for (const [index,claim] of (editor.argument?.claims ?? []).entries()) {
+        if (claim.section_id===id || findings.some(row=>claim.finding_ids?.includes(row.id))) {
+          for (const key of ['title','evidence','limit']) if (claim[key]) paths.push(['argument','claims',index,key,language]);
+        }
+      }
+      for (const [field,rows] of [['step_text',presentation?.map?.steps],['finding_text',findings]]) for (const row of rows ?? []) {
+        if (row.section_id===id && editor.argument?.stage_map?.[field]?.[row.id]) paths.push(['argument','stage_map',field,row.id,language]);
+      }
+      const clip = section => section ? {heading:section.heading, paragraphs:section.paragraphs.map((text,index) =>
+        ({index,text})).filter(entry=>entry.text !== (section===before ? after : before)?.paragraphs[entry.index]).slice(0,8)} : null;
+      result.push({language,section_id:id,module_id:after?.module_id ?? before?.module_id ?? null,
+        before:clip(before),after:clip(after),editor_fields:paths});
+    }
+    for (const [key,field] of [['knowledge','knowledge_content'],['visual','presentation_text']]) {
+      if (!fingerprintsDiffer(prior[field],view[field])) continue;
+      const index = rows => new Map(Array.isArray(rows)
+        ? rows.map(item=>[item.id ?? item.address,item]) : Object.entries(rows ?? {}));
+      const old = index(prior[field]);
+      const current = index(view[field]);
+      for (const id of new Set([...old.keys(), ...current.keys()])) {
+        const before = old.get(id), after = current.get(id);
+        if (!id || !fingerprintsDiffer(before,after)) continue;
+        const paths = (key==='knowledge' ? edition.methods ?? [] : edition.visuals ?? []).flatMap((row,index) =>
+          (key==='knowledge' ? row.knowledge_id===id || row.knowledge_ids?.includes(id)
+            : row.id===id || typeof id==='string' && id.startsWith('visuals.'+row.id+'.'))
+            ? [['languages',language,key==='knowledge' ? 'methods' : 'visuals',index]] : []);
+        result.push({language,[key+'_id']:id,before:before ?? null,after:after ?? null,editor_fields:paths});
+      }
+    }
+  }
+  return {changed_objects:result, ...(fallback.length ? {unmapped_languages:fallback} : {})};
 }
 
 function checkReadingMethods(methods, view, sections, knowledge, methodsFirst, requiredFields) {
@@ -267,7 +353,7 @@ function checkReadingMethods(methods, view, sections, knowledge, methodsFirst, r
   }
 }
 
-function checkReadingFirstEditor({editor, views, presentation, expandedMethodIndex = false, stagedResearchMap = false} = {}, checkText) {
+function checkReadingFirstEditor({editor, views, presentation, expandedMethodIndex = false, stagedResearchMap = false} = {}, checkText, checkAnchor = fail) {
   if (!Array.isArray(views) || views.length !== 2 || languages.some(language=>!views.find(view=>view.language===language))) fail('VIEWS_INVALID');
   // Historical 1.3 metadata remains readable. The run control separately retires its binding.
   if ((!READING_EDITOR_SCHEMAS.includes(editor?.schema_version) && editor?.schema_version !== 'reading-editor-1.3')
@@ -294,14 +380,23 @@ function checkReadingFirstEditor({editor, views, presentation, expandedMethodInd
       const spans=[];
       for (const [index,emphasis] of item.emphasis.entries()) {
         const field='languages.'+language+'.sections['+item.section_id+'].emphasis['+index+']';
-        if (!Number.isInteger(emphasis.paragraph_index) || !text(emphasis.text) || /[\[\]`*_\r\n]/.test(emphasis.text) || !section.paragraphs[emphasis.paragraph_index]?.includes(emphasis.text)) fail('EMPHASIS_INVALID',{field});
+        if (!Number.isInteger(emphasis?.paragraph_index) || !text(emphasis.text) || /[\[\]`*_\r\n]/.test(emphasis.text) || !section.paragraphs[emphasis.paragraph_index]?.includes(emphasis.text)) {
+          checkAnchor('EMPHASIS_INVALID',{field});
+          continue;
+        }
         const paragraph=section.paragraphs[emphasis.paragraph_index], start=paragraph.indexOf(emphasis.text), end=start+emphasis.text.length;
-        if (spans.some(span=>span.paragraph===emphasis.paragraph_index && start<span.end && end>span.start)) fail('EMPHASIS_INVALID',{field});
+        if (spans.some(span=>span.paragraph===emphasis.paragraph_index && start<span.end && end>span.start)) {
+          checkAnchor('EMPHASIS_INVALID',{field});
+          continue;
+        }
         spans.push({paragraph:emphasis.paragraph_index,start,end});
       }
       const positions=new Set();
-      for (const heading of item.subheadings) {
-        if (!Number.isInteger(heading.before_paragraph) || !section.paragraphs[heading.before_paragraph] || !text(heading.heading) || positions.has(heading.before_paragraph)) fail('SUBHEADING_INVALID');
+      for (const [index,heading] of item.subheadings.entries()) {
+        if (!Number.isInteger(heading?.before_paragraph) || !section.paragraphs[heading.before_paragraph] || !text(heading.heading) || positions.has(heading.before_paragraph)) {
+          checkAnchor('SUBHEADING_INVALID',{field:'languages.'+language+'.sections['+item.section_id+'].subheadings['+index+']'});
+          continue;
+        }
         positions.add(heading.before_paragraph);
       }
     }
@@ -311,11 +406,18 @@ function checkReadingFirstEditor({editor, views, presentation, expandedMethodInd
       if (!Array.isArray(value.visuals) || new Set(value.visuals.map(item=>item.id)).size !== value.visuals.length) fail('VISUAL_INVALID');
       for (const item of value.visuals) {
         if (!catalog.has(item.id) || item.title !== undefined && !text(item.title) || !Array.isArray(item.notes ?? [])) fail('VISUAL_INVALID');
-        for (const note of item.notes ?? []) {
+        for (const [index,note] of (item.notes ?? []).entries()) {
+          if (!note || typeof note !== 'object') {
+            checkAnchor('VISUAL_INVALID',{field:'languages.'+language+'.visuals['+item.id+'].notes['+index+']'});
+            continue;
+          }
           const section=sections.get(note.section_id), key=note.section_id+':'+note.paragraph_index;
           const placed=view.placements?.visuals?.some(row=>row.id===item.id && row.section_id===note.section_id);
           const headed=value.sections.find(row=>row.section_id===note.section_id)?.subheadings.some(row=>row.before_paragraph===note.paragraph_index);
-          if (!section || !placed || headed || !Number.isInteger(note.paragraph_index) || note.paragraph_index < 1 || !section.paragraphs[note.paragraph_index] || moved.has(key)) fail('VISUAL_INVALID');
+          if (!section || !placed || headed || !Number.isInteger(note.paragraph_index) || note.paragraph_index < 1 || !section.paragraphs[note.paragraph_index] || moved.has(key)) {
+            checkAnchor('VISUAL_INVALID',{field:'languages.'+language+'.visuals['+item.id+'].notes['+index+']'});
+            continue;
+          }
           moved.add(key);
         }
       }

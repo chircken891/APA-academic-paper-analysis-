@@ -3,7 +3,7 @@ import { constants, copyFileSync, readFileSync, mkdirSync, writeFileSync, linkSy
 import { dirname, isAbsolute, relative, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectApaConfig, resolveApaConfig } from '../lib/apa-config.mjs';
-import { configuredReadingProfile, DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, isMethodsFirstReadingProfile, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
+import { CURRENT_REVISION_SUBMISSION, supportsRevisionSubmission, configuredReadingProfile, DEFAULT_CONFIGURED_INSTRUCTION_PROFILE, isMethodsFirstReadingProfile, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
 import { createConfiguredApaRoleModelPolicy, resolveApaRoleModel, buildHostDispatchArguments, OPENCODE_GO_ACTION, validExternalApiBudget, validHostApiAuthorization, configuredHostApiAuthorization } from '../apa-model-policy.mjs';
 import { SCIENCE_INDEX_PROFILE, REQUIRED_SCIENCE_INDEX_PROFILE, createReadingFirstRunControl, fingerprintReadingFirst, getReadingFirstPresentation, renderReadingFirstNotes, snapshotReadingFirstRuntime, getReadingFirstState, recordReadingFirstCandidateInventory } from './reading-first-runtime.mjs';
 import { exportReadingFirstPreview, inspectReadingFirstCandidate, readingFirstPreviewSourceBinding } from './reading-first-preview.mjs';
@@ -14,7 +14,8 @@ import { matchPlannedReadingFirstKnowledge, readPlannedReadingFirstKnowledge, re
 import { COMPACTION_POLICY } from './reading-compaction.mjs';
 import { inspectReadingRuntime } from './reading-runtime-binding.mjs';
 import { prepareReadingRuntimeSnapshot } from './reading-runtime-snapshot.mjs';
-import { hasReadingSessionContinuation, readingSessionFrozenLanguageHandoff, readingSessionSourcePreparation, readingSessionFrozenRolePolicy } from './reading-session-continuation.mjs';
+import { hasReadingSessionContinuation, readingSessionFrozenLanguageHandoff, readingSessionFrozenRevisionProfile, readingSessionSourcePreparation, readingSessionFrozenRolePolicy, readingSessionFrozenEvalRetention } from './reading-session-continuation.mjs';
+import { evalRetentionPolicy, validatedEvalPolicy } from './reading-eval-policy.mjs';
 import { registerReadingRuntimeCleanupFiles } from './reading-runtime-cleanup.mjs';
 import { CLIPPINGS_SOURCE_POLICY, READ_ONLY_SOURCE_ACCESS, assertReadingSourceOutputPath, prepareReadingSources } from './reading-source-policy.mjs';
 import { SOURCE_ONLY_LANGUAGE_HANDOFF, sourceOnlyLanguage } from './reading-language-handoff.mjs';
@@ -129,9 +130,14 @@ export function prepareConfiguredReading({ repoRoot, mainSession, sessionContext
     configPath: resolvedConfig.parser.config_path ?? join(resolvedConfig.parser.runtime_home, 'config.yaml') };
   const derivedMaxCalls = options.maxCalls === undefined
     ? deriveConfiguredMaxCalls({ maxTotalCalls: options.maxTotalCalls, presentationMode: resolvedConfig.reading.presentation_mode }) : undefined;
+  const revisionProfile = creating ? CURRENT_REVISION_SUBMISSION : readingSessionFrozenRevisionProfile(continuation);
+  const evalRetention = creating ? evalRetentionPolicy(repoRoot) : validatedEvalPolicy(readingSessionFrozenEvalRetention(continuation));
   const configuredSetup = { ...(derivedMaxCalls === undefined ? {} : { budget_derivation: { method: 'min-profile-cap-total-minus-six', max_calls: derivedMaxCalls, max_total_calls: options.maxTotalCalls } }), schema_version: 'apa-configured-reading-1.0', config_fingerprint: loaded.fingerprint, paths, parser: parserOptions,
     knowledge_registry: { policy: 'current-shared-nodes-1.0', vault_root: resolve(repoRoot) },
     dispatch_message_profile: INSTRUCTION_PATH_DISPATCH_PROFILE,
+    ...(evalRetention ? { eval_retention: evalRetention } : {}),
+    ...(isContentCompleteReadingProfile(instructionProfile) && supportsRevisionSubmission(revisionProfile)
+      ? { revision_submission_profile: revisionProfile } : {}),
     role_model_policy: createConfiguredApaRoleModelPolicy(mainSession, resolvedConfig.roles),
     ...buildConfiguredReadingInstructions(resolvedConfig.writingSkills, { instructionProfile,
       sourceOnly: creating && isContentCompleteReadingProfile(instructionProfile)
@@ -223,6 +229,8 @@ export function createConfiguredScienceRequest({ prepared, role, task, dispatchC
   const sections = binding.configured_setup.science_sections;
   const outputPath = ownedPath(prepared.paths.runRoot, task.native_path);
   const sourceLocations = binding.configured_setup.source_locations;
+  const revisionProfile = binding.configured_setup.revision_submission_profile;
+  if (revisionProfile === CURRENT_REVISION_SUBMISSION) payload = { ...payload, revision_submission_profile: revisionProfile };
   const requestPayload = sourceLocations ? { ...payload, sources: prepared.scientificInput.sources,
     source_locations: sourceLocations.map(({ source_id, vault_path }) => ({ source_id, vault_path })) } : payload;
   assertHostApiMaterialScope(hostApiAuthorization, binding, requestPayload);
@@ -231,8 +239,24 @@ export function createConfiguredScienceRequest({ prepared, role, task, dispatchC
   ] : [];
   const sourceLanguage = sourceOnlyLanguage(binding);
   const context = prepared.scientificInput?.context;
-  let message = [sections['Common scientific contract'], sections[scienceSections[role]],
-    ...(reply ? [reply] : []), ...locationInstructions, ...(sourceLanguage ? ['Original paper language: ' + sourceLanguage] : []),
+  let roleInstructions = sections[scienceSections[role]];
+  if (role === 'results' && supportsRevisionSubmission(binding.configured_setup.revision_submission_profile)
+    && (binding.host?.name === 'opencode' || model.external_api)) {
+    const resourceInstructions = model.external_api
+      ? 'Use the assigned inspect_assigned_visual, produce_results_resources and finalize_results_resources operations. Copy the returned resource_manifest into the Results output.'
+      : 'Use apa_reading_role read-page to inspect an authorized PDF and render-regions to produce its registered PNG resources. Inspect the resulting files. Collect their returned resource entries in the assigned native manifest using write-output, then copy the returned resource_manifest into the Results JSON. Preserve parent identity, locator, panel context and exact file fingerprints. When the host cannot extract a specific resource format, identify the format and the resulting limitation.';
+    roleInstructions = roleInstructions.replace(/^\*\*Resource production:\*\*[^\n]*/m, '**Resource production:** ' + resourceInstructions);
+  }
+  let message = [sections['Common scientific contract'], roleInstructions,
+    ...(reply ? [reply] : []), ...locationInstructions,
+    ...(supportsRevisionSubmission(binding.configured_setup.revision_submission_profile) ? [
+      'Frozen submission profile: ' + revisionProfile + '.',
+      ...(revisionProfile === CURRENT_REVISION_SUBMISSION && binding.host?.name === 'opencode' && !model.external_api
+        ? ['Run apa_reading_role check-output on your current draft before returning. Correct any reported fields in this task.'] : []),
+      ...(role === 'results' && binding.host?.name === 'opencode' && !model.external_api ? [
+        'Use apa_reading_role result-module-status, submit-result-module (module_id, base_revision, content JSON), and assemble-results (base_revision and the non-module fields as content). For a split or merge first register the envelope including result_module_mapping via assemble-results; an incomplete collection retains that envelope. For a dense panel use read-page with the authorized source, physical page, bbox in PDF points and dpi from 72 to 600.',
+      ] : []),
+    ] : []), ...(sourceLanguage ? ['Original paper language: ' + sourceLanguage] : []),
     ...(context ? ['Approved reading context and task scope:\n' + context] : []),
     JSON.stringify(sourceLanguage ? { ...requestPayload, source_language: sourceLanguage } : requestPayload), 'Write only the assigned complete JSON to: ' + outputPath].join('\n\n');
   let instructionFile;
@@ -333,7 +357,18 @@ export function createConfiguredMineruPort({ prepared, repoRoot, dependencies } 
   return Object.freeze({ port: port.port, run(packet, options) {
     if (resolve(packet.allowed_output_root) !== prepared.paths.parseRoot
       || fingerprintReadingFirst(packet.backend?.configuration) !== fingerprintReadingFirst(configuredMineruConfiguration(prepared))) throw new Error('APA_CONFIGURED_PARSER_BINDING_MISMATCH');
-    return port.run(packet, options);
+    const parsed = port.run(packet, options);
+    if (!setup?.eval_retention) return parsed;
+    return parsed.then(async observed => {
+      try {
+        const { registerEvalParserOutput } = await import('./reading-eval-outputs.mjs');
+        const registration = await registerEvalParserOutput({ repoRoot, runRoot: prepared.paths.runRoot,
+          runId: prepared.runControl.run_id, setup, packet, observed });
+        return Object.freeze({ ...observed, eval_output_registration: registration });
+      } catch (error) {
+        return Object.freeze({ ...observed, eval_output_registration: { status: 'retained', reason: error.code ?? 'parser-registration-failed' } });
+      }
+    });
   } });
 }
 
@@ -432,6 +467,7 @@ export async function materializeConfiguredReadingCandidate({ prepared, controll
       mkdirSync(dirname(candidateRoot), { recursive: true });
       try { mkdirSync(candidateRoot); }
       catch (error) { if (error.code === 'EEXIST') throw Object.assign(new Error('RF_PREVIEW_OUTPUT_EXISTS'), { code: 'RF_PREVIEW_OUTPUT_EXISTS' }); throw error; }
+      let evalOutputRegistration;
       try {
         if (readOnlySources) {
           for (const { path } of exported.inventory) {
@@ -448,12 +484,20 @@ export async function materializeConfiguredReadingCandidate({ prepared, controll
           if (finalized.status !== 'passed') throw Object.assign(new Error('APA_CONFIGURED_CANDIDATE_FINALIZE_MISMATCH'), { report: finalized });
         }
         assertCommittedReadingFirstKnowledgeRegistry({ vaultRoot: policy.vault_root, registry: trusted, policy: policy.policy, paths });
+        if (setup.eval_retention) try {
+          const { registerEvalPreviewOutput } = await import('./reading-eval-outputs.mjs');
+          evalOutputRegistration = await registerEvalPreviewOutput({ repoRoot: policy.vault_root, runRoot: prepared.paths.runRoot,
+            runId, setup, outputRoot: candidateRoot, revision: candidateRevision, inventory: exported.inventory });
+        } catch (error) {
+          evalOutputRegistration = { status: 'retained', reason: error.code ?? 'preview-registration-failed' };
+        }
       } catch (error) {
         error.details = { ...error.details, owned_output_path: candidateRoot, staging_root: stage };
         throw error;
       }
       recordReadingFirstCandidateInventory({controller,presentation:candidate,outputRoot:candidateRoot,inventory:exported.inventory,revision:candidateRevision});
-      return { candidate, exported: { ...exported, outputRoot: candidateRoot }, staging_root: stage, planned_knowledge: planKnowledge(candidate, trusted) };
+      return { candidate, exported: { ...exported, outputRoot: candidateRoot }, staging_root: stage,
+        ...(evalOutputRegistration ? { eval_output_registration: evalOutputRegistration } : {}), planned_knowledge: planKnowledge(candidate, trusted) };
     } catch (error) {
       if (error.code !== 'P23_CURRENT_CHANGED' || attempt === 2) throw error;
       // Accepted views and their receipts remain untouched; only the candidate is re-rendered.

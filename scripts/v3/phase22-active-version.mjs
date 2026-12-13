@@ -24,6 +24,10 @@ const registeredCommits = new WeakMap();
 const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const fail = (code, details = {}) => { throw Object.assign(new Error(code), { code, details }); };
 
+export function inventoryStamp(rows) {
+  return rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) }));
+}
+
 // Frozen Plan04 byte contract; no import of the parallel, unfinished merger.
 export const INDEX_MACHINE_FIELDS = machineFieldsForProfile('phase22-managed-note-1.0');
 export function assertActiveIndexContract(value, kind) {

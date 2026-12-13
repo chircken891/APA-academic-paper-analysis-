@@ -10,7 +10,7 @@ import { hostname, tmpdir } from 'node:os';
 import { applyBilingualPublication, inspectBilingualPublicationRecovery } from '../../scripts/v3/phase22-publication.mjs';
 import { fingerprintV3Json } from '../../scripts/v3/semantic-package-validator.mjs';
 import { PHASE22_COMMIT_PATH, readRegisteredCommit } from '../../scripts/v3/phase22-active-version.mjs';
-import { approveReadingFirstPublicationQueue, drainReadingFirstPublicationQueue, prepareReadingFirstPublicationQueue,
+import { approveAndDrainReadingFirstPublicationQueue, approveReadingFirstPublicationQueue, drainReadingFirstPublicationQueue, prepareReadingFirstPublicationQueue,
   readReadingFirstPublicationQueue } from '../../scripts/v3/reading-first-publication-queue.mjs';
 import { captureReadingFirstPublicationSource } from '../../scripts/v3/reading-first-runtime.mjs';
 import { isSingleReadingFirstPublicationReply, publishReadingFirstCandidate, recoverRegisteredReadingFirstPublication } from '../../scripts/v3/reading-first-publish.mjs';
@@ -24,7 +24,7 @@ const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 const proposalHash = proposal => 'sha256:' + createHash('sha256').update(JSON.stringify(proposal, null, 2) + '\n').digest('hex');
 
 test('单篇发布保留核心用语及其允许的问题处理后缀', () => {
-  for (const reply of ['发布', '发布。', '确认发布', '发布并覆盖', '发布。小问题留到发布后再处理。']) {
+  for (const reply of ['发布', '发布。', '确认发布', '发布并覆盖', '发布。小问题留到发布后再处理。', '只发布', '发布，暂不修正']) {
     assert.equal(isSingleReadingFirstPublicationReply(reply), true, reply);
   }
   for (const reply of ['批准发布', '全部发布', '一篇全部发布', '发布所有未发布笔记', '发布。删除既有笔记。']) {
@@ -46,6 +46,9 @@ test('same-paper overwrite keeps its exact preimages through queue prepare and p
   const paperOverwrite = { paper_id: first.paperId, before_sha256 };
   const options = { vaultRoot: first.vaultRoot, evidenceMode: 'synthetic', captureSource: async () => source };
   const entries = [{ run: next.runId, runRoot: next.artifactRoot, generation: 'queue-overwrite', resources: next.resources, paperOverwrite }];
+  const {paperOverwrite: omitted,...unapproved} = entries[0];
+  await assert.rejects(prepareReadingFirstPublicationQueue({...options,entries:[unapproved]}),
+    {code:'RF_QUEUE_REGISTERED_PAPER_REQUIRES_OVERWRITE'});
   const prepared = await prepareReadingFirstPublicationQueue({ ...options, entries });
   assert.deepEqual(prepared.proposal.entries[0].input.paperOverwrite, paperOverwrite);
   assert.deepEqual(prepared.proposal.entries[0].original.summary.paper_overwrite.request, paperOverwrite);
@@ -63,7 +66,8 @@ test('same-paper overwrite keeps its exact preimages through queue prepare and p
   assert.deepEqual(generation.papers[0].paths, first.candidate.targetRegistry.paper_targets);
 });
 
-async function fixture(t, count = 3, { sharedAsset = false, renamedNode = false, nearNode = false, crossReference = false } = {}) {
+async function fixture(t, count = 3, { sharedAsset = false, renamedNode = false, nearNode = false, crossReference = false,
+  independentThird = false } = {}) {
   const placements = crossReference ? { knowledgePlacementIds: ['method', 'secondary'] } : {};
   let first = await readingFirstPublicationFixture(t, { register: false });
   if (crossReference) {
@@ -91,6 +95,10 @@ async function fixture(t, count = 3, { sharedAsset = false, renamedNode = false,
         presentation.knowledge[0].title = { en: 'Applied Synthetic Method', 'zh-CN': '合成方法的实践' };
         presentation.knowledge[0].canonical_key = 'applied-synthetic-method';
         presentation.knowledge[0].aliases = [];
+      }
+      if (independentThird && index === 2) {
+        Object.assign(presentation.knowledge[0], { title: { en: 'Independent scoring', 'zh-CN': '独立评分' },
+          canonical_key: 'independent-scoring', aliases: [] });
       }
     }
     presentation.knowledge[0].paragraphs.en.push('Independent addition for paper ' + id + '.');
@@ -134,6 +142,111 @@ async function approve(f, authorizationId = 'fixture-queue-approval') {
     authorization: { authorization_id: authorizationId, user_reply: f.entries.length === 1 ? '发布' : '全部发布。' } });
   return proposal;
 }
+
+async function registerDiscoveryFixture(f, batchId, extra = []) {
+  const runsRoot = join(f.vaultRoot, 'Eval', 'apa-v3', 'runs');
+  const papers = f.entries.map(({ run }) => ({ run_id: run, run_root: join(runsRoot, run), status: 'prepared' })).concat(extra);
+  for (const paper of papers) {
+    if (paper.status === 'prepared') await mkdir(paper.run_root, { recursive: true });
+  }
+  const batches = join(f.vaultRoot, '.runtime', 'apa-reading-batches');
+  await mkdir(batches, { recursive: true });
+  await writeFile(join(batches, batchId + '.json'), JSON.stringify({
+    schema_version: 'reading-batch-1.0', vault_root: f.vaultRoot, batch_id: batchId, runs_root: runsRoot, papers,
+  }));
+}
+
+test('新会话按批次恢复双篇资源，保存已准备成员和未就绪范围', async t => {
+  const f = await fixture(t, 2);
+  const waiting = join(f.vaultRoot, 'Eval', 'apa-v3', 'runs', 'waiting');
+  await registerDiscoveryFixture(f, 'isolated-ready', [{ run_id: 'waiting', run_root: waiting, status: 'preparing' }]);
+  const prepared = await prepareReadingFirstPublicationQueue({ ...f.options, batchId: 'isolated-ready' });
+  assert.equal(prepared.status, 'awaiting_approval', JSON.stringify(prepared.members));
+  assert.deepEqual(prepared.proposal.members.map(({ run, status }) => [run, status]),
+    [...f.entries.map(({ run }) => [run, 'ready']), ['waiting', 'not_ready']]);
+  assert.deepEqual(prepared.proposal.entries.map(({ input }) => input.resources.map(row => row.path).sort()),
+    f.entries.map(({ resources }) => resources.map(row => row.path).sort()));
+  const phases = prepared.preparation_metrics.stages.map(row => row.phase);
+  assert.ok(phases.lastIndexOf('resource_preflight') < phases.indexOf('exact_dry_run'));
+  const result = await approveAndDrainReadingFirstPublicationQueue({ ...f.options, proposal: prepared.proposal,
+    expectedProposalSha256: prepared.proposal_sha256, authorization: { authorization_id: 'partial-discovery', user_reply: '全部发布，暂不修正' } });
+  assert.equal(result.status, 'request_incomplete', JSON.stringify(result.error));
+  assert.equal(result.approved_scope_complete, true);
+  assert.equal(result.eval_retention[0].status, 'pending');
+  assert.equal(result.eval_retention[0].members.find(item => item.run === 'waiting').status, 'waiting_publication');
+  assert.deepEqual(result.published.map(row => row.run_id), f.entries.map(row => row.run));
+  const readAgain = await prepareReadingFirstPublicationQueue({ ...f.options, batchId: 'isolated-ready',
+    captureSource: () => assert.fail('must not reopen an already published candidate') });
+  assert.equal(readAgain.status, 'no_ready_candidates');
+  assert.deepEqual(readAgain.members.map(row => row.status), ['published', 'published', 'not_ready']);
+  assert.ok(readAgain.members[0].verification_path.endsWith('VERIFICATION.json'));
+});
+
+test('准许暂缓时仅同批独立成员先提交，已发布成员在重新批准后不重放', async t => {
+  const f = await fixture(t, 3, { independentThird: true });
+  const [first, dependent, independent] = f.entries;
+  const { proposal, proposal_sha256 } = await prepareReadingFirstPublicationQueue({ ...f.options, entries: f.entries,
+    queuePolicy: 'independent' });
+  assert.deepEqual(proposal.entries[1].projected.dependencies.map(row => row.run), [first.run]);
+  assert.deepEqual(proposal.entries[2].projected.dependencies, []);
+  await approveReadingFirstPublicationQueue({ vaultRoot: f.vaultRoot, proposal, expectedProposalSha256: proposal_sha256,
+    authorization: { authorization_id: 'independent-scope', user_reply: '全部发布' } });
+  const partial = await drainReadingFirstPublicationQueue({ ...f.options, captureSource: ({ run }) => {
+    if (run === first.run) throw Object.assign(new Error('synthetic preflight'), { code: 'RF_ONE_STEP_TARGET_DRIFT' });
+    if (run === dependent.run) assert.fail('dependent member must stop before opening a candidate');
+    return f.options.captureSource({ run });
+  } });
+  assert.equal(partial.status, 'awaiting_reapproval', JSON.stringify(partial.error));
+  assert.equal(partial.eval_retention[0].status, 'pending');
+  assert.deepEqual(partial.eval_retention[0].members.map(row => row.status), ['waiting_publication', 'waiting_publication', 'legacy']);
+  assert.deepEqual(partial.published.map(row => row.run_id), [independent.run]);
+  const state = await readReadingFirstPublicationQueue(f.options);
+  assert.deepEqual(state.entries.map(row => row.status), ['awaiting_reapproval', 'deferred', 'published']);
+  assert.deepEqual(state.entries[2].bypassed_runs, [first.run, dependent.run]);
+  assert.equal(state.entries[2].actual_position, 1);
+
+  const renewal = await prepareReadingFirstPublicationQueue({ ...f.options, entries: [first] });
+  await approveReadingFirstPublicationQueue({ vaultRoot: f.vaultRoot, proposal: renewal.proposal,
+    expectedProposalSha256: renewal.proposal_sha256, authorization: { authorization_id: 'renewed-first', user_reply: '发布' } });
+  const result = await drainReadingFirstPublicationQueue({ ...f.options, captureSource: ({ run }) => {
+    if (run === independent.run) assert.fail('completed transaction must not run again');
+    return f.options.captureSource({ run });
+  } });
+  assert.equal(result.status, 'complete', JSON.stringify(result.error));
+  const final = await readReadingFirstPublicationQueue(f.options);
+  assert.deepEqual(final.entries.map(row => row.actual_position), [2, 3, 1]);
+  assert.equal(final.entries[2].result.transaction_id, state.entries[2].result.transaction_id);
+});
+
+test('暂缓不越过其他批准，登记全库故障阻止新的写入尝试', async t => {
+  const f = await fixture(t, 3, { independentThird: true });
+  const [first, second, separate] = f.entries;
+  for (const [entries, suffix, queuePolicy] of [[[first, second], 'first', 'independent'], [[separate], 'second', undefined]]) {
+    const scoped = await prepareReadingFirstPublicationQueue({ ...f.options, entries, queuePolicy });
+    await approveReadingFirstPublicationQueue({ vaultRoot: f.vaultRoot, proposal: scoped.proposal,
+      expectedProposalSha256: scoped.proposal_sha256, authorization: { authorization_id: 'scope-' + suffix, user_reply: '全部发布' } });
+  }
+  const visited = [];
+  const outcome = await drainReadingFirstPublicationQueue({ ...f.options, captureSource: ({ run }) => {
+    visited.push(run);
+    throw Object.assign(new Error('synthetic unavailable'), { code: 'ENOENT' });
+  } });
+  assert.equal(outcome.status, 'deferred');
+  assert.deepEqual(visited, [first.run]);
+  const queued = await readReadingFirstPublicationQueue(f.options);
+  assert.deepEqual(queued.entries.map(row => row.status), ['deferred', 'deferred', 'queued']);
+
+  const pointer = join(f.vaultRoot, PHASE22_COMMIT_PATH);
+  await mkdir(dirname(pointer), { recursive: true });
+  await writeFile(pointer, '{"range":"broken"}', { flag: 'wx' });
+  const blocked = await drainReadingFirstPublicationQueue({ ...f.options,
+    captureSource: () => assert.fail('vault fault must stop before restoring any source'),
+  });
+  assert.equal(blocked.status, 'recovery_required');
+  assert.equal(blocked.error.code, 'RF_PUBLICATION_PREVIOUS_GENERATION_INVALID');
+  assert.deepEqual(blocked.published, []);
+  assert.ok((await readReadingFirstPublicationQueue(f.options)).entries.every(row => !row.attempt));
+});
 
 async function toolApprovalFixture(t, count = 1) {
   const f = await fixture(t, count + 1);
@@ -638,3 +751,64 @@ test('已写发布终态但未回收时，验证原事务后完成同一运行�
     if (readReadingRuntimeSnapshotReference(execution)) await cleanupReadingRuntimeRun(execution);
   }
 });
+
+test('全库发现按证据排除合成、维护、终止和待续接运行，缺少冻结证据时保持不可用', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'reading-discovery-'));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const runs = join(root,'Eval','apa-v3','runs');
+  for (const id of ['synthetic','maintenance','terminal','pending','unknown','wrong','old22','old23','new24']) {
+    const runRoot = join(runs,id), dir = join(runRoot,'control');
+    await mkdir(dir,{recursive:true});
+    if (id === 'terminal') {
+      await writeFile(join(runRoot,'runtime-terminal.json'),JSON.stringify({
+        profile:'reading-runtime-cleanup-1.0',run_id:id,status:'terminated'}));
+      continue;
+    }
+    const instruction_profile = 'configured-reading-' + ({old22:'2.2',old23:'2.3',unknown:'9.9'}[id] ?? '2.4');
+    const configured_setup = {instruction_profile,knowledge_registry:{vault_root:root}};
+    const control = {data:{prepared:{paths:{runRoot},runControl:{run_id:id==='wrong'?'other':id,
+      reading_first_binding:{configured_setup}}}}};
+    if (id==='synthetic') control.evidence_mode = 'synthetic';
+    await writeFile(join(dir,'science-state.json'),JSON.stringify(id==='maintenance'?{operation:'maintenance'}:control));
+    await writeFile(join(runRoot,'reading-batch-checkpoint.json'),JSON.stringify({
+      schema_version:'reading-batch-checkpoint-1.0',run_id:id,status:'reading_complete',
+      next_action:id==='pending'?'await-user':'complete'}));
+  }
+  const options = {vaultRoot:root,all:true};
+  const result = await prepareReadingFirstPublicationQueue(options);
+  assert.equal(result.status,'no_ready_candidates');
+  assert.equal(result.business_writes,0);
+  assert.equal(result.model_calls,0);
+  const rows = Object.fromEntries(result.members.map(row=>[row.run,row]));
+  for (const id of ['synthetic','maintenance','terminal']) assert.equal(rows[id].status,'excluded');
+  assert.equal(rows.pending.status,'not_ready');
+  assert.equal(rows.unknown.error.code,'RF_QUEUE_DISCOVERY_PROFILE_UNSUPPORTED');
+  assert.equal(rows.wrong.error.code,'RF_ONE_STEP_RUN_MISMATCH');
+  for (const id of ['old22','old23','new24']) {
+    assert.equal(rows[id].status,'unavailable');
+    assert.ok(rows[id].error.code);
+    assert.notEqual(rows[id].error.code,'RF_QUEUE_DISCOVERY_PROFILE_UNSUPPORTED');
+  }
+  await assert.rejects(prepareReadingFirstPublicationQueue({...options,runs:['new24']}),{code:'RF_QUEUE_SELECTION_INVALID'});
+  await assert.rejects(prepareReadingFirstPublicationQueue({vaultRoot:root,runs:['new24','new24']}),{code:'RF_QUEUE_SELECTION_INVALID'});
+});
+
+test('同篇两个已审候选需要明确选择，发现过程不自动挑选运行', async t => {
+  const initial = await readingFirstPublicationFixture(t,{register:false});
+  const second = await reviewedReadingFirstFixture(t,{currentRegistryRoot:initial.vaultRoot,paperId:initial.paperId,
+    runId:'run_'+'8'.repeat(32)});
+  const sources = new Map([[initial.runId,initial.source],[second.runId,
+    await captureReadingFirstPublicationSource({controller:second.controller,presentation:second.candidate})]]);
+  const runs = [...sources.keys()];
+  for (const run of runs) await mkdir(join(initial.vaultRoot,'Eval','apa-v3','runs',run),{recursive:true});
+  const selection = await prepareReadingFirstPublicationQueue({vaultRoot:initial.vaultRoot,runs,evidenceMode:'synthetic',
+    captureSource:async ({run})=>sources.get(run)});
+  assert.equal(selection.status,'no_ready_candidates');
+  assert.equal(selection.members.length,2);
+  for (const member of selection.members) {
+    assert.equal(member.status,'conflict');
+    assert.equal(member.error.code,'RF_QUEUE_MULTIPLE_CANDIDATES_FOR_PAPER');
+    assert.deepEqual(member.error.details.runs,runs);
+  }
+});
+

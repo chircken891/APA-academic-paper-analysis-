@@ -17,15 +17,63 @@ const exactControlReply = /^(?:继续|取消(?:本篇|本次)?(?:\s*APA\s*)?阅�
 const isControlReply = (text) => Buffer.byteLength(text) <= 4096 && (exactControlReply.test(text) || budgetReplyPattern.test(text)
   || hostScopeReply.test(text) || continuationLimitReply.test(text))
 const operations = [
-  "prepare", "create", "next", "resume", "preflight", "inspect-candidate", "inspect-continuation", "annotate-review-scope", "authorize-continuation", "inspect-action", "read-response",
+  "inspect-sources", "group-sources", "prepare", "create", "next", "resume", "preflight", "inspect-candidate", "inspect-continuation", "annotate-review-scope", "authorize-continuation", "inspect-action", "read-response",
   "execute-external", "render-assets", "renderer-repair", "inspect-rebind", "rebind",
   "prepare-publication", "approve", "batch-prepare", "batch-status", "inspect-knowledge", "user-revision", "cancel",
 ]
 
+const localSourcePattern = /(?:["“'‘`])((?:[a-z]:[\\/]|\/)[^"”'’`\r\n]+?\.(?:pdf|docx))(?:["”'’`])|((?:(?<![a-z0-9])[a-z]:[\\/]|(?<![\p{L}\p{N}/:])\/)[^\r\n"”'’`<>|，,；;、]*?\.(?:pdf|docx))(?=$|[\s，,；;、。)）\]])/giu
+
 export function readingPaths(text) {
   if (typeof text !== "string" || text.length > 16384) return []
-  const matches = text.matchAll(/(?:["“'‘`])((?:[a-z]:[\\/]|\/)[^"”'’`\r\n]+?\.pdf)(?:["”'’`])|((?:(?<![a-z0-9])[a-z]:[\\/]|(?<![\p{L}\p{N}/:])\/)[^\r\n"”'’`<>|，,；;、]*?\.pdf)(?=$|[\s，,；;、。)）\]])/giu)
-  return [...new Set(Array.from(matches, (match) => match[1] ?? match[2]))]
+  return [...new Set(Array.from(text.matchAll(localSourcePattern), match => match[1] ?? match[2]))]
+}
+
+// Tokenize paths before interpreting labels: a filename can contain “主文” or “第二篇”.
+function sourceGroups(text, paths) {
+  if (!paths.length || /[\u0000\u0001]/u.test(text)) return {}
+  const files = []
+  const message = text.replace(localSourcePattern, (_match, quoted, plain) => {
+    files.push(quoted ?? plain)
+    return "\u0000" + (files.length - 1) + "\u0001"
+  })
+  const fromTokens = value => [...value.matchAll(/\u0000(\d+)\u0001/gu)].map(match => files[Number(match[1])])
+  const chunks = message.split(/(?:第\s*[一二三四五六七八九十百\d]+\s*篇|论文\s*\d+)\s*[：:]?\s*/u)
+    .filter(chunk => chunk.includes("\u0000"))
+  const papers = []
+  for (const chunk of chunks) {
+    const segments = chunk.split(/(主文(?:件|献)?|正文|主论文|补充材料|附件|supplements?|main paper)(?:\s*[：:]\s*|\s+|(?=\u0000))/iu)
+    const unlabelled = fromTokens(segments[0])
+    if (segments.length === 1) {
+      if (unlabelled.some(file => !/\.pdf$/iu.test(file)) || chunks.length > 1 && unlabelled.length !== 1) return {sourceMode: "ambiguous"}
+      if (chunks.length === 1 && unlabelled.length === paths.length) return {}
+      papers.push(...unlabelled.map(pdf => ({pdf, supplements: []})))
+      continue
+    }
+    const primary = new Set(unlabelled), supplements = new Set()
+    for (let i = 1; i < segments.length; i += 2) {
+      const target = /^(?:补充材料|附件|supplement)/iu.test(segments[i]) ? supplements : primary
+      for (const file of fromTokens(segments[i + 1])) target.add(file)
+    }
+    const [pdf] = primary
+    if (primary.size !== 1 || !/\.pdf$/iu.test(pdf) || supplements.has(pdf)) return {sourceMode: "ambiguous"}
+    papers.push({pdf, supplements: [...supplements]})
+  }
+  return {papers, sourceMode: papers.length === 1 ? "supplements" : "batch"}
+}
+
+// A follow-up refers only to filenames already delivered in this activation.
+const supplementReply = /^(?:是)?同一篇(?:论文|文献)?[，,。]\s*(?:文件名)?(?:以|带)?\s*["“\x60]?([\p{L}\p{N}_.-]{1,80}?)["”\x60]?\s*(?:开头|前缀)?(?:的(?:文件)?)?\s*是补充材料[。.]?$/u
+
+function groupSupplementPaths(binding, prefix, messageID) {
+  if (binding.sourceMode === "supplements" || binding.batchMember || binding.runRoot
+    || binding.runId && binding.runId !== binding.batchId || binding.sourcePaths?.length < 2) return
+  const sources = binding.sourcePaths ?? []
+  const supplements = sources.filter(file => path.win32.basename(file).startsWith(prefix))
+  if (!supplements.length || sources.length !== supplements.length + 1) return
+  const sourcePaths = [sources.find(file => !supplements.includes(file)), ...supplements]
+  if (binding.batchId) binding.supplementGrouping = { sourcePaths, messageID }
+  else Object.assign(binding, { sourceMode: "supplements", sourcePaths })
 }
 
 function activationBudgetReply(text) {
@@ -43,10 +91,11 @@ export function readingIntent(prompt) {
   const selected = prompt.skills?.some(({ id }) => id === skillName)
   const request = /^\s*(?:请\s*)?(?:(?:用|使用)\s*APA\s*(?:分析|阅读|精读)|APA\s*(?:分析|阅读|精读)|use\s+APA\s+to\s+(?:analy[sz]e|read)\b)/iu
   const natural = request.test(prompt.text ?? "") && (sourcePaths.length > 0 || prompt.files?.length)
-  const description = sourcePaths.reduce((text, file) => text.replace(file, ""), prompt.text ?? "")
-  const sourceMode = sourcePaths.length > 1 && /补充材料|supplement(?:ary materials?|s)\b/iu.test(description)
-    ? "supplements" : undefined
-  return { selected: Boolean(selected), natural: Boolean(natural || batchMember), sourcePaths, sourceMode, batchMember }
+  const grouping = sourceGroups(prompt.text ?? "", sourcePaths)
+  if (!grouping.sourceMode && sourcePaths.length > 1 && /补充材料|supplementary material/iu.test(
+    sourcePaths.reduce((description, file) => description.replace(file, ""), prompt.text ?? ""))) grouping.sourceMode = "ambiguous"
+  const ordered = grouping.papers?.length === 1 ? [grouping.papers[0].pdf, ...grouping.papers[0].supplements] : sourcePaths
+  return { selected: Boolean(selected), natural: Boolean(natural || batchMember), sourcePaths: ordered, ...grouping, batchMember }
 }
 
 export function pauseReplyAfterNotice(binding, current, messageID) {
@@ -96,6 +145,79 @@ function objectInput(properties = {}, required = []) {
   return { type: "object", properties, required, additionalProperties: false }
 }
 
+function inputType(value) {
+  return value === null ? "null" : Array.isArray(value) ? "array" : typeof value
+}
+
+function inputProblem(schema, value, field = "input") {
+  const actual_type = inputType(value)
+  const problem = (expected, extra = {}) => ({ field, actual_type, expected, ...extra })
+  if (schema.type && ![schema.type].flat().some(type => actual_type === type
+    || type === "integer" && Number.isSafeInteger(value))) return problem(schema.type)
+  if (schema.enum && !schema.enum.includes(value)) return problem("enum", { allowed: schema.enum })
+  if (actual_type === "number" && (!Number.isFinite(value) || value < schema.minimum || value > schema.maximum))
+    return problem("number", { minimum: schema.minimum, maximum: schema.maximum })
+  if (actual_type === "string" && (value.length < schema.minLength || value.length > schema.maxLength
+    || schema.pattern && !new RegExp(schema.pattern, "u").test(value)))
+    return problem("string", { min_length: schema.minLength, max_length: schema.maxLength, pattern: schema.pattern })
+  if (actual_type === "array") {
+    if (value.length < schema.minItems || value.length > schema.maxItems)
+      return problem("array", { min_items: schema.minItems, max_items: schema.maxItems })
+    if (schema.items) for (const [index, item] of value.entries()) {
+      const invalid = inputProblem(schema.items, item, `${field}[${index}]`)
+      if (invalid) return invalid
+    }
+  }
+  if (actual_type === "object" && schema.properties) {
+    const allowed = Object.keys(schema.properties)
+    for (const key of schema.required ?? []) if (!Object.hasOwn(value, key))
+      return {field: field + "." + key, actual_type: "missing", expected: schema.properties[key].type, allowed}
+    for (const [key, item] of Object.entries(value)) {
+      const child = field + "." + key.slice(0, 96)
+      if (!Object.hasOwn(schema.properties, key)) {
+        if (schema.additionalProperties === false) return { field: child, actual_type: inputType(item), expected: "declared field", allowed }
+      } else {
+        const invalid = inputProblem(schema.properties[key], item, child)
+        if (invalid) return invalid
+      }
+    }
+  }
+}
+
+const roleRequiredFields = {
+  "read-page": ["source", "page"], "render-regions": ["source", "regions"],
+  "submit-result-module": ["base_revision", "module_id", "content"],
+  "read-diagnostic": ["diagnostic_id"], "resume-role": ["action_id"],
+}
+const roleInputExamples = {
+  "read-page": {operation:"read-page",source:"main",page:1,dpi:135},
+  "render-regions": {operation:"render-regions",source:"main",regions:[{id:"panel",path:"panel.png",page:1,bbox:[10,10,100,100]}]},
+  "describe-assignment": {operation:"describe-assignment"},
+}
+
+function registerStrictTool(editor, definition, operationRequired, rawArguments) {
+  const { rejectInput, ...tool } = definition
+  editor.add({ ...tool, async execute(args, context) {
+    if (inputType(args)==="object") args = Object.fromEntries(Object.entries(args).filter(([,value])=>value!==undefined))
+    const supplied = await rawArguments(definition.name,context) ?? args
+    let invalid = inputProblem(definition.input, supplied)
+    if (!invalid) {
+      let fields = operationRequired[supplied.operation] ?? []
+      if (supplied.operation === "assemble-results" && supplied.content !== undefined) fields = ["base_revision"]
+      if (supplied.operation === "read-assignment" && supplied.target_id !== undefined)
+        fields = ["review_receipt_fingerprint","issue_id","target_id","reason"]
+      const missing = fields.find(key => !Object.hasOwn(supplied,key))
+      if (missing) invalid = {field: "input."+missing,actual_type:"missing",expected:definition.input.properties[missing]?.type}
+    }
+    if (invalid) {
+      const operation = typeof supplied?.operation === "string" ? supplied.operation.slice(0,96) : undefined
+      const diagnostic = {status:"rejected",code:"APA_TOOL_INPUT_INVALID",operation,...invalid,example:roleInputExamples[operation]}
+      return rejectInput ? rejectInput(supplied,context,diagnostic) : textResult(diagnostic)
+    }
+    return definition.execute(args,context)
+  } })
+}
+
 export async function setupReadingPermissions(ctx, { publicationEvidenceMode } = {}) {
   const directory = await realpath(ctx.location.project.directory)
   const projectID = createHash("sha256").update(pathIdentity(directory)).digest("hex")
@@ -107,6 +229,16 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
   const bridge = createBridge({ directory, options, publicationEvidenceMode })
   const getSession = (sessionID) => ctx.session.get({ sessionID })
   const getMessages = (sessionID) => ctx.session.context({ sessionID })
+  // OpenCode can strip undeclared properties before invoking the registered tool. Match
+  // the exact in-flight call documented by the host before validating its arguments.
+  async function rawToolArguments(tool,context) {
+    if (!context.id || !context.messageID) return undefined
+    const response = await getMessages(context.sessionID).catch(()=>undefined)
+    const messages = Array.isArray(response) ? response : response?.messages ?? response?.data?.messages ?? response?.data
+    if (!Array.isArray(messages)) return undefined
+    const message = messages.find(row=>row.id===context.messageID)
+    return message?.content?.find(part=>part.type==="tool" && part.id===context.id && part.name===tool)?.state?.input
+  }
   const loadBinding = (sessionID) => ctx.storage.get(key(sessionID))
   const updateBinding = (sessionID, update) => bindingQueue(sessionID, async () => {
     const existing = await loadBinding(sessionID)
@@ -172,6 +304,26 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
       sessionID: binding.sessionID,
       getSession,
       getMessages,
+      batchMemberSummary: async (id, runID) => {
+        const member = await loadBinding(id)
+        if (!member?.batchMemberAttachment || member.runId !== runID) return
+        if (member.sourceConflict) return member.sourceConflict
+        const scope = member.publicationScope?.scope
+        const report = member.batchProposalSummary
+        return {status: member.lastAction?.status ?? member.preparationStatus?.status ?? "prepared",
+          ...(scope?.run_id === runID ? {review_fingerprint: scope.basis?.reading_review_fingerprint,
+            candidate_fingerprint: scope.basis?.candidate_fingerprint} : {}),
+          ...(member.publicationProposal && member.publicationProposal === report?.path ? {
+            approval_status: member.publicationApproval ? "approved" : "awaiting_approval",
+            proposal_sha256: report.proposal_sha256, hashes: report.hashes} : {})}
+      },
+      confirmBatchMember: async (id, selection, messageID) => controllerQueue(id, async () => {
+        const stored = await loadBinding(id)
+        if (stored?.kind !== "main" || stored.activationMessageID !== messageID) return
+        const member = await hydrateAdmissions(stored)
+        if (member.activationConfirmed && member.batchMember?.batchId === selection.batchId && member.batchMember?.memberIndex === selection.memberIndex)
+          return bridge.invoke({operation: "resume", binding: member, host: hostFor(member)})
+      }),
       signal: toolContext?.signal ?? toolContext?.abort,
       hostContext: hostContexts.get(binding.sessionID) ?? binding.hostContext,
       saveBinding: async (proposed = binding) => {
@@ -205,6 +357,8 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
       if (!binding.sourcePaths?.length && !binding.runRoot && proposed.sourcePaths.length) {
         binding.sourcePaths = proposed.sourcePaths
         binding.sourceMode = proposed.sourceMode
+        binding.papers = proposed.papers
+        binding.sourceMessageID = admission.messageID
       }
       if (proposed.batchMember && binding.activationMessageID === admission.messageID && !binding.runId && !binding.batchMember)
         binding.batchMember = proposed.batchMember
@@ -228,17 +382,38 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
       const text = item.text?.trim() ?? ""
       const afterActivation = activationIndex >= 0 && index > activationIndex
       const initialBudget = index === activationIndex ? activationBudgetReply(text) : undefined
-      if (initialBudget || binding.pendingInput?.some(({ messageID }) => messageID === item.id) ||
+      const prefix = afterActivation && !binding.runRoot && supplementReply.exec(text)?.[1]
+      const grouping = afterActivation && !binding.runRoot && !binding.batchMember && binding.sourcePaths?.length
+        ? readingIntent({text}) : undefined
+      const sameSources = grouping?.papers?.length && binding.sourcePaths.every(file => grouping.sourcePaths.includes(file))
+        && grouping.sourcePaths.every(file => binding.sourcePaths.includes(file))
+      const clarification = sameSources ? grouping : undefined
+      if (clarification || prefix || initialBudget || binding.pendingInput?.some(({ messageID }) => messageID === item.id) ||
         (afterActivation || binding.admissions?.some(({ messageID }) => messageID === item.id)) && isControlReply(text))
-        return [{ item, text, afterActivation, initialBudget }]
+        return [{ item, text, afterActivation, initialBudget, prefix, clarification }]
       return []
     })
     if (!verified.length) return binding
     return updateBinding(binding.sessionID, (current) => {
       if (!current) return current
-      for (const { item, text, afterActivation, initialBudget } of verified) {
+      for (const { item, text, afterActivation, initialBudget, prefix, clarification } of verified) {
         integrateAdmission(current, { messageID: item.id, ...(isControlReply(text) ? { text } : {}),
           ...(afterActivation ? { afterActivation } : {}), delivered: true })
+        if (clarification && current.activationConfirmed && current.sourceMessageID !== item.id) {
+          delete current.sourcePreviews
+          delete current.groupedHashes
+          if (!current.batchPrepared) Object.assign(current, {papers: clarification.papers, sourceMode: clarification.sourceMode,
+            sourcePaths: clarification.sourcePaths, sourceMessageID: item.id})
+          else if (current.activationMessageID === binding.activationMessageID && clarification.papers.length > 1
+            && item.id === verified.findLast(entry => entry.clarification)?.item.id && current.regroupRequest?.messageID !== item.id) {
+            const previous = current.regroupSelections && current.regroupRequest
+              ? {previousPapers: current.regroupRequest.papers, previousSelections: current.regroupSelections} : {}
+            current.regroupRequest = {papers: clarification.papers, messageID: item.id, ...previous}
+            current.regroupSelections = null
+          }
+        }
+        if (prefix && current.activationConfirmed && current.activationMessageID === binding.activationMessageID)
+          groupSupplementPaths(current, prefix, item.id)
         if (initialBudget && current.activationConfirmed && current.activationMessageID === item.id) {
           current.admittedMessages = [{ messageID: item.id, text: initialBudget },
             ...(current.admittedMessages ?? []).filter(({ messageID }) => messageID !== item.id).slice(-39)]
@@ -283,6 +458,9 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
         if (!current?.admissions?.some(({ messageID }) => messageID === data.inboxID)) return current
         return integrateAdmission(current, { messageID: data.inboxID, delivered: true })
       })
+      if (current?.activationConfirmed && current.batchMember && !current.batchMemberAttachment && current.activationMessageID === data.inboxID)
+        void hostFor(current).confirmBatchMember(sessionID, current.batchMember, data.inboxID)
+          .catch((error) => console.warn("APA_BATCH_MEMBER_RECONCILE", safeMessage(error)))
       if (current?.pauseNotice && current.admissions?.some((item) => item.messageID === data.inboxID && item.text === proceed))
         void controllerQueue(sessionID, async () => consumeMatchingReply(await loadBinding(sessionID), data.inboxID))
           .catch((error) => console.warn("APA_PAUSE_REPLY_RECONCILE", safeMessage(error)))
@@ -370,7 +548,7 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
         }
         if (!next.sourcePaths?.length && (skill || intent.sourcePaths.length)) {
           next.pendingInput = appendRecent(next.pendingInput, { messageID: event.messageID, sourcePaths: intent.sourcePaths,
-            sourceMode: intent.sourceMode, batchMember: intent.batchMember })
+            sourceMode: intent.sourceMode, papers: intent.papers, batchMember: intent.batchMember })
         }
         return next
       })
@@ -386,10 +564,11 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
     if (event.tool !== "skill" || event.input?.id !== skillName || !(await projectSkill())) return null
     const history = await getMessages(event.sessionID)
     const lastUser = history.findLast((message) => message.type === "user")
-    const sourcePaths = lastUser && !lastUser.files?.length ? readingPaths(lastUser.text) : []
+    const intent = readingIntent({text: lastUser && !lastUser.files?.length ? lastUser.text : ""})
+    const { sourcePaths, sourceMode, papers } = intent
     const binding = await updateBinding(event.sessionID, (current) => current ?? ({
       sessionID: event.sessionID, kind: "main", state: sourcePaths.length ? "restricted" : "preparing",
-      sourcePaths, sourceMode: lastUser && readingIntent({text: lastUser.text}).sourceMode,
+      sourcePaths, sourceMode, papers, sourceMessageID: lastUser?.id,
       activationMessageID: sourcePaths.length && lastUser.id ? lastUser.id : event.messageID, activationConfirmed: true,
       trigger: "skill-tool", skillCallID: event.id,
     }))
@@ -457,7 +636,11 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
     let text = "本会话已启用 APA 阅读权限。按冻结动作派发；子任务回传后用 collect 核对验收结果，再用 apa_step next 推进。已批准的修订、重交、渲染和局部复核按返回动作连续执行。审查退回时由 next 或 inspect-continuation 准备提案，直接展示范围、预算和批准语句。若缺工程证据，报告缺失项。遇到已配置的暂停点、需用户决定的动作或无法恢复的错误时告知用户。"
     if (binding.kind === "fork") text = `本分叉仅能查询状态。请返回原会话 ${binding.originSessionID} 继续。`
     if (binding.kind === "main") text += "返回 action_arguments 或 response 时，用其中的操作和引用分页读取，每页按 next_offset 继续，拼接 json_chunk 后解析一次。派发时逐项沿用读回的 arguments，展示续接提案前先读全范围。"
-    if (binding.kind === "main") text += "阅读完成后，prepare-publication 可查看精确发布清单。原会话的用户回复发布后，调用 approve；若 approve 先返回清单，展示计数与两项哈希，随后同轮再次调用 approve。"
+    if (binding.kind === "main" && !binding.batchMember)
+      text += "可用 inspect-sources 预读首页。先用 apa_status 核对分组，遇到 inspect-sources 时读取全部分页，按首页内容用 group-sources 分组。文件数不代表篇数。获每篇授权后调用 batch-prepare 自动建会话，按 association 报告实际派发，claimed 表示已认领。source_paths 首项为主文，其余为补充材料。仅按查重回执判断重复。max_calls 是六个科学角色之后的任务上限，max_total_calls 含科学调用。"
+    if (binding.kind === "main" && binding.batchMember)
+      text += "本篇沿用批次统筹会话已经确认的主文和补充材料。启动或恢复时直接用 apa_status 核对认领结果。明确需要预读首页时，用 inspect-sources 并传 explicit_preview: true。"
+    if (binding.kind === "main") text += "阅读完成后，用 prepare-publication 查看精确清单，展示计数与两项哈希。如有待修轻微错误，逐项展示位置及影响（回执分页时用 read-response 读全），待用户看过后回复发布，再调用 approve。清单没有待修错误时，沿用本轮发布回复推进队列。"
     if (binding.kind === "child") text = await roles.childInstructions(binding, event.agent)
     if (binding.kind === "child-pending") text = "子任务身份待核对。请等待原会话核对派发回执。"
     if (binding.kind === "recovery") text = "缺少原运行关联。请通过原会话或 APA 运行记录核对恢复位置。"
@@ -486,6 +669,7 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
     return { ...(await bridge.invoke({ operation: "status", binding, args: {}, host: hostFor(binding) })),
       permissionStatus: binding.state, activationMessageID: binding.activationMessageID, trigger: binding.trigger,
       source_count: binding.sourcePaths.length,
+      ...(binding.papers && !binding.batchPrepared ? { paper_count: binding.papers.length } : {}),
       ...(needsReconciliation ? { host_reconciliation: { reason: error.reason,
         ...(error.toolCallID ? { toolCallID: error.toolCallID } : {}) } } : {}) }
   }
@@ -502,6 +686,10 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
   }
 
   async function stepFor(args, toolContext) {
+    if (args.operation === "authorize-continuation" && Object.keys(args).some(key => key !== "operation"))
+      throw new Error('APA_OPENCODE_CONTINUATION_ARGUMENTS_INVALID：批准登记只传 {"operation":"authorize-continuation"}。')
+    if (args.operation === "inspect-continuation" && Object.keys(args).some(key => !["operation", "total_limit", "resume_verifier"].includes(key)))
+      throw new Error('APA_OPENCODE_CONTINUATION_ARGUMENTS_INVALID：续接检查只接收 operation、total_limit 和 resume_verifier。')
     return controllerQueue(toolContext.sessionID, async () => {
       const initial = await bindingFor(toolContext.sessionID)
       if (!initial || initial.kind !== "main" || !(await allowed(initial, { tool: stepTool })))
@@ -585,10 +773,14 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
         })
       },
     })
-    editor.add({
+    registerStrictTool(editor,{
       name: stepTool,
       input: objectInput({ operation: { type: "string", enum: operations },
+        source_groups: { type: "array", minItems: 1, description: "group-sources 按首页分组，每个编号用一次。identity 填组内共有的完整题名或 DOI。",
+          items: objectInput({ main: { type: "integer", minimum: 1 }, supplements: { type: "array", items: { type: "integer", minimum: 1 } },
+            identity: { type: "string", minLength: 1 } }, ["main", "supplements", "identity"]) },
         member_index: { type: "integer", minimum: 1 },
+        explicit_preview: { type: "boolean", description: "已分组成员明确需要查看本篇原文首页时，随 inspect-sources 传 true。" },
         total_limit: { type: "integer", minimum: 1, description: "inspect-continuation 核对与用户在原会话实际选择一致的总上限" },
         resume_verifier: { type: "boolean", description: "inspect-continuation 在需原 Verifier 补注范围时核对续接预算" },
         action_id: { type: "string", maxLength: 512, description: "inspect-action 使用返回的待派发动作 ID" },
@@ -614,19 +806,42 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
       options: { codemode: false },
       description: "按当前 APA 阅读待办执行操作。用户回复「批准重绑 <哈希>」或附上提案相对路径时，直接调用 rebind 核验提案和批准，再沿原主会话 resume。新会话收到已有运行号时，请用户打开原主会话。",
       execute: stepFor,
-    })
-    editor.add({
+    }, {"group-sources":["source_groups"],"annotate-review-scope":["annotations"],"read-response":["response_id"]}, rawToolArguments)
+    registerStrictTool(editor,{
       name: roleTool,
-      input: objectInput({ operation: { type: "string", enum: roleOperations },
-        source: { type: "string" }, page: { type: "integer", minimum: 1 },
+      input: objectInput({ operation: { type: "string", enum: roleOperations, description: "先调用 describe-assignment。按该任务的路径、ID 和版本提交。check-output 运行正式稿预检。" },
+        source: { type: "string", description: "read-page、render-regions 必填。使用 describe-assignment 的来源 ID。" },
+        page: { type: "integer", minimum: 1, description: "read-page 必填。原 PDF 物理页码，从 1 起。" },
+        bbox: { type: "array", minItems: 4, maxItems: 4, items: { type: "number" }, description: "选填。四个 PDF 点坐标 [x0,y0,x1,y1]。提供 bbox 时裁剪，省略时读取整页。" },
+        dpi: { type: "integer", minimum: 72, maximum: 600, description: "选填。整页默认 135 DPI，区域读取默认 300 DPI。单图最多 8,000,000 像素。" },
+        base_revision: { type: "integer", minimum: 0, description: "submit-result-module、带 content 的 assemble-results 使用最近回执的 revision。" },
+        module_id: { type: "string", description: "submit-result-module 必填，与 content 内的 id 一致。" },
+        base_fingerprint: { type: "string", description: "submit-output 的修订版本，取 revision_base 或最新 result_fingerprint。" },
+        fragment: objectInput({ collection: { type: "string", enum: ["sections", "knowledge_content", "presentation_text"] },
+          id: { type: "string" }, value: {} }, ["collection", "id", "value"]),
+        field_updates: { type: "array", minItems: 1, items: objectInput({
+          path: { type: "array", minItems: 1, items: { type: ["string", "integer"] } }, value: {},
+        }, ["path", "value"]) },
         regions: { type: "array", minItems: 1, maxItems: 30, items: objectInput({
           id: { type: "string" }, path: { type: "string", description: "输出 PNG 文件名" },
           page: { type: "integer", minimum: 1 }, bbox: { type: "array", minItems: 4, maxItems: 4, items: { type: "number" }, description: "PDF 点坐标 [x0,y0,x1,y1]" },
           dpi: { type: "integer", minimum: 72, maximum: 600 }, rotation: { type: "integer", enum: [0, 90, 180, 270] },
         }, ["id", "path", "page", "bbox"]) }, action_id: { type: "string" },
         feedback: { type: "string", maxLength: 1600, description: "resume-role 时传给原角色的具体修订说明" },
-        path: { type: "string" }, content: { type: "string" }, offset: { type: "integer", minimum: 1 },
+        path: { type: "string", description: "文件必须在本任务已登记的读写路径内。read-assignment 的 path、section_id、target_id 三选一。" },
+        content: { type: "string", description: "JSON 产物传序列化的 JSON 字符串；submit-output 的 content、section_updates、field_updates、fragment 互斥。" },
+        offset: { type: "integer", minimum: 1 },
         section_id: { type: "string", description: "定点修订时，供 read-assignment 读取冻结基线的小节 ID" },
+        review_receipt_fingerprint: { type: "string", pattern: "^sha256:[a-f0-9]{64}$" },
+        diagnostic_id: { type: "string", pattern: "^sha256:[a-f0-9]{64}$", description: "read-diagnostic 使用拒绝回执给出的诊断 ID。" },
+        issue_id: { type: "string" }, target_id: { type: "string" },
+        reason: { type: "string", minLength: 1, maxLength: 512, description: "按意见补读时说明当前判断需要何种补充语境。" },
+        repair_declarations: { type: "array", minItems: 1, items: objectInput({
+          review_receipt_fingerprint: { type: "string", pattern: "^sha256:[a-f0-9]{64}$" },
+          issue_id: { type: "string" }, requirement_id: { type: "string" },
+          before_location: { type: "string" }, after_location: { type: "string" }, evidence_location: { type: "string" },
+          status: { type: "string", enum: ["addressed", "limited"] }, limitation: { type: "string" },
+        }, ["review_receipt_fingerprint", "issue_id", "requirement_id", "status"]) },
         section_updates: { type: "array", minItems: 1, description: "submit-output 的定点修订，可保留基线的其他内容",
           items: objectInput({ section_id: { type: "string" }, heading: { type: "string" },
             paragraphs: { type: "array", minItems: 1, items: { type: "string" } },
@@ -634,14 +849,18 @@ export async function setupReadingPermissions(ctx, { publicationEvidenceMode } =
         column: { type: "integer", minimum: 1 },
         limit: { type: "integer", minimum: 1, maximum: 2000 } }, ["operation"]),
       options: { codemode: false },
-      description: "子代理用 describe-assignment 查看材料和输出，用 read-assignment 分页读取，并核对原页、资源或翻译检查点。原会话用 collect 接收角色结果。",
+      description: '先用 {"operation":"describe-assignment"} 查询参数和可用 ID。整页示例 {"operation":"read-page","source":"main","page":1,"dpi":135}。定点读取示例 {"operation":"read-assignment","section_id":"results"}。内容字段只能提交一种修改。用 check-output 核对就绪状态，主会话用 collect 接收。',
+      rejectInput: async (args,context,diagnostic) => {
+        const binding = await bindingFor(context.sessionID)
+        return binding?.kind === "child" ? roles.rejectToolInput(binding,args,context,diagnostic) : textResult(diagnostic)
+      },
       execute: async (args, toolContext) => {
         const binding = await bindingFor(toolContext.sessionID)
         if (!binding || !await allowed(binding, { tool: roleTool })) throw new Error(restriction)
         const invoke = () => roles.operate({ binding, operation: args.operation, args, context: toolContext })
         return binding.kind === "main" ? controllerQueue(binding.sessionID, invoke) : invoke()
       },
-    })
+    }, roleRequiredFields, rawToolArguments)
   })
   await ctx.session.hook("prompt", promptHook)
   await ctx.session.hook("fork", ({ sessionID }) => bindingFor(sessionID).then(() => {}))

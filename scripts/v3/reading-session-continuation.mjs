@@ -1,4 +1,4 @@
-import { configuredReadingProfile } from '../lib/reading-profiles.mjs';
+import { configuredReadingProfile, supportsRevisionSubmission } from '../lib/reading-profiles.mjs';
 import { assertBatchRunOptions, readBatchRun } from './reading-batch-summary.mjs';
 import { READ_ONLY_SOURCE_ACCESS } from './reading-source-policy.mjs';
 import { SOURCE_ONLY_LANGUAGE_HANDOFF } from './reading-language-handoff.mjs';
@@ -10,11 +10,13 @@ const fail = code => { throw Object.assign(new Error(code), { code }); };
 
 /** Re-read saved evidence in the process that will consume it. */
 export async function resolveReadingSessionContinuation({ options, inspection, runRoot, reference, manifest = reference?.manifest }) {
-  let migration, languageHandoff;
+  let migration, languageHandoff, migratedRevisionProfile;
   if (options.scienceMigration) {
     if (['scientificInput', 'sciencePayloads', 'sourceLanguage', 'maxCalls', 'presentationMode', 'includeRepairs', 'enrichmentPolicy', 'scienceTaskOverrides'].some(key => options[key] !== undefined)) fail('SCIENCE_MIGRATION_INPUT_INVALID');
     const { prepareScienceHostMigration } = await import('./science-controller.mjs');
-    ({ languageHandoff, ...migration } = await prepareScienceHostMigration({ ...options, runsPath: inspection.config.paths.runs, host: inspection.config.host }));
+    ({ languageHandoff, revisionSubmissionProfile: migratedRevisionProfile, ...migration } = await prepareScienceHostMigration({
+      ...options, runsPath: inspection.config.paths.runs, host: inspection.config.host,
+    }));
     options = { ...options, ...migration };
   } else if (options.scientificInput?.science_migration !== undefined) fail('SCIENCE_MIGRATION_INPUT_INVALID');
 
@@ -24,6 +26,8 @@ export async function resolveReadingSessionContinuation({ options, inspection, r
     ? assertBatchRunOptions(batchRun, options, { manifest, configurationFingerprint: inspection.fingerprint })
     : migration.instructionProfile;
   configuredReadingProfile(instructionProfile);
+  const revisionSubmissionProfile = batchRun ? batchRun.revision_submission_profile : migratedRevisionProfile;
+  supportsRevisionSubmission(revisionSubmissionProfile);
   const context = {};
   if (batchRun?.source_access !== undefined && (batchRun.source_access !== READ_ONLY_SOURCE_ACCESS
     || !Array.isArray(batchRun.source_locations))) fail('READING_BATCH_RUN_RECORD_INVALID');
@@ -32,13 +36,21 @@ export async function resolveReadingSessionContinuation({ options, inspection, r
     || !batchRun.role_model_policy.roles || !isDeepStrictEqual(batchRun.role_model_policy.main_session, batchRun.options.sessionContext))) {
     fail('READING_BATCH_RUN_RECORD_INVALID');
   }
-  verifiedContinuations.set(context, { runId: options.runId, repoRoot: options.repoRoot, instructionProfile, batchRun,
+  verifiedContinuations.set(context, { runId: options.runId, repoRoot: options.repoRoot, instructionProfile, batchRun, revisionSubmissionProfile,
     languageHandoff: batchRun?.language_handoff ?? languageHandoff });
   return { options: { ...options, instructionProfile }, batchRun, context };
 }
 
 export function readingSessionFrozenLanguageHandoff(context) {
   return verifiedContinuations.get(context)?.languageHandoff;
+}
+
+export function readingSessionFrozenRevisionProfile(context) {
+  return verifiedContinuations.get(context)?.revisionSubmissionProfile;
+}
+
+export function readingSessionFrozenEvalRetention(context) {
+  return verifiedContinuations.get(context)?.batchRun?.eval_retention;
 }
 
 export function readingSessionFrozenRolePolicy(context) {

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 const fail = () => { throw Object.assign(new Error('RF_RESOURCE_INVALID'), { code: 'RF_RESOURCE_INVALID' }); };
 const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
@@ -39,4 +40,23 @@ export function validateReadingResources({ manifest, resourcesRoot, sources, fig
     checkedFile(row.source_path, row, true); checkedFile(source.path, source);
   }
   return structuredClone(manifest.resources);
+}
+
+// A resource row names the cropped image. The rendered visual cites its parent document.
+export function resolveVisualSources({ presentation, ref, sources, figuresDir, vaultRoot, originals }) {
+  const bytes = readFileSync(ref.path);
+  if (bytes.length !== ref.byte_length || sha(bytes) !== ref.sha256) fail();
+  const rows = validateReadingResources({ manifest: JSON.parse(bytes), resourcesRoot: ref.resources_root, sources, figuresDir });
+  const result = structuredClone(presentation);
+  for (const visual of result.visuals) {
+    if (!visual.source_path || !isAbsolute(visual.source_path)) continue;
+    const row = rows.find(item => item.id === visual.id);
+    const original = originals.find(item => item.id === visual.id);
+    const source = result.sources?.find(item => item.id === visual.source_id);
+    if (!row || !source || original?.path !== row.path || visual.source_id !== row.source_id
+      || visual.source_path !== row.source_path || !isDeepStrictEqual(original.locator, row.locator)
+      || relative(vaultRoot, row.parent.path).split(sep).join('/') !== source.path) fail();
+    visual.source_path = source.path;
+  }
+  return result;
 }

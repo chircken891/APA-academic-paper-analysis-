@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import MarkdownIt from 'markdown-it';
-import { isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
+import { supportsRevisionSubmission, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
 import { assertPresentationTranslationText } from './reading-language-handoff.mjs';
 
 const legacyProfile = 'translation-progress-1.0';
@@ -362,6 +363,55 @@ export function writeTranslationProgress(options = {}) {
   return checkTranslationProgress(options);
 }
 
+function replaceJson(path,value) {
+  const temp = path + '.' + randomUUID();
+  try { writeJson(temp,value,{flag:'wx'}); renameSync(temp,path); }
+  finally { rmSync(temp,{force:true}); }
+}
+
+/** Accept a single translated object against the original action's immutable inputs. */
+export function submitTranslationFragment({input, artifactRoot, task, runId, fragment, base_fingerprint}) {
+  verifyTranslationInputReferences(input);
+  const context = readJson(input.translation_context_ref.path);
+  if (!supportsRevisionSubmission(context.revision_submission_profile) || !input.reuse_fingerprint
+    || fingerprint(context.translation_reuse) !== input.reuse_fingerprint) fail();
+  const sourceView = readJson(input.source_view_ref.path);
+  const path = pathFor(artifactRoot,task.native_path);
+  const {collection,id,value} = fragment ?? {};
+  if (fragment !== undefined && (!segmentCollections.includes(collection) || typeof id !== 'string' || !id
+    || value === undefined || collection !== 'presentation_text' && value?.id !== id)) {
+    invalidStructure({collection,id,field:'id'});
+  }
+  const previous = existsSync(path) ? readJson(path) : undefined;
+  const options = {artifactRoot,task,runId,sourceView,nativeOutput:previous,instructionProfile:'configured-reading-2.4'};
+  const progress = checkTranslationProgress(options);
+  const key = manifestCollections[segmentCollections.indexOf(collection)];
+  if (fragment === undefined && (progress.remaining_sections.length || progress.remaining_knowledge.length || progress.remaining_presentation_text?.length))
+    invalidStructure({field:'remaining_ids'});
+  if (fragment && progress[key]?.[id]?.translation_fingerprint === fingerprint(value)) return progress;
+  if (base_fingerprint !== progress.progress_fingerprint) invalidStructure({collection,id,field:'base_fingerprint',current:progress.progress_fingerprint});
+  if (Object.hasOwn(progress[key] ?? {},id)) invalidStructure({collection,id,field:'locked'});
+  const {sections, knowledge_content, presentation_text, enrichment_consumption, ...metadata} = context.prior_view;
+  const submitted = {...metadata,placements:sourceView.placements,
+    ...(fragment === undefined ? {} : collection==='presentation_text' ? {presentation_text:{[id]:value}} : {[collection]:[value]})};
+  const updated = prepareTranslationProgressUpdate({...options,nativeOutput:submitted});
+  const assembled = resolveRevisionProgress({...options,nativeOutput:submitted},boundProgressManifest(options));
+  if (sourceView.enrichment_consumption) {
+    const targets = sourceView.enrichment_consumption.map(row=>{
+      const matches = sourceView.sections.filter(s=>s.heading===row.section_heading);
+      const target = matches.length===1 && assembled.sections.find(s=>s.id===matches[0].id);
+      if (!target) return null;
+      return {...row,section_heading:target.heading};
+    });
+    if (targets.every(Boolean)) submitted.enrichment_consumption=targets;
+    else if (!updated.progress.remaining_sections.length) invalidStructure({collection,id,field:'enrichment_consumption'});
+  }
+  // A restart before the manifest rename can safely repeat this same fragment.
+  replaceJson(path,submitted);
+  replaceJson(updated.path,updated.manifest);
+  return updated.progress;
+}
+
 /** Decide only from checked fragment progress and separately attributed stop evidence. */
 export function evaluateTranslationContinuation({ progress, previousProgress, priorUnknownZeroProgress = 0, stopReason } = {}) {
   if (!progress || !Array.isArray(progress.remaining_sections) || !Array.isArray(progress.remaining_knowledge)) fail();
@@ -408,7 +458,7 @@ export function prepareTranslationInputs({artifactRoot,task,runId,payload,instru
   const nativePath = pathFor(artifactRoot,task.native_path);
   const nativeOutput = existsSync(nativePath) ? readJson(nativePath) : undefined;
   const progress = checkTranslationProgress({artifactRoot,task,runId,sourceView:source_view,nativeOutput,instructionProfile});
-  return {instructionPayload:{language,source_view_ref,translation_context_ref,progress_path:progressPath,progress_checkpoint:{artifact_root:resolve(artifactRoot),run_id:runId,task_id:task.task_id,source_path:task.source_view_path,native_path:task.native_path,progress_path:task.progress_path,
+  return {instructionPayload:{language,...((reuse || payload.revision_submission_profile === 'reading-revision-1.2') && payload.revision_submission_profile ? { revision_submission_profile:payload.revision_submission_profile } : {}),source_view_ref,translation_context_ref,progress_path:progressPath,progress_checkpoint:{artifact_root:resolve(artifactRoot),run_id:runId,task_id:task.task_id,source_path:task.source_view_path,native_path:task.native_path,progress_path:task.progress_path,
     ...(localizedCatalogue ? { context_path: task.translation_context_path } : {})},remaining_sections:progress.remaining_sections,remaining_knowledge:progress.remaining_knowledge,
     ...(localizedCatalogue ? { remaining_presentation_text: progress.remaining_presentation_text } : {}),
     ...(reuse ? { reuse_fingerprint: fingerprint(reuse) } : {})},progress};

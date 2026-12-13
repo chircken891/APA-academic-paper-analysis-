@@ -11,15 +11,73 @@ const sectionsFor = (view, id) => {
   return Array.isArray(sections) ? sections.filter(shortId).slice(0, 8) : [];
 };
 let result;
-if (modulePath === '--verify-revision') {
+if (modulePath === '--verify-revision' || modulePath === '--verify-output') {
   const { runRoot, instruction, view } = input;
-  const { payload } = await frozenPayload({ runRoot, request: { instruction_file: instruction } });
-  const { validateReadingFirstWriterRevision } = await import(pathToFileURL(draftPath));
-  try { result = { changed_fields: validateReadingFirstWriterRevision({ payload, view }) }; }
+  let { payload } = await frozenPayload({ runRoot, request: { instruction_file: instruction } });
+  const { validateReadingFirstWriterRevision, validateReadingRoleDraft, repairDeclarationChanges } = await import(pathToFileURL(draftPath));
+  let assembled = view;
+  try {
+    if (modulePath === '--verify-output' && input.role === 'translation') {
+      const { checkTranslationProgress, completeTranslationResult, verifyTranslationInputReferences } =
+        await import(new URL('./reading-translation-progress.mjs',pathToFileURL(draftPath)));
+      verifyTranslationInputReferences(payload);
+      const context = JSON.parse(readFileSync(payload.translation_context_ref.path,'utf8'));
+      const sourceView = JSON.parse(readFileSync(payload.source_view_ref.path,'utf8'));
+      const progress = { artifactRoot:runRoot, task:input.task, runId:input.runId, sourceView, nativeOutput:view, instructionProfile:'configured-reading-2.4' };
+      checkTranslationProgress(progress);
+      assembled = completeTranslationResult({...progress,input:payload}).value;
+      const resolutions = (sourceView.enrichment_consumption ?? []).map(({gap_id,section_heading})=>
+        ({gap_id,target_sections:[section_heading]}));
+      payload = {...context,...payload,source_view:sourceView,
+        enrichment_context:context.enrichment_context ?? {resolutions}};
+    }
+    if (payload.views && payload.views_fingerprint && ['reading-revision-1.1','reading-revision-1.2'].includes(payload.revision_submission_profile)) {
+      const { assertEditorRepairScope } = await import(new URL('./reading-first-repair-scope.mjs',pathToFileURL(draftPath)));
+      const { validateReadingFirstEditor, inspectReadingFirstEditorDiagnostics } = await import(new URL('./reading-first-editor.mjs',pathToFileURL(draftPath)));
+      if (payload.prior_editor) assertEditorRepairScope(payload.prior_editor,view,{issues:payload.issues},payload.presentation);
+      const options = {editor:view,views:payload.views,presentation:payload.presentation,expandedMethodIndex:payload.expanded_method_index,stagedResearchMap:payload.staged_research_map};
+      if (modulePath === '--verify-output') {
+        const diagnostics = inspectReadingFirstEditorDiagnostics(options);
+        if (diagnostics.length) throw Object.assign(new Error(diagnostics[0].code), { code:diagnostics[0].code, details:{...diagnostics[0].details,diagnostics} });
+      }
+      validateReadingFirstEditor(options);
+      result = {changed_fields:[]};
+    } else if (modulePath === '--verify-output') {
+      const changed_fields = validateReadingRoleDraft({payload,view:assembled,role:input.role});
+      const sources = payload.sources ?? payload.results_resources?.sources;
+      if (payload.source_language && ['evidence','methods','results','interpretation','scientific-reading','integration'].includes(input.role)) {
+        const { assertSourceOnlyContent, readingPresentationSourceText } = await import(new URL('./reading-language-handoff.mjs',pathToFileURL(draftPath)));
+        assertSourceOnlyContent(view,payload.source_language);
+        if (Array.isArray(sources) && !view.resolutions) {
+          const handoff = await import(new URL('./methods-first-handoff.mjs',pathToFileURL(draftPath)));
+          if (input.role === 'evidence') handoff.evidenceResultInventory(view,sources);
+          if (['results','interpretation','integration'].includes(input.role)) {
+            const upstream = Object.fromEntries(Object.entries(payload.upstream ?? {}).map(([role,row])=>[role,row.content]));
+            handoff.assertResultModules(view,sources,{ role:input.role,upstream });
+          }
+          if (input.role === 'integration') {
+            handoff.assertMethodsFirstScience(view,sources,{ sourceLanguage:payload.source_language });
+            readingPresentationSourceText(view.presentation,payload.source_language);
+          }
+        }
+      }
+      result = {changed_fields};
+    } else {
+      const pendingGaps = input.partial ? [] : undefined;
+      result = { changed_fields:validateReadingFirstWriterRevision({payload,view,pendingGaps}),
+        ...(pendingGaps?.length ? {pending_gap_ids:pendingGaps} : {})};
+    }
+  }
   catch (error) {
     if (!shortId(error.code)) throw error;
     result = { code: error.code, ...error.details,
       ...(shortId(error.knowledge_id) ? { knowledge_id: error.knowledge_id, section_ids: sectionsFor(view, error.knowledge_id) } : {}) };
+  }
+  if (modulePath === '--verify-output' && !result.code && payload.repair_requirements?.length) {
+    const { validateRepairDeclarations } = await import(new URL('./reading-review-lineage.mjs',pathToFileURL(draftPath)));
+    try { validateRepairDeclarations({requirements:payload.repair_requirements,declarations:input.declarations ?? [],
+      changed:repairDeclarationChanges?.(undefined,payload,assembled)}); }
+    catch (error) { result = { code:error.code ?? 'APA_ROLE_REPAIR_DECLARATIONS_INVALID',...error.details }; }
   }
 } else {
   const { applyReadingFirstKnowledgeContent } = await import(pathToFileURL(modulePath));

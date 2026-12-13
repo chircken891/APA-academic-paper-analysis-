@@ -39,7 +39,7 @@ function repliesAfter({ history, admitted }, savedBoundary) {
 
 function previewReport(report) {
   const scope = fields(report, ['status', 'reason', 'can_continue', 'checkpoint_fingerprint', 'issue_ids', 'remaining_task_keys',
-    'original_page_results_repair', 'required_additional_calls', 'required_additional_task_calls',
+    'original_page_results_repair', 'review_source_scope', 'required_additional_calls', 'required_additional_task_calls',
     'recommended_additional_calls', 'translation_allowance', 'includes_local_review', 'max_additional_review_rounds']);
   const budget = fields(report.budget, ['total_limit', 'original_total_limit', 'total_used', 'remaining_total']);
   if (budget.total_limit !== undefined) budget.original_total_limit ??= budget.total_limit;
@@ -103,7 +103,7 @@ export function createContinuationBridge({ inspectReport, recordEvent, runtimeRe
       binding.continuationLimitRequest = null;
       if (args.total_limit !== undefined) fail('APA_OPENCODE_CONTINUATION_LIMIT_NOT_REQUESTED');
     }
-    const authorization = { ...fields(preview, ['checkpoint_fingerprint', 'issue_ids', 'original_page_results_repair', 'retry_action_id']),
+    const authorization = { ...fields(preview, ['checkpoint_fingerprint', 'issue_ids', 'original_page_results_repair', 'review_source_scope', 'retry_action_id']),
       max_additional_calls: selection ? selection.total_limit - from : 0, max_additional_review_rounds: rounds,
       ...(tasks === undefined ? {} : { max_additional_task_calls: tasks }) };
     const proposal = fingerprint(binding, { report, authorization, selection, originalVerifierAction });
@@ -117,7 +117,7 @@ export function createContinuationBridge({ inspectReport, recordEvent, runtimeRe
     return { ...preview, action: 'await-user', kind: 'authorize-continuation', next_operation: 'authorize-continuation',
       proposal, approval_reply, cost, response, ...(selection ? { selected_total_limit: selection.total_limit } : {}),
       ...(originalVerifierAction ? { original_action_id: originalVerifierAction } : {}),
-      message: '向用户展示本次续接的问题、原页范围、待办角色和额度。用户在原会话回复 approval_reply 后，调用 authorize-continuation 登记批准。' };
+      message: '向用户展示本次续接的问题、原页范围、待办角色和额度。用户在原会话回复 approval_reply 后，调用 apa_step 登记批准，只传 operation="authorize-continuation"。' };
   }
 
   async function inspectContinuation(binding, host, report, args = {}) {
@@ -150,6 +150,9 @@ export function createContinuationBridge({ inspectReport, recordEvent, runtimeRe
         if (repair) output = { ...preview, ...repair };
         else if (preview.editor_retry) output = { ...preview, next_operation: 'next',
           message: '本次编辑重试沿用原授权。调用 next 获取带字段修正说明的 Editor 派发动作。' };
+        else if (preview.reason === 'READING_FIRST_CONTINUATION_SCIENCE_SCOPE_UNAUTHORIZED') output = { ...preview,
+          message: '科学修订范围未满足续接条件，当前没有可派发的续接动作。报告阻塞原因和现有预算，等待控制器给出新动作。'
+            + '不要向用户索要续接批准、建议调整预算或重复调用续接工具。检查点指纹不能用作续接提案。' };
       }
     }
     await save(binding, host);

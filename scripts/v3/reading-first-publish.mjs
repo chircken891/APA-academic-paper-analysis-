@@ -9,7 +9,7 @@ import { PHASE22_COMMIT_PATH, phase22GenerationPaths, readRegisteredCommit } fro
 import { applyBilingualPublication, dryRunBilingualPublication, inspectBilingualPublicationRecovery,
   recoverBilingualPublication, registerBilingualPublication } from './phase22-publication.mjs';
 import { applyReadingFirstSourceDerivation, applyReadingFirstUserCorrections, assertReadingFirstPublicationSourceChoicesCurrent, assertReadingFirstRegisteredSourcesCurrent,
-  prepareReadingFirstPublication } from './reading-first-publication.mjs';
+  measurePublicationStage, prepareReadingFirstPublication } from './reading-first-publication.mjs';
 import { deriveRebasedReadingFirstPublicationSource, inspectReadingFirstKnowledgeMergeCandidates,
   inspectReadingFirstPublicationSource } from './reading-first-runtime.mjs';
 import { cleanupPublishedReadingRuntime, cleanupReadingRuntimeRun, withReadingRuntimePublicationConsumer } from './reading-runtime-cleanup.mjs';
@@ -41,8 +41,12 @@ function publicationInstruction(reply) {
   const [command, ...followup] = reply.trim().replace(/[。！!]$/u, '').split(/[。！!]/u).map(part => part.trim());
   // Only recognize instructions for recording or fixing existing issues after publication.
   const followupInstruction = /^(?:记录(?:各篇?|每篇)?笔记的?残留问题(?:[，,]\s*发布后(?:直接)?修改(?:正式)?笔记)?|(?:小|轻微)问题(?:留到|放到)发布后(?:再(?:处理|修改|修复))?|发布后(?:直接)?修改(?:正式)?笔记)$/u;
-  if (!followup.every(part => followupInstruction.test(part))) return undefined;
-  return command.replace(/^(?:请|确认|同意)?(?:做好必要修复后[，,]?\s*)?/u, '');
+  const skip = /^(?:暂不(?:处理|修正|修复)(?:轻微|残留)?(?:问题)?|不(?:做|进行)?发布后修正)$/u;
+  if (!followup.every(part => followupInstruction.test(part) || skip.test(part))) return undefined;
+  const [action, ...options] = command.replace(/^(?:请|确认|同意)?(?:做好必要修复后[，,]?\s*)?/u, '')
+    .split(/[，,]/u).map(part => part.trim());
+  if (!options.every(part => skip.test(part))) return undefined;
+  return action.replace(/^(?:只|仅)(?=发布$)/u, '');
 }
 
 export function isSingleReadingFirstPublicationReply(reply) {
@@ -156,6 +160,8 @@ export function summarizeReadingFirstPublication(plan, publicationSources, revie
     ...(publication_tool_bindings ? { publication_tool_bindings, historical_canvas_overrides, publication_filesystem_basis: filesystem } : {}),
     ...(review?.reviewManifest.dependencies.paper_overwrite ? { paper_overwrite: review.reviewManifest.dependencies.paper_overwrite } : {}),
     ...(review?.reviewManifest.provenance_limits.user_corrections ? { user_corrections: review.reviewManifest.provenance_limits.user_corrections } : {}),
+    ...(review?.reviewManifest.provenance_limits.unresolved_minor_issues
+      ? { unresolved_minor_issues: review.reviewManifest.provenance_limits.unresolved_minor_issues } : {}),
     ...(review?.reviewManifest.provenance_limits.knowledge_render_hashes ? { knowledge_render_hashes: review.reviewManifest.provenance_limits.knowledge_render_hashes } : {}),
     ...(review?.diagnostics.length ? { diagnostics: review.diagnostics } : {}),
     ...(review ? { candidate_source_bindings: { assets: review.reviewManifest.assets,
@@ -261,7 +267,8 @@ function comparePlans(original, derived, record, originalRecord, data, prepared)
   if (original.run_id !== derived.run_id || original.analysis_revision !== derived.analysis_revision
     || !same(original.candidate_source_bindings, derived.candidate_source_bindings)
     || !same(original.user_corrections, derived.user_corrections)
-    || !same(original.paper_overwrite, derived.paper_overwrite)) fail('RF_ONE_STEP_REBASE_SOURCE_SCOPE');
+    || !same(original.paper_overwrite, derived.paper_overwrite)
+    || !same(original.unresolved_minor_issues, derived.unresolved_minor_issues)) fail('RF_ONE_STEP_REBASE_SOURCE_SCOPE');
   const old = new Map(original.files.map(row => [row.path, row]));
   const next = new Map(derived.files.map(row => [row.path, row]));
   const knownPapers = new Map(data.candidate.notes.map(note => [note.path, sha(note.content)]));
@@ -359,7 +366,8 @@ const rebaseProof = (record, summary) => record ? { nodes: record.nodes, rebase_
 async function prepareCandidate({ source, initial, request, directory }) {
   const generationBefore = (await readRegisteredCommit({ vaultRoot: request.vaultRoot })).generation_id ?? null;
   const rebase = initial.recipe.rendering
-    ? await deriveRebasedReadingFirstPublicationSource({ source, vaultRoot: request.vaultRoot, publicationDirectory: directory })
+    ? await measurePublicationStage(request.onPreparationPhase, 'knowledge_match', () =>
+      deriveRebasedReadingFirstPublicationSource({ source, vaultRoot: request.vaultRoot, publicationDirectory: directory }))
     : { status: 'not_needed' };
   const selected = rebase.source ?? source;
   const data = selected === source ? initial : await inspectReadingFirstPublicationSource(selected);
@@ -494,6 +502,13 @@ async function finishReadingFirstPublication({ folder, transaction, receipt, ver
   }
   const lines = ['**发布结果**', '', '已提交代次 ' + transaction.generation + '，事务 ' + transaction.transaction_id + '。',
     '', '已核验 ' + verified.length + ' 个正式文件及当前提交登记。', '', '[核验结果](VERIFICATION.json)'];
+  if (receipt.unresolved_minor_issues?.length) {
+    lines.push('', '**待修的轻微错误**', '', ...receipt.unresolved_minor_issues.flatMap(issue => [
+      '- 第 ' + issue.review_round + ' 轮 ' + issue.issue_id + ' · ' + issue.detail,
+      '  位置　' + (issue.evidence_location ?? '审查回执未单独登记'),
+      '  影响　' + (issue.impact ?? '审查回执未单独说明'),
+    ]));
+  }
   if (receipt.runtime_rebind) {
     const record = receipt.runtime_rebind.path.slice(folder.length + 1).replaceAll('\\', '/');
     lines.push('', '[运行重绑凭据](' + record + ')。');
@@ -533,6 +548,7 @@ export async function recoverRegisteredReadingFirstPublication({ vaultRoot, run,
   const savedVerification = await optionalEvidence(paths.verification_path);
   const savedResult = await optionalEvidence(paths.result_path);
   const { registration, receipt, summary } = attempt;
+  if (!same(receipt.unresolved_minor_issues, summary.unresolved_minor_issues)) fail('RF_ONE_STEP_RECOVERY_BINDING_MISMATCH');
   const expected = summary.files.map(row => ({ path: row.path, sha256: row.byte_sha256, byte_length: row.byte_length }));
   const options = { vaultRoot: root, run, transactionId: registration.transaction_id,
     trustAnchor: registration.trust_anchor, approvalRecord: receipt.approval_record, maintenanceWindowRecord: receipt.maintenance_window_record };
@@ -545,6 +561,7 @@ export async function recoverRegisteredReadingFirstPublication({ vaultRoot, run,
     if (status !== 'passed' || inspected.status !== 'committed'
       || verified.transaction_id !== registration.transaction_id || verified.generation !== summary.generation
       || !same(verified.hashes, summary.hashes) || !same(verified_files, expected)
+      || !same(verified.unresolved_minor_issues, summary.unresolved_minor_issues)
       || !current.ok || !current.generation.papers.some(paper => paper.run_id === run)) fail('RF_ONE_STEP_RECOVERY_BINDING_MISMATCH');
     transaction = { ...verified, status: 'committed' };
   } else if (savedResult) fail('RF_ONE_STEP_RECOVERY_BINDING_MISMATCH');
@@ -557,7 +574,7 @@ export async function recoverRegisteredReadingFirstPublication({ vaultRoot, run,
   let execution, cleanupError;
   try { execution = await readExecution?.(); }
   catch (error) { cleanupError = { runtime_cleanup: { status: 'retryable', code: error.code ?? error.message } }; }
-  const result = savedResult ? { ...transaction, ...paths, ...await finishRuntimeCleanup({ execution, transaction }) }
+  const result = savedResult ? { ...transaction, ...receipt, ...paths, ...await finishRuntimeCleanup({ execution, transaction }) }
     : await finishReadingFirstPublication({ folder, transaction, receipt, execution, existingVerification: savedVerification,
       verified: savedVerification ? expected : await verifyCommit({ vault_root: root, inventory: summary.files }, transaction) });
   return { ...result, ...cleanupError };
@@ -565,7 +582,8 @@ export async function recoverRegisteredReadingFirstPublication({ vaultRoot, run,
 
 /** Publish a single owned, reviewed candidate with explicit user authority. */
 export async function publishReadingFirstCandidate({ source, vaultRoot, generation, resources, authorization,
-  onPrepared, onRegistered, queuedApproval, evidenceMode = 'actual', presentationAssetRegistrations, user_corrections, paperOverwrite, run: expectedRun } = {}) {
+  onPrepared, onRegistered, onPreparationPhase, queuedApproval, evidenceMode = 'actual',
+  presentationAssetRegistrations, user_corrections, paperOverwrite, run: expectedRun } = {}) {
   if (!isReadingFirstPublicationAuthorization(authorization, queuedApproval?.count ?? 1)) {
     fail('RF_ONE_STEP_APPROVAL_REQUIRED');
   }
@@ -581,15 +599,17 @@ export async function publishReadingFirstCandidate({ source, vaultRoot, generati
   const execution = { repoRoot: root, runId: run, runRoot: initial.recipe.artifact_root,
     manifest: initial.recipe.execution_runtime ?? initial.recipe.binding?.configured_setup?.runtime_binding };
   return withReadingRuntimePublicationConsumer(execution, () => publishBoundReadingFirstCandidate({ source, root, run, initial,
-    execution, generation, resources, authorization, onPrepared, onRegistered, queuedApproval, evidenceMode, presentationAssetRegistrations, user_corrections, paperOverwrite }));
+    execution, generation, resources, authorization, onPrepared, onRegistered, onPreparationPhase, queuedApproval, evidenceMode,
+    presentationAssetRegistrations, user_corrections, paperOverwrite }));
 }
 
 async function publishBoundReadingFirstCandidate({ source, root, run, initial, execution, generation, resources,
-  authorization, onPrepared, onRegistered, queuedApproval, evidenceMode, presentationAssetRegistrations, user_corrections, paperOverwrite }) {
+  authorization, onPrepared, onRegistered, onPreparationPhase, queuedApproval, evidenceMode,
+  presentationAssetRegistrations, user_corrections, paperOverwrite }) {
   const folder = await publicationDirectory(root, run), attempt = await mkdtemp(join(folder, 'attempt-'));
   const currentSource = sourceStamp(initial), originalSource = queuedApproval?.original.original_source ?? currentSource;
   const request = { vaultRoot: root, generation: generation ?? queuedApproval?.original.summary.generation,
-    resources, evidenceMode, presentationAssetRegistrations, user_corrections, paperOverwrite };
+    resources, evidenceMode, presentationAssetRegistrations, user_corrections, paperOverwrite, onPreparationPhase };
   let initialApproval, approval, rebase, summary, registration, transaction, changes, authority, selected, mergeDrafts, runtimeRebind, approvedRuntimeTools;
   let displayed = 0;
   let applying = false;
@@ -664,7 +684,8 @@ async function publishBoundReadingFirstCandidate({ source, root, run, initial, e
         const originalHadTools = Boolean(original.publication_tool_bindings);
         if (!same(original.files, summary.files) || !same(oldSources, newSources)
           || originalHadTools && oldAssetApprovals !== newAssetApprovals
-          || !same(original.user_corrections, summary.user_corrections) || !same(original.paper_overwrite, summary.paper_overwrite)) {
+          || !same(original.user_corrections, summary.user_corrections) || !same(original.paper_overwrite, summary.paper_overwrite)
+          || !same(original.unresolved_minor_issues, summary.unresolved_minor_issues)) {
           fail('RF_ONE_STEP_QUEUE_INVENTORY_CHANGED');
         }
       } catch (error) {
@@ -716,14 +737,16 @@ async function publishBoundReadingFirstCandidate({ source, root, run, initial, e
     const receipt = { original_approval_record: initialApproval.path, approval_record: approval.path,
       maintenance_window_record: authority.maintenanceWindowRecord, inventory_path: approval.binding.inventory_path,
       hashes: summary.hashes, ...(summary.publication_sources ? { publication_sources: summary.publication_sources } : {}),
+      ...(summary.unresolved_minor_issues ? { unresolved_minor_issues: summary.unresolved_minor_issues } : {}),
       ...(runtimeRebind ? { runtime_rebind: runtimeRebind } : {}),
       ...(mergeDrafts ? { knowledge_merge_drafts: mergeDrafts } : {}),
       ...(rebase?.record_path ? { rebase_record_path: rebase.record_path, rebase_diff_path: rebase.diff_path, changes: affected } : {}) };
     await onRegistered?.(structuredClone({ registration, receipt, summary }));
     applying = true;
-    transaction = await applyBilingualPublication({ ...options, transactionId: registration.transaction_id });
+    transaction = await measurePublicationStage(onPreparationPhase, 'apply', () =>
+      applyBilingualPublication({ ...options, transactionId: registration.transaction_id }));
     if (transaction.status !== 'committed') fail('RF_ONE_STEP_TRANSACTION_INCOMPLETE', { status: transaction.status });
-    const verified = await verifyCommit(prepared.plan, transaction);
+    const verified = await measurePublicationStage(onPreparationPhase, 'verify_commit', () => verifyCommit(prepared.plan, transaction));
     return await finishReadingFirstPublication({ folder, transaction, receipt, verified, execution, consumerHeld: true });
   } catch (error) {
     const reviewPath = join(attempt, 'REVIEW.json');

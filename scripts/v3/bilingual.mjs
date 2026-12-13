@@ -5,7 +5,9 @@ import { readCommittedGeneration, readRegisteredCommit } from './phase22-active-
 import { queryBilingualIndex } from './phase22-search.mjs';
 import { buildRegisteredGraphProposal } from './phase22-graph.mjs';
 
-const commands = new Set(['review', 'dry-run', 'apply', 'recover', 'query', 'graph-proposal', 'publish', 'maintenance-review', 'maintenance-apply']);
+const minorCommands = ['minor-plan', 'minor-apply', 'minor-status', 'minor-recover'];
+const commands = new Set(['review', 'dry-run', 'apply', 'recover', 'query', 'graph-proposal', 'publish', 'maintenance-review', 'maintenance-apply',
+  ...minorCommands]);
 const commonFlags = ['vault-root', 'run'];
 const profiles = new Set(['reading-first-obsidian-1.0', 'phase24-topic-1.0']);
 const commandFlags = {
@@ -15,6 +17,10 @@ const commandFlags = {
   publish: ['run-root', 'generation', 'resources', 'authorization-id', 'user-reply', 'user-corrections'],
   'maintenance-review': ['mode', 'options'],
   'maintenance-apply': ['inventory-sha256', 'authorization-id', 'user-reply'],
+  'minor-plan': ['authorization-id', 'proposals'],
+  'minor-apply': ['authorization-id', 'plan-sha256'],
+  'minor-status': ['authorization-id'],
+  'minor-recover': ['authorization-id'],
   query: ['query'], 'graph-proposal': [],
 };
 function fail(code, details, exitCode = 1) {
@@ -33,8 +39,13 @@ function parse(argv) {
     flags[key] = value;
   }
   const requireAllFlags = ['apply', 'publish', 'maintenance-review', 'maintenance-apply'].includes(command);
-  const required = [...commonFlags, ...(requireAllFlags ? commandFlags[command].filter(key => key !== 'user-corrections')
-    : command === 'recover' ? ['transaction-id'] : command === 'query' ? ['query'] : [])];
+  const minor = minorCommands.includes(command);
+  const required = minor ? ['vault-root', ...(command === 'minor-plan' ? ['proposals'] : command === 'minor-apply' ? ['plan-sha256'] : [])]
+    : [...commonFlags, ...(requireAllFlags ? commandFlags[command].filter(key => key !== 'user-corrections')
+      : command === 'recover' ? ['transaction-id'] : command === 'query' ? ['query'] : [])];
+  if (minor && Boolean(flags.run) === Boolean(flags['authorization-id'])) {
+    fail('RF_MINOR_CLI_SELECTOR_REQUIRED', { choose_one: ['run', 'authorization-id'] }, 2);
+  }
   const missing = required.filter(key => !flags[key]);
   if (missing.length) fail('P22_CLI_ARGUMENT_REQUIRED', { missing }, 2);
   if (flags.profile && !profiles.has(flags.profile)) fail('P221_CLI_PROFILE_UNKNOWN', { profile: flags.profile }, 2);
@@ -74,6 +85,14 @@ async function committed(vaultRoot, run) {
 }
 async function main(argv) {
   const { command, flags, vaultRoot, run } = parse(argv);
+  if (minorCommands.includes(command)) {
+    const options = { vaultRoot, run, authorizationId: flags['authorization-id'] };
+    const { readReadingMinorCorrectionStatus, planReadingMinorCorrections, applyReadingMinorCorrections } = await import('./reading-minor-corrections.mjs');
+    if (command === 'minor-status') return readReadingMinorCorrectionStatus(options);
+    if (command === 'minor-plan') return planReadingMinorCorrections({ ...options,
+      proposals: JSON.parse(await readFile(flags.proposals, 'utf8')) });
+    return applyReadingMinorCorrections({ ...options, expectedPlanSha256: flags['plan-sha256'], recover: command === 'minor-recover' });
+  }
   if (command === 'publish') {
     const { assertReadingFirstRegisteredSourcesCurrent } = await import('./reading-first-publication.mjs');
     await assertReadingFirstRegisteredSourcesCurrent({ vaultRoot });
@@ -91,7 +110,9 @@ async function main(argv) {
       authorization: { authorization_id: flags['authorization-id'], user_reply: flags['user-reply'] },
       onPrepared: summary => (summary.run_id !== run || summary.derived || summary.requires_reapproval)
         && emit('publication-inventory', summary) });
-    return result.published.find(row => row.run_id === run) ?? result;
+    const published = result.published.find(row => row.run_id === run);
+    return published ? { ...published, ...(result.minor_corrections ? { minor_corrections: result.minor_corrections } : {}),
+      ...(result.eval_retention ? { eval_retention: result.eval_retention } : {}) } : result;
   }
   if (command === 'maintenance-review' || command === 'maintenance-apply') {
     const { prepareMaintenanceReview, applyMaintenanceReview } = await import('./maintenance-publication.mjs');

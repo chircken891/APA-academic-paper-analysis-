@@ -94,7 +94,9 @@ async function startBatchMember(t, root, row, { externalWriter } = {}) {
   const source = marker.sources[0];
   const vaultPath = marker.source_locations[0].vault_path;
   presentation.source_pdf = vaultPath;
-  presentation.sources = [{ id: source.id, path: vaultPath, kind: 'main' }];
+  presentation.sources = marker.sources.map((row,index) => ({id:row.id,path:marker.source_locations[index].vault_path,
+    kind:index ? 'supplementary' : 'main'}));
+  presentation.bibliography.first_author = 'Author' + source.sha256.slice(7,13);
   const resourceRoot = join(row.run_root, 'resources', 'results');
   await mkdir(resourceRoot, { recursive: true });
   await mkdir(join(row.run_root, 'native'), { recursive: true });
@@ -130,6 +132,7 @@ async function startBatchMember(t, root, row, { externalWriter } = {}) {
       assert.equal(action.role, role, JSON.stringify(action));
       const content = template.handoff.science.find(item => item.receipt.role === role)?.content ?? {};
       await accept(action, { role, text: 'synthetic',
+        ...(role === 'evidence' ? {source_abstract: {status: 'reported', text: 'Synthetic abstract.', source: {source_id: source.id, locator}}} : {}),
         ...(content.method_steps ? { method_steps: content.method_steps } : {}),
         ...(content.result_modules ? { result_modules: content.result_modules } : {}),
         ...(role === 'results' ? { resource_manifest } : {}),
@@ -310,13 +313,45 @@ test(`batch rejects retired 2.3 from ${location} without preparing a run`, async
   await assert.rejects(stat(join(root, 'runs')), { code: 'ENOENT' });
 });
 
-test('batch refuses duplicate bytes before preparing any run', async t => {
+test('Eval retention freezes one vault choice for all batch members and defaults to preview', async t => {
+  for (const mode of ['automatic', 'preview']) {
+    const { root, paths, input } = await fixture(t);
+    if (mode === 'automatic') await writeFile(join(root, 'AGENTS.md'), '- 本库启用 APA 新运行发布后 Eval 自动回收。\n');
+    const batch = await prepareReadingBatch({ vaultRoot: root, ...input, pdfPaths: paths });
+    await writeFile(join(root, 'AGENTS.md'), 'changed after preparation');
+    assert.equal(batch.papers.length, 2);
+    for (const paper of batch.papers) {
+      const marker = JSON.parse(await readFile(join(paper.run_root, 'reading-batch-run.json')));
+      assert.deepEqual(marker.eval_retention, { profile: 'reading-eval-retention-1.0', mode });
+    }
+  }
+});
+
+test('batch refuses duplicate bytes on the affected member and preserves input order', async t => {
   const { root, paths, input } = await fixture(t);
   await writeFile(paths[1], await readFile(paths[0]));
-  await assert.rejects(prepareReadingBatch({ vaultRoot: root, ...input, pdfPaths: paths }), {
-    code: 'READING_BATCH_DUPLICATE_SOURCE',
-  });
+  const batch = await prepareReadingBatch({ vaultRoot: root, ...input, pdfPaths: paths });
+  assert.deepEqual(batch.papers.map(row => row.status), ['prepared', 'preparation_failed']);
+  assert.equal(batch.papers[1].error.code, 'READING_BATCH_DUPLICATE_SOURCE');
   await assert.rejects(readFile(join(root, 'Clippings', 'two.pdf')), { code: 'ENOENT' });
+});
+
+test('batch freezes shared DOCX once per member and keeps different bytes from equal filenames', async t => {
+  const {root, paths, input} = await fixture(t);
+  const shared = join(root, 'Clippings', 'supp.docx');
+  const second = join(dirname(paths[1]), 'supp.docx');
+  await writeFile(shared, 'shared fixture');
+  await writeFile(second, 'different fixture');
+  const batch = await prepareReadingBatch({vaultRoot: root, ...input, papers: [
+    {pdf: paths[0], supplements: [shared, shared], sourceMessageId: 'message-1'},
+    {pdf: paths[1], supplements: [shared, second], sourceMessageId: 'message-1'},
+  ]});
+  assert.deepEqual(batch.papers.map(row => row.status), ['prepared', 'prepared']);
+  const markers = await Promise.all(batch.papers.map(row => readFile(join(row.run_root, 'reading-batch-run.json'), 'utf8').then(JSON.parse)));
+  assert.deepEqual(markers.map(row => row.sources.length), [2, 3]);
+  assert.ok(markers.every(row => row.source_message_id === 'message-1'));
+  assert.equal(markers[0].sources[1].sha256, markers[1].sources[1].sha256);
+  assert.notEqual(markers[1].sources[1].sha256, markers[1].sources[2].sha256);
 });
 
 test('batch prepares separate run roots with one code snapshot and bounded body-free status', async t => {
@@ -328,6 +363,9 @@ test('batch prepares separate run roots with one code snapshot and bounded body-
   assert.ok(batch.papers.every(row => row.snapshot_hash === batch.snapshot_hash));
   assert.deepEqual(batch.papers.map(row => row.source_paths), paths.map(path => [path]));
   const second = JSON.parse(await readFile(join(batch.papers[1].run_root, 'reading-batch-run.json')));
+  assert.equal(second.revision_submission_profile, 'reading-revision-1.2');
+  assert.equal(second.source_grouping.basis, 'explicit');
+  assert.match(batch.papers[1].startup_prompt, /归属已确认/);
   assert.equal(second.options.instructionProfile, 'configured-reading-2.4');
   assert.equal(second.language_handoff, 'source-only-1.0');
   assert.equal(second.source_access, 'read-only-original-1.0');
@@ -463,21 +501,26 @@ test('batch checks the committed source fingerprint and reports moved Clippings 
     authorization: { authorization_id: 'batch-test', user_reply: '发布' }, onPrepared() {} });
   assert.equal(result.status, 'committed');
   await writeFile(paths[1], await readFile(join(root, original)));
-  await assert.rejects(prepareReadingBatch({ vaultRoot: root, ...input, pdfPaths: paths }), error => {
-    assert.equal(error.code, 'READING_BATCH_DUPLICATE_SOURCE');
-    assert.equal(error.details.existing, original);
-    return true;
-  });
+  const batch = await prepareReadingBatch({ vaultRoot: root, ...input, pdfPaths: paths });
+  assert.equal(batch.papers[0].status, 'prepared');
+  assert.equal(batch.papers[1].error.code, 'READING_BATCH_DUPLICATE_SOURCE');
+  assert.equal(batch.papers[1].error.details.existing, original);
+  const independent = join(root, 'Clippings', 'independent.pdf');
+  await writeFile(independent, 'Independent fixture');
+  const withAttachment = await prepareReadingBatch({vaultRoot: root, ...input, batchId: 'registered-attachment',
+    papers: [{pdf: paths[0], supplements: [paths[1]]}, {pdf: independent}]});
+  assert.deepEqual(withAttachment.papers.map(row => row.status), ['preparation_failed', 'prepared']);
+  assert.deepEqual(withAttachment.papers[0].error.details, {source: paths[1], existing: original, basis: 'sha256'});
   const moved = 'Clippings/intake/renamed.pdf';
   await rename(join(root, original), join(root, moved));
-  await assert.rejects(prepareReadingBatch({ vaultRoot: root, ...input, pdfPaths: [paths[0]] }), error => {
+  await assert.rejects(prepareReadingBatch({ vaultRoot: root, ...input, batchId: 'moved-original', pdfPaths: [paths[0]] }), error => {
     assert.equal(error.code, 'RF_PUBLICATION_PREVIOUS_OBJECT_CHANGED');
     assert.equal(error.details.path, original);
     assert.equal(error.details.status, 'missing');
     assert.ok(error.details.same_byte_candidates.includes(moved));
     return true;
   });
-  await assert.rejects(readFile(join(root, '.runtime', 'apa-reading-batches', input.batchId + '.json')), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(root, '.runtime', 'apa-reading-batches', 'moved-original.json')), { code: 'ENOENT' });
 });
 
 for (const preparation of ['2.4', '2.4 legacy pause', '2.3', '2.2']) test(`batch CLI freezes ${preparation} against checkout and parameter changes`, async t => {
@@ -498,7 +541,12 @@ for (const preparation of ['2.4', '2.4 legacy pause', '2.3', '2.2']) test(`batch
   const expectedProfile = 'configured-reading-' + version;
   const preparer = historic ? await copyFrozenReading22(join(root, 'legacy-checkout'))
     : version === '2.3' ? await copyFrozenReading23(join(root, 'legacy-checkout')) : checkout;
-  if (preparation === '2.4 legacy pause') await freezeLegacyCompaction(checkout);
+  if (preparation === '2.4 legacy pause') {
+    await freezeLegacyCompaction(checkout);
+    const profiles = join(checkout, 'scripts/lib/reading-profiles.mjs');
+    await writeFile(profiles, (await readFile(profiles,'utf8')).replace("CURRENT_REVISION_SUBMISSION = 'reading-revision-1.2'",
+      "CURRENT_REVISION_SUBMISSION = 'reading-revision-1.1'"));
+  }
   await writeFile(manifest, JSON.stringify({ schema_version: 'reading-batch-request-1.0', ...input,
     ...(version === '2.3' ? { defaults: { ...input.defaults, instructionProfile: expectedProfile } } : {}),
     papers: [{ pdf: paths[0] }, { pdf: paths[1], maxTotalCalls: 10 }] }));
@@ -562,12 +610,17 @@ for (const preparation of ['2.4', '2.4 legacy pause', '2.3', '2.2']) test(`batch
   const binding = science.data.prepared.runControl.reading_first_binding;
   assert.equal(binding.source_language, 'zh-CN');
   assert.equal(binding.configured_setup.instruction_profile, expectedProfile);
+  assert.equal(binding.configured_setup.revision_submission_profile, frozen.revision_submission_profile);
+  if (version === '2.4') assert.equal(frozen.revision_submission_profile,
+    legacyPause ? 'reading-revision-1.1' : 'reading-revision-1.2');
   assert.equal(binding.compaction_policy.profile, legacyPause ? 'boundary-reminders-2.0' : 'boundary-reminders-3.0');
   if (preparation === '2.4 legacy pause') {
     const runtimePath = join(root, 'runtime-input.json');
     await writeFile(runtimePath, JSON.stringify({ kind: 'runtime-evidence', hostProfile, evidence }));
     await mkdir(join(first.run_root, 'native'), { recursive: true });
-    await writeFile(join(first.run_root, 'native', 'evidence.json'), JSON.stringify({ role: 'evidence', text: 'synthetic' }));
+    await writeFile(join(first.run_root, 'native', 'evidence.json'), JSON.stringify({ role: 'evidence', text: 'synthetic',
+      result_modules: [{ id: 'result-one', sources: [{source_id: frozen.sources[0].id, locator: {kind: 'pdf-page', page: 1}}] }],
+      source_abstract: {status: 'reported', text: 'Synthetic abstract.', source: {source_id: frozen.sources[0].id, locator: {kind: 'pdf-page', page: 1}}} }));
     await writeFile(eventPath, JSON.stringify({ kind: 'result', action_id: action.action_id, observation: {
       action_id: action.action_id, run_id: action.run_id, input_fingerprint: action.input_fingerprint, port: action.port,
       tool_call: { name: action.host_action, arguments: action.arguments },
@@ -608,4 +661,88 @@ for (const preparation of ['2.4', '2.4 legacy pause', '2.3', '2.2']) test(`batch
     [sciencePrompt, `reading-configured-${version}.md`, `${editorProfile}.md`, ...(version === '2.4' ? ['source-only-1.0.md'] : [])]);
   assert.equal(binding.configured_setup.prompt_files[0].path, join(snapshot.repo_root, 'prompts', 'v3', sciencePrompt));
   assert.equal(binding.configured_setup.runtime_binding.fingerprint, frozen.snapshot_fingerprint);
+});
+
+test('分组消息中的两篇经独立会话收件、批准和发布，统筹逐篇回读文件核验', { timeout: 180_000 }, async t => {
+  const {readingIntent} = await import('../../scripts/opencode-apa-plugin/session.mjs');
+  const {createBridge} = await import('../../scripts/opencode-apa-plugin/bridge.mjs');
+  const {root,paths,input} = await fixture(t);
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  await symlink(dependencyRoot,join(root,'node_modules'),linkType);
+  await symlink(join(CODE_ROOT,'scripts'),join(root,'scripts'),linkType);
+  const appendix = join(root,'Clippings','appendix.docx');
+  await writeFile(appendix,'synthetic supplemental bytes');
+  const {papers} = readingIntent({text:`用 APA 阅读\n第一篇\n附件：“${appendix}”\n主文：“${paths[0]}”\n第二篇\n主文：“${paths[1]}”`});
+  assert.deepEqual(papers,[{pdf:paths[0],supplements:[appendix]},{pdf:paths[1],supplements:[]}]);
+  const prepared = await prepareReadingBatch({vaultRoot:root,...input,papers});
+  const bridge = createBridge({directory:root,options:{nodePath:process.execPath}});
+  const status = () => bridge.invoke({operation:'batch-status',host:{sessionID:'synthetic-coordinator'},binding:{kind:'main',activationConfirmed:true,batchId:input.batchId,sessionID:'synthetic-coordinator'}});
+  const options = {vaultRoot:root,evidenceMode:'synthetic'};
+  const proposals = [];
+  for (const row of prepared.papers) {
+    assert.equal(row.status,'prepared',JSON.stringify(row.error));
+    const member = await startBatchMember(t,root,row);
+    const next = args => nextReadingAction(member.session,args);
+    const writerPause = await member.finishScience();
+    await member.accept(await next(continuePause(writerPause)),member.views[0],'en');
+    await member.accept(await next(),member.views[1],'zh-CN');
+    await member.accept(await next(),member.template.editor,'presentation');
+    await recordReadingEvent(member.session,{kind:'render-assets',renderOptions:{}});
+    const reviewPause = await next();
+    await member.accept(await next(continuePause(reviewPause)),member.template.review,'review');
+    assert.equal((await next()).status,'reading_complete');
+    const marker = JSON.parse(await readFile(join(row.run_root,'reading-batch-run.json')));
+    const {resources:images} = JSON.parse(await readFile(join(row.run_root,'science','results-resources.json')));
+    const resources = [...marker.sources.map((source,i)=>({path:marker.source_locations[i].vault_path,
+      source_path:source.path,sha256:source.sha256,byte_length:source.byte_length})),
+      ...images.map(({path,source_path,sha256,byte_length})=>({path,source_path,sha256,byte_length}))];
+    const proposal = await prepareReadingFirstPublicationQueue({...options,entries:[{run:row.run_id,runRoot:row.run_root,resources}]});
+    assert.equal(proposal.business_writes,0);
+    proposals.push(proposal);
+  }
+  for (const [i,item] of proposals.entries()) {
+    const before = await status();
+    assert.equal(before.publication_complete,false);
+    assert.equal(before.papers[i].verification,null);
+    await approveReadingFirstPublicationQueue({vaultRoot:root,proposal:item.proposal,expectedProposalSha256:item.proposal_sha256,
+      authorization:{authorization_id:'member-approval-'+i,user_reply:'发布'}});
+    assert.equal((await drainReadingFirstPublicationQueue(options)).status,'complete');
+    const verified = (await status()).papers[i].verification;
+    const receipt = JSON.parse(await readFile(join(root,verified.path)));
+    assert.equal(verified.generation,receipt.generation);
+    assert.equal(verified.transaction_id,receipt.transaction_id);
+    for (const file of receipt.verified_files) assert.equal(sha(await readFile(join(root,file.path))),file.sha256);
+  }
+  const complete = await status();
+  assert.equal(complete.publication_complete,true);
+  assert.equal(new Set(complete.papers.map(row=>row.verification.transaction_id)).size,2);
+  const [firstReceipt,secondReceipt] = complete.papers.map(row=>join(root,row.verification.path));
+  await writeFile(secondReceipt,await readFile(firstReceipt));
+  const mismatched = await status();
+  assert.equal(mismatched.publication_complete,false);
+  assert.equal(mismatched.papers[1].verification,null);
+});
+
+test('统筹状态第九篇可按分页游标查回', async t => {
+  const {createBridge} = await import('../../scripts/opencode-apa-plugin/bridge.mjs');
+  const {root,paths,input} = await fixture(t);
+  await symlink(join(CODE_ROOT,'scripts'),join(root,'scripts'),process.platform === 'win32' ? 'junction':'dir');
+  for (let i=2;i<9;i++) {
+    const path=join(root,'Clippings','member-'+i+'.pdf');
+    await writeFile(path,'Synthetic member '+i);
+    paths.push(path);
+  }
+  const batch=await prepareReadingBatch({vaultRoot:root,...input,pdfPaths:paths});
+  const bridge=createBridge({directory:root,options:{nodePath:process.execPath}});
+  const rows=[];
+  let offset=0;
+  do {
+    const page=await bridge.invoke({operation:'batch-status',host:{sessionID:'synthetic-coordinator'},binding:{kind:'main',activationConfirmed:true,batchId:input.batchId,sessionID:'synthetic-coordinator'},args:{offset}});
+    assert.equal(page.paper_count,9);
+    assert.ok(page.papers.length>0 && page.papers.length<=8);
+    assert.ok(page.papers.every(row=>Buffer.byteLength(JSON.stringify(row))<=8192));
+    rows.push(...page.papers.map(row=>row.run_id));
+    offset=page.next_offset;
+  } while(offset!==undefined);
+  assert.deepEqual(rows,batch.papers.map(row=>row.run_id));
 });

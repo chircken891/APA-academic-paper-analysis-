@@ -97,6 +97,12 @@ function parseNote(bytes, path, generation, index) {
   return { fm, body: clean(rawBody), sections, managedHash, paper, personalPrefixBytes };
 }
 
+/** Apply the current-note identity contract to an explicitly selected registered note. */
+export function inspectCurrentRegisteredNote(snapshot, path, bytes) {
+  assertRegisteredCommit(snapshot);
+  return parseNote(bytes, path, snapshot.generation, snapshot.index);
+}
+
 /** Observe the registered inventory and a stable set of editable Markdown bytes. */
 export async function readCurrentVaultContent({ vaultRoot, maxAttempts = 2, onReadBoundary } = {}) {
   if (typeof vaultRoot !== 'string' || !Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 3) fail('P22_READER_ARGUMENT_INVALID');

@@ -6,7 +6,7 @@ import { canonicalizeV3Json, fingerprintV3Json as hash } from './semantic-packag
 import { assertBilingualParity } from './phase22-parity.mjs';
 import { assertRenderedBilingualNotes } from './phase22-render.mjs';
 import { inspectManagedNote, mergeManagedNote } from './phase22-managed-markdown.mjs';
-import { assertActiveGeneration, assertActiveIndexContract, assertIndexGeneration, verifyIndexPaperBytes } from './phase22-active-version.mjs';
+import { assertActiveGeneration, assertActiveIndexContract, assertIndexGeneration, verifyIndexPaperBytes, inventoryStamp } from './phase22-active-version.mjs';
 import { collectLanguageSpans } from './phase22-language-spans.mjs';
 import { readPhase22SourceAsset } from './phase22-input.mjs';
 import { validatePhase22TargetPath } from './phase22-render-context.mjs';
@@ -45,9 +45,6 @@ function toolManifest() {
     active_validator: digest(readFileSync(new URL('./phase22-active-version.mjs', import.meta.url))),
     active_schema: digest(readFileSync(new URL('../../Schema/phase22/active-index.schema.json', import.meta.url))),
   }) : digest(readFileSync(new URL(path, import.meta.url)))]));
-}
-function inventoryStamp(inventory) {
-  return inventory.map(({ bytes, ...entry }) => ({ ...entry, observed_sha256: digest(bytes) }));
 }
 function descriptor(note) {
   const { bytes, ...metadata } = note;

@@ -191,7 +191,7 @@ node scripts/apa-setup.mjs inspect --repo-root "$apaProjectRoot"
 
 新论文由维护中的阅读会话入口衔接科学角色、原文 Writer、Translation、可选 Editor、候选渲染与审查，新建单篇和批量阅读省略 `instructionProfile` 时冻结 `configured-reading-2.4` 提示。显式版本仅接受 2.4。2.2 和 2.3 只用于已有绑定。已有 2.2／2.3／2.4 运行与已准备批次继续使用各自冻结的版本、模型、预算和代码快照。每次新运行固定使用 `.runtime/apa-code/<哈希>/` 中的代码快照，来源、配置、运行记录和笔记仍位于用户选定的库。中断后从原检查点续接；需要换用修复代码时，先批准重绑，再以新进程续接。详见 [阅读会话入口](docs/apa-v3/reading-session.md)。
 
-新建阅读在 Translation 之前仅用论文原文语言撰写分析、正文、知识解释、图注和导图标签；Translation 统一生成另一语言，后续 Editor 整理已接收的双语内容。Controller 负责统筹，等待 MinerU 时仅跟踪原解析任务，禁止自行抽取或预读 PDF。
+新建阅读在 Translation 之前仅用论文原文语言撰写分析、正文、知识解释、图注和导图标签；Translation 统一生成另一语言，后续 Editor 整理已接收的双语内容。所有 APA 阅读都允许 Controller 预读 PDF。收到多份文件时，先依据用户说明和文件内容确认每篇主文及补充材料，再创建阅读会话。
 
 2.3 和 2.4 的论文笔记详写本研究的操作、设置、结果和适用范围。2.4 的原文 Writer 和首次 Verifier 同时读取已接收的 Results 与 Interpretation 模块，核对正文中的结果及对应解释。双语知识节点讲通用原理、操作、适用条件和局限，必要时用独立教学算例说明。节点的论文应用索引指向各篇论文实际讲解的对应小节。详见 [阅读呈现与知识复用](docs/apa-v3/reading-first-obsidian.md)。
 

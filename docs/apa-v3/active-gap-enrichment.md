@@ -59,3 +59,9 @@
 真实方法资料的发现、获取和内容阅读由既有科学角色通过获准的工具完成；运行库负责范围、接收、共享上下文和有限调用顺序，不另建爬虫或下载服务。自动检查只能验证结构和来源分类；解释是否准确完整由既有的一次成稿审查判断。
 
 本次工程只使用合成材料及模拟 host 返回验证接口；不因合成测试通过而宣称真实论文缺口已经解决。
+
+新建 2.4 运行冻结 `reading-revision-1.2`。已冻结为 1.1 或缺少修订版本的运行与批次沿用各自原合同。Evidence 在 `source_abstract` 保存主文摘要的原文和物理页。若主文没有独立摘要或无法取得，分别记录 `not_separate` 或 `unavailable`、检查位置与原因。Evidence 的 `result_modules` 按原文顺序登记 ID、来源定位及关键面板。Results 的拆分或合并使用 `result_module_mapping` 登记 `old_ids`、`new_ids` 和 `reason`。Interpretation 沿用接收后的 ID，Integrator 将其映射到实际正文小节。
+
+在 OpenCode 插件中，Results 使用 `result-module-status` 读取当前版本与缺失项，使用 `submit-result-module` 按 `module_id`、`base_revision` 与模块 JSON 提交。写完模块后，调用 `assemble-results` 并提交正文其余顶层字段组成的 JSON。需要拆并时可以先用这项操作登记映射，它会返回待交的模块。首次完整草稿也可用宿主 write 或插件 write-output 保存。后续同一动作使用已接收的模块重新组装，collect 继续核验正式稿、资源、定位和 manifest。
+
+Results、原页补核 Results 与具备原页权限的 Verifier 可给 `read-page` 传入来源 ID、物理页、PDF 点坐标 `bbox` 和 72 至 600 DPI 的分辨率。区域须位于原页内且不超过 800 万像素。工具返回带页内定位的只读图像。首次生产的正式图件沿用 Results 的资源目录、清单和校验。补核只需更正文字时，按原图件与面板关联正文、图块、方法索引与导图。共享同一小节的字段由责任角色据证据判断是否受影响，Verifier 在最终候选中检查同一事实及相邻面板。

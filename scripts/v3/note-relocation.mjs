@@ -3,7 +3,7 @@ import { readFileSync, lstatSync, realpathSync } from 'node:fs';
 import { resolve, join, posix } from 'node:path';
 import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
-import { readRegisteredCommit, assertRegisteredCommit, assertActiveGeneration, phase22GenerationPaths } from './phase22-active-version.mjs';
+import { readRegisteredCommit, assertRegisteredCommit, assertActiveGeneration, phase22GenerationPaths, inventoryStamp } from './phase22-active-version.mjs';
 import { inspectManagedNote } from './phase22-managed-markdown.mjs';
 import { assertReadingFirstPublicationManifest, parseRegisteredResearchMap, registeredResearchMapPaths, verifyReadingFirstPresentation } from './reading-first-index.mjs';
 import { buildBilingualIndex } from './phase22-search.mjs';
@@ -43,7 +43,6 @@ function toolHashes() {
     '../../Schema/phase22/review-manifest.schema.json', '../../Schema/phase22/reading-first-publication.schema.json']
     .map(path => [path, sha(readFileSync(new URL(path, import.meta.url)))]));
 }
-function inventoryStamp(rows) { return rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) })); }
 function stamp(review) { return hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes }); }
 
 // Only link destinations and the explicit alternate-language property change.

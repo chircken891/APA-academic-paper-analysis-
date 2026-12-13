@@ -568,6 +568,43 @@ test('ingest blocks a cloned descriptor with a tampered nested packet scope', ()
   assert.equal(result.blocked_reason, 'EMITTED_STEP_PACKET_SCOPE_MISMATCH');
 });
 
+test('reading-first control enforces six ordered actions, resumes the same handle and stops when blocked', async () => {
+  const profile = 'reading-first-1.0';
+  const run = { run_id: 'reading-sequence', workflow_profile: profile };
+  const broker = createOwnedArtifactBroker({ control_actor_id: 'controller', artifact_root: tmpdir(), authorized_bindings: [],
+    run_controls: [{ run_id: run.run_id, reading_first_binding: { profile } }] });
+  const roles = ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'integration'];
+  const actions = roles.map(role => ({ role, action: { role } }));
+  const calls = [];
+  const execute = (steps, blockAt) => runFiniteRoleSequence({ run, dispatchContext: broker.dispatchContext, actions: steps,
+    dependencies: {
+      advanceRun({ run, action }) {
+        calls.push(action.role);
+        return { ...run, handle: action.role === 'evidence' ? 'pending-methods' : action.role + '-handle', status: action.role === blockAt ? 'blocked' : 'running' };
+      },
+      resumeRun({ run }) {
+        calls.push('resume:' + run.handle);
+        return run;
+      },
+    } });
+  await execute(actions);
+  assert.deepEqual(calls, roles);
+  calls.length = 0;
+  const resumed = actions.with(1, { role: 'methods', resume: true });
+  assert.equal((await execute(resumed, 'results')).status, 'blocked');
+  assert.deepEqual(calls, ['evidence', 'resume:pending-methods', 'results']);
+  for (const steps of [actions.slice(1), [...actions, { role: 'ledger' }]]) {
+    await assert.rejects(execute(steps), /DECLARED_ROLE_ACTIONS_REQUIRED/);
+  }
+  for (const steps of [[actions[1], actions[0], ...actions.slice(2)], actions.with(1, actions[0]), actions.with(1, { role: 'unknown' })]) {
+    await assert.rejects(execute(steps), /ROLE_SEQUENCE_INVALID/);
+  }
+  const packet = hostPacket();
+  packet.workflow_profile = profile;
+  packet.host_action_scope.role = 'source-check';
+  assert.throws(() => emitApprovedRunStep(hostControls(packet)), /HOST_READING_FIRST_ROLE_REQUIRED/);
+});
+
 test('finite role loop uses advanceRun and resumeRun in dependency order', async () => {
   const calls = [];
   const result = await runFiniteRoleSequence({ run: { run_id: 'r' }, dispatchContext: {}, artifactStore: {}, approvedBudget: { max_attempts: 1 }, retryPolicy: {},

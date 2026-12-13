@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, realpath, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, rmdir, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -140,6 +140,37 @@ test('original-page Results repair can use only the approved source and its own 
   assert.equal(JSON.parse((await tool('write-output', { path: task.output, content: '{}' })).content).status, 'written');
 });
 
+test('original-page Results reports invalid presentation correction keys before overwriting its draft', async t => {
+  const h = await harness(t);
+  const task = await h.create('results', 'enrich-late-results', { task: { source_root: 'enrichment/results' },
+    payload: { original_page_results_repair: { scope: [{ source_ids: ['paper'] }] } } });
+  const binding = await h.prompt(task, 'ses_presentation_corrections');
+  assert.match(await h.roles.childInstructions(binding, fakeAgent),
+    /presentation_text_corrections.*gap_id、visual_id、panel、address、before、after/u);
+  const writeOutput = content => h.roles.operate({ binding, operation: 'write-output', args: { path: task.output, content },
+    context: h.context(binding.sessionID, 'write-output') });
+  const nativeWrite = content => h.roles.before({ binding, event: { ...h.context(binding.sessionID, 'write'),
+    tool: 'write', input: { path: task.output, content } } });
+  const correction = { gap_id: 'g', visual_id: 'fig1', panel: 'a', address: 'map/findings/F-01/label',
+    before: 'Previous label', after: 'Revised label' };
+  const draft = row => JSON.stringify({ presentation_text_corrections: [row] }, null, 2);
+  const valid = draft(correction);
+  await writeOutput(valid);
+  const { before, ...withoutBefore } = correction;
+  for (const submit of [writeOutput, nativeWrite]) {
+    await assert.rejects(submit(draft({ ...correction, language: 'en' })),
+      /READING_FIRST_SCOPED_PRESENTATION_TEXT_INVALID.*presentation_text_corrections\[0\].*多余字段 "language".*gap_id、visual_id、panel、address、before、after/u);
+    await assert.rejects(submit(draft(withoutBefore)),
+      /READING_FIRST_SCOPED_PRESENTATION_TEXT_INVALID.*presentation_text_corrections\[0\].*缺少字段 before/u);
+    assert.equal(await readFile(task.output, 'utf8'), valid);
+  }
+  const invalid = draft({ ...correction, language: 'en' });
+  await writeFile(task.output, invalid);
+  await assert.rejects(writeOutput(), /READING_FIRST_SCOPED_PRESENTATION_TEXT_INVALID.*多余字段 "language"/u);
+  assert.equal(await readFile(task.output, 'utf8'), invalid);
+  await nativeWrite(valid);
+});
+
 test('reopened Results and local Verifier can read only the explicitly approved original pages', async t => {
   const h = await harness(t);
   const original = { id: 'paper', path: join(h.directory, 'paper.pdf'), sha256: hash('paper'), byte_length: 5 };
@@ -157,11 +188,12 @@ test('reopened Results and local Verifier can read only the explicitly approved 
         { source_ids: ['paper'], source_refs: [refs[2], refs[3]] },
       ] } } }, [1, 8, 9, 14]],
     ['independent-verifier', { payload: { review_scope: 'local', sources, review_source_refs: refs } }, [1, 8, 9, 14]],
+    ['independent-verifier', { payload: { review_scope: 'local', sources, review_source_refs: [] } }, []],
     ['english-writer', { payload: { sources, review_source_refs: refs } }, []],
   ];
-  for (const [role, settings, pages] of cases) {
-    const task = await h.create(role, 'scope-' + role, settings);
-    const child = await h.prompt(task, 'ses_scope_' + role);
+  for (const [index, [role, settings, pages]] of cases.entries()) {
+    const task = await h.create(role, 'scope-' + role + '-' + index, settings);
+    const child = await h.prompt(task, 'ses_scope_' + role + '_' + index);
     const tool = (operation, args = {}) => h.roles.operate({ binding: child, operation, args, context: h.context(child.sessionID, operation) });
     assert.deepEqual(JSON.parse((await tool('describe-assignment')).content).sources, pages.length ? [{ id: 'paper', pages }] : []);
     for (const page of pages) assert.equal((await validateRoleSource(child.scope, 'paper', { page })).path, original.path);
@@ -242,7 +274,11 @@ for (const { role, name, code, recovery, expected } of [
     expected: { fields: ['sections[design].paragraphs[0]', 'placements.visuals[fig-one]'] } },
   { role: 'reading-editor', name: 'presentation', code: 'READING_FIRST_EDITOR_METHOD_INVALID',
     recovery: {}, expected: { validation: { field: 'languages.en.methods[0].id', reason: 'Use a stable ID starting with a lowercase letter.' } } },
-]) test(`collect preserves a recoverable ${role} rejection and resumes the original assignment`, async t => {
+  { role: 'reading-editor', name: 'presentation', code: 'READING_FIRST_EDITOR_EMPHASIS_INVALID',
+    recovery: {}, expected: {} },
+  { role: 'reading-editor', name: 'presentation', code: 'READING_FIRST_EDITOR_ARGUMENT_RELATIONS_INVALID',
+    recovery: {}, expected: { validation: { from_stage: 'organoid-check', to_stage: 'glucose-csc' } } },
+]) test(`collect preserves a recoverable ${role} rejection (${code}) and resumes the original assignment`, async t => {
   let corrected = false;
   const h = await harness(t, { resultFor: (runId, assignment) => {
     if (corrected) return { receipt: acceptedReceipt(runId, assignment) };
@@ -263,7 +299,7 @@ for (const { role, name, code, recovery, expected } of [
   const operate = async (roles, operation, args = {}) => JSON.parse((await roles.operate({ binding: main(), operation, args })).content);
   const [rejected] = await operate(h.roles, 'collect', { action_id: task.action.action_id });
   assert.deepEqual(rejected, { action_id: task.action.action_id, status: 'rejected', code, ...expected,
-    resumable: true, original_action_id: task.action.action_id });
+    resumable: true, original_action_id: task.action.action_id, ...(role === 'reading-editor' ? { next_operation: 'resume-role' } : {}) });
   const restarted = h.setup();
   assert.deepEqual(await operate(restarted, 'collect', { action_id: task.action.action_id }), [rejected]);
   await operate(restarted, 'resume-role', { action_id: rejected.original_action_id });
@@ -416,8 +452,31 @@ test('role-owned read and write work independently of the host file tool list', 
   await assert.rejects(invoke('read-assignment', { path: adjacent.instruction }), /APA_ROLE_PATH_DENIED/);
   await assert.rejects(invoke('write-output', { path: adjacent.output, content: '{}' }), /APA_ROLE_PATH_DENIED/);
   await assert.rejects(invoke('write-output', { path: first.output, content: 'broken json' }), /APA_ROLE_OUTPUT_INVALID/);
+  await assert.rejects(invoke('write-output', { path: first.output, content: '{"kind":"pdf-page":16}' }),
+    error => error.code === 'APA_ROLE_OUTPUT_INVALID' && error.message.includes('position 18') && error.message.includes('pdf-page'));
   await invoke('write-output', { path: first.output, content: '{"owner":"input"}' });
   assert.equal(await readFile(first.output, 'utf8'), '{"owner":"input"}');
+});
+
+test('write-output validates an existing owned JSON draft in place when content is omitted', async t => {
+  const h = await harness(t);
+  const task = await h.create('results', 'draft');
+  const binding = await h.prompt(task, 'ses_draft');
+  const validate = path => h.roles.operate({ binding, operation: 'write-output',
+    args: { path }, context: h.context(binding.sessionID, 'validate') });
+  await assert.rejects(validate(task.instruction), /APA_ROLE_PATH_DENIED/);
+  await assert.rejects(validate(task.output), /APA_ROLE_OUTPUT_MISSING.*content/);
+  await writeFile(task.output, '{"kind":"pdf-page":16}');
+  await assert.rejects(validate(task.output), /APA_ROLE_OUTPUT_INVALID.*position 18/);
+  const content = '{\r\n  "owner": "results"\r\n}\r\n';
+  await writeFile(task.output, content);
+  await utimes(task.output, 1000000000, 1000000000);
+  const before = await stat(task.output);
+  const reply = JSON.parse((await validate(task.output)).content);
+  assert.equal(reply.status, 'validated');
+  assert.equal(reply.path, task.output);
+  assert.equal(await readFile(task.output, 'utf8'), content);
+  assert.equal((await stat(task.output)).mtimeMs, before.mtimeMs);
 });
 
 test('Writer reads the frozen repair scope and submits section changes without retyping the accepted view', async t => {
@@ -452,6 +511,7 @@ test('Writer reads the frozen repair scope and submits section changes without r
   await assert.rejects(readFile(task.output, 'utf8'), { code: 'ENOENT' });
   const valid = await invoke('submit-output', { section_updates: [allowed] });
   assert.equal(JSON.parse(valid.content).status, 'ready-for-collection');
+  await assert.rejects(invoke('write-output', { path: task.output }), /APA_ROLE_OPERATION_DENIED.*submit-output/);
   assert.deepEqual(JSON.parse(await readFile(task.output, 'utf8')), { ...prior, sections: [
     { ...prior.sections[0], paragraphs: allowed.paragraphs }, prior.sections[1],
   ], enrichment_consumption: [{ gap_id: 'figure-value', section_heading: 'Findings' }] });
@@ -490,10 +550,20 @@ test('Translation can update the frozen checkpoint but cannot write it directly'
   assert.deepEqual(await readFile(progress), originalProgress);
   draft.sections[0].paragraphs = ['[方法](apa-knowledge:k1) 的译稿。'];
   await tool('write-output', { path: dispatch.output, content: JSON.stringify(draft) });
+  await assert.rejects(tool('translation-checkpoint', { content: 'ignored' }), /APA_ROLE_TRANSLATION_CHECKPOINT_INPUT/);
+  assert.deepEqual(await readFile(progress), originalProgress);
   const checkpoint = JSON.parse((await tool('translation-checkpoint')).content);
   assert.deepEqual(checkpoint.remaining_sections, []);
   assert.ok(checkpoint.completed_sections.main);
   assert.equal(JSON.parse(await readFile(progress, 'utf8')).task_id, 'translate');
+  const locked = await readFile(progress);
+  const content = JSON.stringify({ ...draft, sections: [{ ...draft.sections[0], heading: '改写' }] });
+  await assert.rejects(tool('write-output', { path: dispatch.output, content }), /APA_ROLE_TRANSLATION_PROGRESS_CONFLICT.*main/);
+  await assert.rejects(h.roles.before({ binding, event: { ...h.context(binding.sessionID, 'write'),
+    tool: 'write', input: { path: dispatch.output, content } } }), /APA_ROLE_TRANSLATION_PROGRESS_CONFLICT.*main/);
+  assert.deepEqual(JSON.parse(await readFile(dispatch.output)), draft);
+  await tool('write-output', { path: dispatch.output, content: JSON.stringify({ ...draft, knowledge_content: [{ id: 'k1', paragraphs: ['解释。'] }] }) });
+  assert.deepEqual(await readFile(progress), locked);
 });
 
 test('a rejected locked translation identifies only the conflicting fragment and retry operation', async t => {
@@ -691,7 +761,7 @@ test('Results sees the actual PDF page and renders a frozen resource only into i
   try { python = execFileSync(process.env.APA_TEST_PYTHON ?? 'python', ['-c', 'import fitz, sys; print(sys.executable)'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
   catch { return t.skip('需要现有的 Python 和 PyMuPDF（fitz）。'); }
   const pdf = join(h.directory, '含图 论文.pdf');
-  execFileSync(python, ['-c', 'import fitz,sys; d=fitz.open(); p=d.new_page(); p.insert_text((55,72),"BARS-27"); p.draw_rect(fitz.Rect(54,90,103,140), fill=(0,1,0)); d.save(sys.argv[1])', pdf]);
+  execFileSync(python, ['-c', 'import fitz,sys; d=fitz.open(); p=d.new_page(); p.insert_text((55,72),"BARS-27"); p.draw_rect(fitz.Rect(54,90,103,140), fill=(0,1,0)); p=d.new_page(width=1400,height=750); p.set_rotation(90); d.save(sys.argv[1])', pdf]);
   const bytes = await readFile(pdf);
   const runRoot = join(h.directory, 'run-a');
   const resultRoot = join(runRoot, 'resources', 'results');
@@ -702,9 +772,15 @@ test('Results sees the actual PDF page and renders a frozen resource only into i
     native_manifest_path: join(runRoot, 'native', 'results-resources.json') } } });
   const binding = await h.prompt(task, 'ses_result');
   const tool = (operation, args) => h.roles.operate({ binding, operation, args, context: h.context(binding.sessionID, operation) });
-  const page = await tool('read-page', { source: source.id, page: 1 });
+  const page = await tool('read-page', { source: source.id, page: 1, dpi: 144 });
   assert.match(page.content[0].text, /BARS-27/);
   assert.match(page.content[1].uri, /^data:image\/png;base64,iVBOR/);
+  await assert.rejects(tool('read-page', { source: source.id, page: 2, dpi: 300 }), error => {
+    assert.equal(error.code,'APA_ROLE_PIXEL_LIMIT');
+    assert.ok(error.details.width * error.details.height > 8_000_000);
+    assert.ok(error.details.suggested_dpi >= 72 && error.details.suggested_dpi < 300);
+    return true;
+  });
   const region = { path: '图板 A.png', id: 'a', page: 1, bbox: [54, 90, 103, 140] };
   await assert.rejects(tool('render-regions', { source: source.id, page: 1, regions: [{ id: 'a', filename: region.path, rect: region.bbox }] }), /APA_ROLE_REGION_INVALID.*path.*page.*bbox/);
   const crop = JSON.parse((await tool('render-regions', { source: source.id, regions: [region] })).content);
@@ -719,6 +795,20 @@ test('Results sees the actual PDF page and renders a frozen resource only into i
   const manifestBytes = await readFile(manifestPath);
   assert.deepEqual(written.resource_manifest, { path: join(runRoot, 'owned', 'resources.json'), resources_root: resultRoot,
     sha256: 'sha256:' + hash(manifestBytes), byte_length: manifestBytes.length });
+  for (const draft of [{ resources: manifest.resources }, { sources: [source], resources: manifest.resources }]) {
+    await writeFile(manifestPath, JSON.stringify(draft));
+    const repaired = JSON.parse((await tool('write-output', { path: manifestPath })).content);
+    const bytes = await readFile(manifestPath);
+    assert.deepEqual(JSON.parse(bytes), { ...draft, version: manifest.version });
+    assert.equal(repaired.resource_manifest.sha256, 'sha256:' + hash(bytes));
+    assert.equal(repaired.resource_manifest.byte_length, bytes.length);
+  }
+  await tool('write-output', { path: manifestPath, content: JSON.stringify({ resources: manifest.resources }) });
+  assert.deepEqual(JSON.parse(await readFile(manifestPath)), manifest);
+  for (const bad of [{ version: 'unknown', resources: [] }, {}]) {
+    await assert.rejects(tool('write-output', { path: manifestPath, content: JSON.stringify(bad) }), /APA_ROLE_OUTPUT_INVALID.*reading-resources/);
+    assert.deepEqual(JSON.parse(await readFile(manifestPath)), manifest);
+  }
   await assert.rejects(tool('render-regions', { source: source.id, regions: [{ ...region, path: '../outside.png' }] }), /APA_ROLE_RESULTS_SCOPE/);
   await assert.rejects(tool('read-page', { source: 'other', page: 1 }), /APA_ROLE_SOURCE_DENIED/);
 
@@ -731,16 +821,35 @@ test('Results sees the actual PDF page and renders a frozen resource only into i
   await assert.rejects(verify('render-regions', { source: source.id, regions: [region] }), /APA_ROLE_RESULTS_SCOPE/);
 });
 
-test('Integrator completes only matched visual metadata from the fingerprinted Results manifest', async t => {
+test('Writer sees the assigned layout and can correct its initial draft without replacing accepted sections', async t => {
+  const h = await harness(t);
+  const presentation = { layout: 'writer-modules-1.0', knowledge_layout: 'shared-bilingual-1.0',
+    modules: [{ id: 'results' }], sections: [{ id: 'baseline', module_id: 'results' }], knowledge: [{ id: 'cox' }] };
+  const task = await h.create('english-writer', 'first-draft', { payload: { handoff: { presentation } } });
+  const child = await h.prompt(task, 'ses_initial');
+  const tool = (operation, args) => h.roles.operate({ binding: child, operation, args, context: h.context(child.sessionID, operation) });
+  const info = JSON.parse((await tool('describe-assignment')).content);
+  assert.deepEqual(info.writer_layout.sections, presentation.sections);
+  assert.deepEqual(info.writer_layout.knowledge_content, ['cox']);
+  const section = { id: 'wrong', module_id: 'results', paragraphs: ['Preserved'] };
+  const knowledge = { id: 'cox', paragraphs: ['Explanation'] };
+  await writeFile(task.output, JSON.stringify({ sections: [section] }));
+  const field_updates = [{ path: ['sections', 0, 'id'], value: 'baseline' }, { path: ['knowledge_content', 'cox'], value: knowledge }];
+  await tool('write-output', { path: task.output, field_updates });
+  assert.deepEqual(JSON.parse(await readFile(task.output)), { sections: [{ ...section, id: 'baseline' }], knowledge_content: [knowledge] });
+  await assert.rejects(tool('write-output', { path: task.instruction, field_updates }), /APA_ROLE_PATH_DENIED/);
+});
+
+test('Integrator syncs matched visual metadata and source-language map labels in the owned draft', async t => {
   const h = await harness(t);
   const root = join(h.directory, 'run-a');
-  const resource = { id: 'fig-a', path: 'Figures/run-a/a.png', source_id: 'paper', locator: { kind: 'pdf-page', page: 3 } };
+  const resource = { id: 'fig-a', path: 'Figures/run-a/a.png', source_path: join(root, 'resources/results/a.png'), source_id: 'paper', locator: { kind: 'pdf-page', page: 3 } };
   const manifestPath = join(root, 'science/results-resources.json');
   const bytes = JSON.stringify({ version: 'reading-resources-1.0', resources: [resource] });
   await mkdir(dirname(manifestPath), { recursive: true });
   await writeFile(manifestPath, bytes);
   const ref = { path: manifestPath, resources_root: join(root, 'resources/results'), sha256: 'sha256:' + hash(bytes), byte_length: Buffer.byteLength(bytes) };
-  const task = await h.create('integration', 'combine', { payload: { results_resources: { resource_manifest: ref } } });
+  const task = await h.create('integration', 'combine', { payload: { source_language: 'en', results_resources: { resource_manifest: ref } } });
   const child = await h.prompt(task, 'ses_combine');
   // Existing OpenCode children have the previous version's persisted scope.
   delete child.scope.integrationManifest;
@@ -751,7 +860,28 @@ test('Integrator completes only matched visual metadata from the fingerprinted R
   const expected = structuredClone(draft);
   Object.assign(expected.presentation.visuals[0], { source_id: resource.source_id, locator: resource.locator });
   assert.deepEqual(JSON.parse(await readFile(task.output)), expected);
+  const withCrop = structuredClone(expected);
+  withCrop.presentation.visuals[0].source_path = resource.source_path;
+  await writeFile(task.output, JSON.stringify(withCrop));
+  assert.equal(JSON.parse((await sync()).content).status, 'updated');
+  assert.deepEqual(JSON.parse(await readFile(task.output)), expected);
   assert.equal(JSON.parse((await sync()).content).status, 'unchanged');
+  expected.presentation.map = { steps: [{ id: 'S1', label: 'Design' }], findings: [{ id: 'F1', label: 'Finding' }],
+    step_links: [{ label: { en: 'Original transfer' } }] };
+  await writeFile(task.output, JSON.stringify(expected));
+  assert.equal(JSON.parse((await sync()).content).map_labels_updated, 2);
+  expected.presentation.map.steps[0].label = { en: 'Design' };
+  expected.presentation.map.findings[0].label = { en: 'Finding' };
+  assert.deepEqual(JSON.parse(await readFile(task.output)), expected);
+  assert.equal(JSON.parse((await sync()).content).status, 'unchanged');
+  const patch = args => h.roles.operate({ binding: child, operation: 'write-output', args: { path: task.output, ...args },
+    context: h.context(child.sessionID, 'patch') });
+  const field_updates = [{ path: ['presentation', 'map', 'steps', 0, 'label', 'en'], value: 'Updated design' }];
+  assert.equal(JSON.parse((await patch({ field_updates })).content).status, 'updated');
+  expected.presentation.map.steps[0].label.en = 'Updated design';
+  await assert.rejects(patch({ field_updates, content: '{}' }), /APA_ROLE_REVISION_FIELD_INVALID/);
+  await assert.rejects(patch({ field_updates: [{ path: ['missing'], value: 1 }] }), /APA_ROLE_REVISION_FIELD_INVALID/);
+  assert.deepEqual(JSON.parse(await readFile(task.output)), expected);
   draft.presentation.visuals[0].path = 'Figures/other.png';
   const mismatched = JSON.stringify(draft);
   await writeFile(task.output, mismatched);
@@ -831,4 +961,311 @@ test('configured role instructions and exact read grants agree across the workfl
     assert.deepEqual(binding.scope.referenceDocuments, reads.filter(file => file === contract || file === layout), role);
     assert.equal(binding.scope.nativePath, roleTask.output, role);
   }
+});
+
+test('versioned Writer keeps accepted sections across restart, replay and a conflicting native draft', async t => {
+  const h = await harness(t);
+  const prior = { language: 'en', sections: ['one','two'].map(id => ({ id, heading: id, paragraphs: ['Original.'] })), placements: { visuals: [] } };
+  const task = await h.create('english-writer','en-r2',{payload:{
+    language:'en', handoff:{presentation:{}}, prior_view:prior,
+    revision_submission_profile:'reading-revision-1.1',
+    writer_repair_scope:{profile:'reading-writer-repair-1.0'},
+    issues:[{severity:'material',repair_scope:{status:'located',section_ids:['one','two'],knowledge_ids:[],visual_ids:[],editor_fields:[]}}]
+  }});
+  const binding = await h.prompt(task,'ses_versioned');
+  let roles = h.roles;
+  const call = async (operation,args) => JSON.parse((await roles.operate({binding,operation,args,context:h.context(binding.sessionID,operation)})).content);
+  const original = (await call('describe-assignment')).revision_base;
+  assert.match(original,/^sha256:/);
+  const first = { base_fingerprint:original, section_updates:[{section_id:'one',paragraphs:['First.']}] };
+  const receipt = await call('submit-output',first);
+  assert.equal(receipt.status,'ready-for-collection');
+  roles = h.setup();
+  assert.deepEqual(await call('submit-output',first),receipt);
+  const next = {base_fingerprint:receipt.result_fingerprint,section_updates:[{section_id:'two',paragraphs:['Second.']}]};
+  assert.equal((await call('submit-output',{...next,base_fingerprint:original})).code,'APA_ROLE_REVISION_STALE');
+  await writeFile(task.output,JSON.stringify(prior));
+  assert.equal((await call('submit-output',next)).code,'APA_ROLE_NATIVE_DRAFT_CHANGED');
+  await writeFile(task.output,JSON.stringify({...prior,sections:[{...prior.sections[0],paragraphs:['First.']},prior.sections[1]]}));
+  assert.equal((await call('submit-output',next)).status,'ready-for-collection');
+  assert.deepEqual(JSON.parse(await readFile(task.output)).sections.map(row => row.paragraphs[0]),['First.','Second.']);
+});
+
+test('1.2 scoped Writer can correct inputs on one handle and must precheck the current declared draft', async t => {
+  const h = await harness(t);
+  const review = 'sha256:' + 'a'.repeat(64);
+  const prior = {language:'en',sections:[
+    {id:'target',heading:'Target',paragraphs:['Before.']},
+    {id:'secret',heading:'Do not disclose',paragraphs:['Unassigned baseline.']},
+  ],placements:{visuals:[]}};
+  const requirement = {review_receipt_fingerprint:review,issue_id:'issue-2',requirement_id:'range',
+    target:{kind:'section',id:'target',language:'en'},repair_owner:'writer',evidence_locations:['primary#page:1']};
+  const dispatch = await h.create('english-writer','bounded-writer',{payload:{
+    revision_submission_profile:'reading-revision-1.2',language:'en',prior_view:prior,handoff:{presentation:{}},
+    writer_repair_scope:{profile:'reading-writer-repair-1.0'},
+    issues:[{severity:'material',repair_scope:{status:'located',section_ids:['target'],knowledge_ids:[],visual_ids:[],editor_fields:[]}}],
+    repair_requirements:[requirement],
+  }});
+  const childID = 'ses_boundedwriter';
+  const binding = await h.prompt(dispatch,childID);
+  let roles = h.roles, sequence = 0;
+  const call = async (operation,args,id='tool'+sequence++) => JSON.parse((await roles.operate({binding,operation,args,
+    context:h.context(childID,id)})).content);
+  const info = await call('describe-assignment');
+  const hostEvent = (tool,path) => ({...h.context(childID,tool),tool,input:{path}});
+  assert.equal(await roles.authorize({binding,event:hostEvent('read',dispatch.instruction)}),false);
+  assert.equal(await roles.authorize({binding,event:hostEvent('write',dispatch.output)}),false);
+  assert.equal(await roles.authorize({binding,event:hostEvent('write',info.draft_path)}),true);
+  assert.doesNotMatch((await call('read-assignment')).text,/Unassigned baseline/);
+  assert.match((await call('read-assignment',{section_id:'target'})).text,/Before/);
+  assert.equal((await call('read-assignment',{section_id:'secret'})).code,'APA_ROLE_WRITER_SECTION_OUT_OF_SCOPE');
+  assert.equal((await call('read-assignment',{section_id:'unknown'})).code,'APA_ROLE_WRITER_SECTION_UNKNOWN');
+  const base = info.revision_base;
+  const mixed = {base_fingerprint:base,section_updates:[{section_id:'target',paragraphs:['Changed.']}],field_updates:[]};
+  const bad = await call('submit-output',mixed,'redelivery');
+  assert.deepEqual(bad.conflicts,['section_updates','field_updates']);
+  roles = h.setup();
+  assert.deepEqual(await call('submit-output',mixed,'redelivery'),bad);
+  assert.equal((await call('submit-output',mixed)).code,'APA_ROLE_REVISION_FIELD_INVALID');
+  assert.equal((await call('submit-output',mixed)).code,'APA_ROLE_NO_PROGRESS');
+  const unknownField = await call('submit-output',{base_fingerprint:base,
+    section_updates:[{section_id:'target',paragraphs:['Changed.'],language:'en'}]});
+  assert.equal(unknownField.field,'section_updates[0]');
+  const saved = await call('submit-output',{base_fingerprint:base,section_updates:mixed.section_updates});
+  assert.equal(saved.status,'saved');
+  await assert.rejects(readFile(dispatch.output),{code:'ENOENT'});
+  assert.equal(await roles.authorize({binding,event:hostEvent('read',info.draft_path)}),false);
+  assert.equal((await call('check-output')).code,'READING_REPAIR_DECLARATIONS_REQUIRED');
+  const declaration = {review_receipt_fingerprint:review,issue_id:'issue-2',requirement_id:'range',
+    before_location:'section:target#en#old',after_location:'section:target#en#new',evidence_location:'primary#page:1',status:'addressed'};
+  const complete = await call('submit-output',{base_fingerprint:saved.result_fingerprint,repair_declarations:[declaration]});
+  assert.equal(complete.status,'ready-for-collection');
+  assert.equal(JSON.parse(await readFile(dispatch.output)).sections[0].paragraphs[0],'Changed.');
+  await roles.after({binding:h.store.get(h.parentID),event:{...dispatch.event,status:'completed',result:h.returnValue(childID)}});
+  const admitted = h.store.get(h.parentID).roleDispatches[0].admittedAt;
+  h.sessions.set(childID,{...h.sessions.get(childID),outcome:'succeeded',time:{busy:admitted,idle:admitted+1}});
+  await writeFile(dispatch.output,JSON.stringify({...prior,language:'en'}));
+  const collect = async () => JSON.parse((await roles.operate({binding:h.store.get(h.parentID),operation:'collect',args:{action_id:dispatch.action.action_id}})).content)[0];
+  assert.equal((await collect()).code,'APA_ROLE_OUTPUT_PRECHECK_REQUIRED');
+  roles = h.setup();
+  assert.equal((await call('check-output')).status,'ready-for-collection');
+  assert.equal((await collect()).status,'accepted');
+  assert.equal(h.events.filter(row=>row.event.kind==='result').length,1);
+});
+
+test('1.2 Verifier uses the fingerprinted supplement only for its assigned issue and logs its read extent', async t => {
+  const h = await harness(t);
+  const runRoot = join(h.directory,'run-a');
+  const targetFile = join(runRoot,'control','detail.txt');
+  const review = 'sha256:'+'b'.repeat(64);
+  const ref = {review_receipt_fingerprint:review,issue_id:'issue-3',target_id:'part-a',kind:'section'};
+  const content = 'First portion.\nSecond portion.';
+  await mkdir(dirname(targetFile),{recursive:true});
+  await writeFile(targetFile,content);
+  const dispatch = await h.create('independent-verifier','local-detail',{payload:{revision_submission_profile:'reading-revision-1.2',
+    review_read_targets:[{...ref,content_ref:{path:targetFile,sha256:'sha256:'+hash(content),byte_length:Buffer.byteLength(content)}}]}});
+  const binding = await h.prompt(dispatch,'ses_localdetail');
+  let seq = 0;
+  const read = async args => JSON.parse((await h.roles.operate({binding,operation:'read-assignment',args,
+    context:h.context(binding.sessionID,'detail'+seq++)})).content);
+  assert.equal(await h.roles.authorize({binding,event:{...h.context(binding.sessionID,'native'),tool:'read',input:{path:targetFile}}}),false);
+  assert.equal((await read({path:targetFile})).code,'APA_ROLE_PATH_DENIED');
+  assert.equal((await read({...ref,issue_id:'issue-1',reason:'Check comparison.'})).code,'APA_ROLE_REVIEW_READ_TARGET_DENIED');
+  const page = await read({...ref,reason:'Check the revised comparison.',limit:1});
+  assert.equal(page.text,'First portion.');
+  assert.equal(page.next,2);
+  const [log] = h.store.get(binding.sessionID).roleToolProgress.reads;
+  assert.equal(log.issue_id,ref.issue_id);
+  assert.equal(log.bytes,Buffer.byteLength(page.text));
+  await writeFile(targetFile,'Some changed text.');
+  assert.equal((await read({...ref,reason:'Check the revised comparison.',offset:2})).code,'APA_ROLE_REVIEW_READ_TARGET_CHANGED');
+});
+
+test('1.2 Results preserve module checkpoints when a native draft disagrees with its manifest or modules', async t => {
+  const h = await harness(t);
+  const runRoot = join(h.directory,'run-a');
+  const resourceRoot = join(runRoot,'resources','results');
+  const manifest = join(runRoot,'native','manifest.json');
+  const source = {id:'paper',path:join(h.directory,'main.pdf'),sha256:'sha256:'+hash('source'),byte_length:6};
+  await writeFile(source.path,'source');
+  await mkdir(resourceRoot,{recursive:true});
+  const ref = {source_id:'paper',locator:{kind:'pdf-page',page:1}};
+  const module = {id:'estimate',source_id:'paper',title:'Estimate',question:'What changed?',sources:[ref],explanations:[],
+    comparisons:[{objects:['group'],conditions:['baseline'],observations:[{
+      statement:'Group estimate.',direction:'lower',attribution:'author_report',sources:[ref],
+    }]}]};
+  const dispatch = await h.create('results','checked-results',{payload:{revision_submission_profile:'reading-revision-1.2',
+    result_module_inventory:[{id:module.id,sources:[ref]}],sources:[source],results_resources:{sources:[source],
+      resources_root:resourceRoot,native_manifest_path:manifest,owned_manifest_path:join(runRoot,'owned','manifest.json')}}});
+  const binding = await h.prompt(dispatch,'ses_checkedresults');
+  let roles = h.roles, seq = 0;
+  const call = async (operation,args) => JSON.parse((await roles.operate({binding,operation,args,
+    context:h.context(binding.sessionID,'results'+seq++)})).content);
+  const {draft_path} = await call('describe-assignment');
+  const saved = await call('submit-result-module',{base_revision:0,module_id:module.id,content:JSON.stringify(module)});
+  assert.equal(saved.revision,1);
+  const malformed = await call('submit-result-module',{base_revision:1,module_id:module.id,content:'{'});
+  assert.equal(malformed.code,'APA_ROLE_OUTPUT_INVALID');
+  const state = await call('result-module-status');
+  assert.deepEqual(state.saved,saved.saved);
+  assert.deepEqual((await call('assemble-results',{base_revision:1,content:JSON.stringify({role:'results'})})).status,'saved');
+  assert.equal((await call('check-output')).code,'SCIENCE_RESOURCE_MANIFEST_INVALID');
+  const file = await call('write-output',{path:manifest,content:JSON.stringify({resources:[]})});
+  assert.equal(file.normalization.field,'version');
+  assert.notEqual(file.normalization.before,file.normalization.after);
+  const correct = await call('assemble-results',{base_revision:2,content:JSON.stringify({resource_manifest:file.resource_manifest})});
+  assert.equal(correct.status,'saved');
+  const expected = await readFile(draft_path,'utf8');
+  const changed = {...module,title:'Uncheckpointed replacement'};
+  const event = {...h.context(binding.sessionID,'nativewriter'),tool:'write',
+    input:{path:draft_path,content:JSON.stringify({...JSON.parse(expected),result_modules:[changed]})}};
+  await roles.before({binding,event});
+  await writeFile(draft_path,event.input.content);
+  assert.equal((await call('check-output')).code,'RESULT_MODULE_NATIVE_CONFLICT');
+  await assert.rejects(readFile(dispatch.output),{code:'ENOENT'});
+  roles = h.setup();
+  assert.deepEqual((await call('result-module-status')).saved,saved.saved);
+  assert.equal((await call('assemble-results')).status,'saved');
+  assert.equal(await readFile(draft_path,'utf8'),expected);
+  await writeFile(manifest,JSON.stringify({version:'reading-resources-1.0',resources:[],unplanned:true}));
+  assert.equal((await call('check-output')).code,'SCIENCE_RESOURCE_MANIFEST_INVALID');
+  await writeFile(manifest,JSON.stringify({version:'reading-resources-1.0',resources:[]}));
+  const complete = await call('check-output');
+  assert.equal(complete.status,'ready-for-collection',JSON.stringify(complete));
+  assert.equal(await readFile(dispatch.output,'utf8'),expected);
+});
+
+for (const profile of ['reading-revision-1.1','reading-revision-1.2']) test(`${profile} local translation submits only changed IDs across eleven sections and sixteen display labels`, async t => {
+  const h = await harness(t);
+  const task = { task_id:'translation-r2',native_path:'native/translation-r2.json',source_view_path:'translation/source.json',
+    translation_context_path:'translation/context.json',progress_path:'translation/progress.json' };
+  const runRoot = join(h.directory,'run-a');
+  const sections=Array.from({length:11},(_,i)=>({id:'s'+i,heading:'Heading '+i,paragraphs:['Value '+i]}));
+  const labels=Object.fromEntries(Array.from({length:16},(_,i)=>['label'+i,'Panel '+i]));
+  const identities=Object.fromEntries(Object.keys(labels).map(id=>[id,{visual_id:id}]));
+  const oldSource={language:'en',sections,knowledge_content:[],placements:{visuals:[],knowledge:[]}};
+  const oldTarget={...oldSource,language:'zh-CN',sections:sections.map(s=>({...s,heading:'标题'+s.id,paragraphs:['数值'+s.id]})),
+    presentation_text:Object.fromEntries(Object.keys(labels).map(id=>[id,'图'+id]))};
+  const source={...oldSource,sections:[...sections.slice(0,-1),{...sections.at(-1),paragraphs:['New value.']}],
+    enrichment_consumption:[{gap_id:'g',section_heading:'Heading 10'}]};
+  const {prepareTranslationInputs,completeTranslationResult}=await import(pathToFileURL(join(codeRoot,'scripts/v3/reading-translation-progress.mjs')));
+  const {instructionPayload}=prepareTranslationInputs({artifactRoot:runRoot,runId:'run-a',task,instructionProfile:'configured-reading-2.4',
+    payload:{language:'zh-CN',source_view:source,prior_view:oldTarget,revision_submission_profile:profile,
+      translation_context:{presentation_text:{...labels,label15:'Updated panel'},presentation_identities:identities}},
+    previous:{source_view:oldSource,translation_view:oldTarget,translation_context:{presentation_text:labels,presentation_identities:identities},source_receipt:{id:'src'},translation_receipt:{id:'tgt'}}});
+  const dispatch=await h.create('translation',task.task_id,{payload:instructionPayload,task});
+  const binding=await h.prompt(dispatch,'ses_translator');
+  const tool=async(operation,args)=>JSON.parse((await h.roles.operate({binding,operation,args,context:h.context(binding.sessionID,operation)})).content);
+  const status=await tool('describe-assignment');
+  assert.deepEqual(status.remaining_ids,{sections:['s10'],knowledge:[],presentation_text:['label15']});
+  const first={base_fingerprint:status.revision_base,fragment:{collection:'sections',id:'s10',value:{id:'s10',heading:'新结果',paragraphs:['数值更新。']}}};
+  const saved=await tool('submit-output',first);
+  assert.equal(saved.status,'saved');
+  const bad=await tool('submit-output',{base_fingerprint:saved.result_fingerprint,fragment:{collection:'presentation_text',id:'alien',value:'无效'}});
+  assert.equal(bad.status,'rejected');
+  const done=await tool('submit-output',{base_fingerprint:saved.result_fingerprint,fragment:{collection:'presentation_text',id:'label15',value:'新图注'}});
+  assert.deepEqual(done.remaining_presentation_text,[]);
+  if (profile==='reading-revision-1.2') {
+    await assert.rejects(readFile(dispatch.output),{code:'ENOENT'});
+    const finalized = await tool('check-output');
+    assert.equal(finalized.status,'ready-for-collection',JSON.stringify(finalized));
+  }
+  const native=JSON.parse(await readFile(dispatch.output));
+  const value=completeTranslationResult({input:instructionPayload,artifactRoot:runRoot,runId:'run-a',task,instructionProfile:'configured-reading-2.4',sourceView:source,nativeOutput:native}).value;
+  assert.deepEqual(value.sections.slice(0,-1),oldTarget.sections.slice(0,-1));
+  assert.equal(value.sections.length,11);
+  assert.equal(Object.keys(value.presentation_text).length,16);
+  assert.deepEqual(value.enrichment_consumption,[{gap_id:'g',section_heading:'新结果'}]);
+});
+
+for (const profile of ['reading-revision-1.1','reading-revision-1.2']) test(`${profile} Editor relocates an emphasis without changing unrelated presentation fields`, async t=>{
+  const h=await harness(t);
+  const {readingFirstViewsFingerprint,changedEditorAnchors}=await import(pathToFileURL(join(codeRoot,'scripts/v3/reading-first-editor.mjs')));
+  const views=['en','zh-CN'].map(language=>({language,sections:[{id:'design',module_id:'methods',paragraphs:['Current finding.']}]}));
+  const before=structuredClone(views);
+  before[0].sections[0].paragraphs=['Original finding.'];
+  const phrase={en:'Study design','zh-CN':'研究设计'};
+  const prior={schema_version:'reading-editor-1.5',views_fingerprint:readingFirstViewsFingerprint(before),primary_finding_ids:[],
+    argument:{question:{section_id:'design',text:phrase},conclusion:{section_id:'design',text:phrase},claims:[],branches:[],
+      relations:[{from:'question',to:'conclusion',label:'范围限定'}],stage_map:{stages:[],transitions:[],step_text:{},finding_text:{}}},
+    languages:Object.fromEntries(['en','zh-CN'].map(lang=>[lang,{overview:[{text:'Summary',section_ids:['design']}],methods:[],visuals:[],
+      sections:[{section_id:'design',emphasis:lang==='en'?[{paragraph_index:0,text:'Original'}]:[],subheadings:[]}]}]))};
+  const targets=changedEditorAnchors(prior,before,views);
+  assert.equal(targets.length,1);
+  const path = join(h.directory,'run-a','control','editor-validation.json');
+  const bytes = JSON.stringify({views,prior_editor:prior});
+  await mkdir(dirname(path),{recursive:true});
+  await writeFile(path,bytes);
+  const bounded = profile === 'reading-revision-1.2';
+  const input = bounded ? {editor_validation_input:{path,byte_length:Buffer.byteLength(bytes),sha256:'sha256:'+hash(bytes)}}
+    : {views,prior_editor:prior};
+  const dispatch=await h.create('reading-editor','presentation-r2',{payload:{revision_submission_profile:profile,...input,
+    views_fingerprint:readingFirstViewsFingerprint(views),staged_research_map:true,presentation:{map:{steps:[],findings:[]}},
+    issues:[{severity:'material',kind:'format',repair_owner:'editor',repair_scope:{status:'located',section_ids:['design'],knowledge_ids:[],visual_ids:[],editor_fields:[]}}]}});
+  const binding=await h.prompt(dispatch,'ses_editor');
+  const tool=async(operation,args)=>JSON.parse((await h.roles.operate({binding,operation,args,context:h.context(binding.sessionID,operation)})).content);
+  const base=(await tool('describe-assignment')).revision_base;
+  const patch=(text,version=base)=>({base_fingerprint:version,field_updates:[{path:[...targets[0].path,'text'],value:text}]});
+  const invalid=await tool('submit-output',patch('Missing'));
+  if (bounded) {
+    assert.equal(invalid.status,'saved');
+    assert.equal(invalid.pending_dependencies[0].code,'READING_FIRST_EDITOR_EMPHASIS_INVALID');
+    assert.equal((await tool('check-output')).code,'READING_FIRST_EDITOR_EMPHASIS_INVALID');
+    assert.equal((await tool('read-assignment',{path})).code,'APA_ROLE_PATH_DENIED');
+    assert.doesNotMatch((await tool('read-assignment')).text,/Original finding/);
+    assert.equal((await tool('submit-output',patch('Current',invalid.result_fingerprint))).status,'saved');
+    assert.equal((await tool('check-output')).status,'ready-for-collection');
+  } else {
+    assert.equal(invalid.code,'READING_FIRST_EDITOR_EMPHASIS_INVALID');
+    assert.match(invalid.field,/emphasis/);
+    assert.equal((await tool('submit-output',patch('Current'))).status,'ready-for-collection');
+  }
+  const complete=JSON.parse(await readFile(dispatch.output));
+  assert.deepEqual(complete.argument,prior.argument);
+  assert.deepEqual(complete.languages['zh-CN'],prior.languages['zh-CN']);
+  assert.equal(complete.views_fingerprint,readingFirstViewsFingerprint(views));
+});
+
+test('Results uses the same frozen inventory through native write and module tools after host restart', async t => {
+  const h = await harness(t);
+  const source = { id: 'paper', path: join(h.directory, 'main.pdf'), sha256: hash('source'), byte_length: 6 };
+  await writeFile(source.path, 'source');
+  const ref = { source_id: source.id, locator: { kind: 'pdf-page', page: 1 } };
+  const modules = ['marker', 'aggregate'].map(id => ({
+    id, sources: [ref], title: id, question: 'What is the effect?', explanations: [],
+    comparisons: [{ objects: ['group'], conditions: ['baseline'], observations: [{
+      statement: id === 'marker' ? 'x'.repeat(75000) : 'Group estimate.', direction: 'lower', attribution: 'author_report', sources: [ref],
+    }] }],
+  }));
+  const root = join(h.directory, 'run-a');
+  const task = await h.create('results', 'results', { payload: { sources: [source],
+    result_module_inventory: modules.map(({id,sources}) => ({id,sources})), results_resources: { sources: [source],
+      resources_root: join(root, 'resources', 'results'), native_manifest_path: join(root, 'native', 'manifest.json'),
+      owned_manifest_path: join(root, 'science', 'manifest.json') } } });
+  const binding = await h.prompt(task, 'ses_results');
+  let roles = h.roles;
+  const call = async (operation,args = {}) => JSON.parse((await roles.operate({binding,operation,args,context:h.context(binding.sessionID,operation)})).content);
+  const native = content => ({...h.context(binding.sessionID,'write'),tool:'write',input:{path:task.output,content}});
+  assert.match((await call('describe-assignment')).instructions,/submit-result-module/);
+  const full = JSON.stringify({ result_modules: modules, role: 'results' }), event = native(full);
+  await roles.before({binding,event});
+  await writeFile(task.output,full);
+  await roles.after({binding,event});
+  const first = await call('result-module-status');
+  const short = JSON.stringify({result_modules:[modules[1]]});
+  assert.equal((await call('write-output',{path:task.output,content:short})).status,'rejected');
+  await assert.rejects(() => roles.before({binding,event:native(short)}),/SCIENCE_CONTENT_INVALID/);
+  roles = h.setup();
+  const update = await call('submit-result-module',{module_id:'aggregate',base_revision:first.revision,
+    content:JSON.stringify({...modules[1],title:'Updated aggregate'})});
+  assert.deepEqual(update.saved[0],first.saved[0]);
+  assert.equal((await call('assemble-results')).status,'ready-for-collection');
+  const saved=JSON.parse(await readFile(task.output,'utf8'));
+  assert.deepEqual(saved.result_modules[0],modules[0]);
+  assert.equal(saved.result_modules[1].title,'Updated aggregate');
+  const resource_manifest = { path: join(root, 'science', 'manifest.json'), sha256: 'sha256:' + hash('updated') };
+  await call('assemble-results', { base_revision: update.revision, content: JSON.stringify({ resource_manifest }) });
+  assert.deepEqual(JSON.parse(await readFile(task.output)), { ...saved, resource_manifest });
+  t.diagnostic(JSON.stringify({native_write_bytes:Buffer.byteLength(full),short_overwrite_bytes:Buffer.byteLength(short),
+    module_input_bytes:Buffer.byteLength(JSON.stringify({...modules[1],title:'Updated aggregate'})),assembled_bytes:Buffer.byteLength(JSON.stringify(saved)),rejected_writes:2}));
 });

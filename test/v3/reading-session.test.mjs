@@ -9,7 +9,8 @@ import { basename, dirname, join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { inspectReadingFirstPublicationSource } from '../../scripts/v3/reading-first-runtime.mjs';
 import * as readingRuntime from '../../scripts/v3/reading-first-runtime.mjs';
 import { createOwnedArtifactBroker, commitOwnedArtifact, readOwnedArtifact } from '../../scripts/v3/owned-artifact-store.mjs';
@@ -24,7 +25,7 @@ import { publishReadingFirstCandidate } from '../../scripts/v3/reading-first-pub
 import { prepareReadingFirstPublication } from '../../scripts/v3/reading-first-publication.mjs';
 import { readingFirstIndexFixture } from './helpers/reading-first-index-fixtures.mjs';
 import { writeTranslationProgress } from '../../scripts/v3/reading-translation-progress.mjs';
-import { createFrozenReading22, createFrozenReading23 } from './helpers/frozen-configured-reading.mjs';
+import { createFrozenReading22, createFrozenReading23, createFrozenRevision11Reading24 } from './helpers/frozen-configured-reading.mjs';
 import { executeOpenCodeGoRole, OPENCODE_GO_ENDPOINT } from '../../scripts/v3/opencode-go-executor.mjs';
 import { executeOpenCodeGoResultsTool, normalizeOpenCodeGoVisualAssignment } from '../../scripts/v3/opencode-go-results.mjs';
 import { runRoleTool } from '../../scripts/opencode-apa-plugin/roles-tools.mjs';
@@ -33,7 +34,26 @@ import { hostFixture } from '../../scripts/opencode-apa-plugin/test/host-fixture
 import { createBridge } from '../../scripts/opencode-apa-plugin/bridge.mjs';
 import { collectRuntimeEvidence } from '../../scripts/opencode-apa-plugin/bridge-preflight.mjs';
 import { deriveRoleScope } from '../../scripts/opencode-apa-plugin/roles-materials.mjs';
+import { approveAndDrainReadingFirstPublicationQueue, drainReadingFirstPublicationQueue, prepareReadingFirstPublicationQueue } from '../../scripts/v3/reading-first-publication-queue.mjs';
+import { readCommittedReadingFirstKnowledgeRegistry } from '../../scripts/v3/reading-first-knowledge-registry.mjs';
+import { readRegisteredCommit } from '../../scripts/v3/phase22-active-version.mjs';
 
+const fixtureInventory = [{ id: 'held-out-performance', sources: [{ source_id: 'paper', locator: { kind: 'pdf-page', page: 1 } }] }];
+const fixtureEvidence = { result_modules: fixtureInventory, source_abstract: { status: 'reported', text: 'Synthetic abstract.', source: fixtureInventory[0].sources[0] } };
+function fixtureResolvedIssues(packet) {
+  return (packet.review_issue_refs ?? []).map(ref => ({
+    review_receipt_fingerprint: ref.review_receipt_fingerprint, issue_id: ref.issue_id,
+    evidence_location: ref.evidence_location, finding: ref.completion_condition, status: 'resolved', issue_ids: [],
+    ...(ref.requirements?.length ? {requirement_outcomes:ref.requirements.map(row=>({
+      requirement_id:row.requirement_id,status:'resolved',finding:row.completion_condition,evidence_location:ref.evidence_location,
+    }))} : {}),
+  }));
+}
+function fixtureCropFallbacks(packet) {
+  const records = packet.review_crop_assignments?.map(scope => ({ ...scope,
+    prior_review_evidence: 'The accepted review identified the affected comparison and its supplied figure.' }));
+  return records?.length ? { review_crop_fallbacks: records } : {};
+}
 const continuationCapability = () => ({ status: 'detected', method: 'ContinueTask target prompt', scope: 'current-session',
   evidence: [{ source: 'tool-schema', reference: 'synthetic ContinueTask schema' }], limitations: [],
   continuation: { tool: 'ContinueTask', handle_argument: 'target', instruction_argument: 'prompt', same_context: true, original_host_accessible: true } });
@@ -49,9 +69,9 @@ test('new 2.4 science dispatch binds the actual original language and rejects ea
   await recordReadingEvent(session, { ...event, kind: 'host_observation' });
   const native = join(f.root, 'runs', 'run', 'native', 'evidence.json');
   await mkdir(join(f.root, 'runs', 'run', 'native'), { recursive: true });
-  await writeFile(native, JSON.stringify({ role: 'evidence', abstract: { en: 'Early translation', 'zh-CN': '原文' } }));
+  await writeFile(native, JSON.stringify({ role: 'evidence', ...fixtureEvidence, abstract: { en: 'Early translation', 'zh-CN': '原文' } }));
   await assert.rejects(() => recordReadingEvent(session, { ...event, kind: 'result' }), { code: 'SCIENCE_CONTENT_INVALID' });
-  await writeFile(native, JSON.stringify({ role: 'evidence', abstract: { 'zh-CN': '原文' }, registered_match: { title: { en: 'Registered', 'zh-CN': '已登记' } } }));
+  await writeFile(native, JSON.stringify({ role: 'evidence', ...fixtureEvidence, abstract: { 'zh-CN': '原文' }, registered_match: { title: { en: 'Registered', 'zh-CN': '已登记' } } }));
   const receipt = await recordReadingEvent(session, { ...event, kind: 'result' });
   assert.equal(receipt.role, 'evidence');
 });
@@ -171,7 +191,7 @@ test('native API Evidence observes real handles and keeps rejected, unknown and 
         }) });
       }
       await mkdir(join(runRoot, 'native'), { recursive: true });
-      await writeFile(join(runRoot, 'native', 'evidence.json'), JSON.stringify({ role: 'evidence' }));
+      await writeFile(join(runRoot, 'native', 'evidence.json'), JSON.stringify({ role: 'evidence', ...fixtureEvidence }));
       assert.equal((await recordReadingEvent(stopped, { ...event, kind: 'result' })).role, 'evidence');
     }
   });
@@ -248,7 +268,7 @@ test('external Evidence uses the frozen route, assigned text and owned acceptanc
   const { request } = JSON.parse(await readFile(join(runRoot, 'control', 'science-state.json'), 'utf8')).data.entries.evidence;
   assert.equal(request.packet.endpoint.value, OPENCODE_GO_ENDPOINT);
   let requests = 0;
-  const expectedNative = { role: 'evidence', source_excerpt: inputText };
+  const expectedNative = { role: 'evidence', ...fixtureEvidence, source_excerpt: inputText };
   const returned = await executeOpenCodeGoRole({ runRoot, taskId: action.action_id, role: 'evidence',
     route: { model: choice.model, reasoning_effort: choice.reasoning_effort, external_api: { provider: choice.provider, credential_env: choice.credential_env } },
     instruction: request.instruction_file, readPaths: action.arguments.read_paths, outputPath: request.packet.host_action_scope.output_path,
@@ -337,7 +357,7 @@ test('external Evidence and Methods inspect only their assigned source and retur
       return { name: 'inspect_assigned_visual', args: crop };
     }
     assert.match(body.messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/png;base64,/);
-    return { name: 'submit_owned_json', args: { json: JSON.stringify({ role: activeRole }) } };
+    return { name: 'submit_owned_json', args: { json: JSON.stringify({ role: activeRole, ...(activeRole === 'evidence' ? fixtureEvidence : {}) }) } };
   });
   for (const role of roles) {
     activeRole = role;
@@ -347,7 +367,7 @@ test('external Evidence and Methods inspect only their assigned source and retur
     const accepted = await executeReadingExternalAction(session, { actionId: action.action_id });
     assert.equal(accepted.status, 'observed', JSON.stringify(accepted));
     const owned = await readOwnedArtifact({ artifactRoot: runRoot, artifactId: accepted.result.artifact_id });
-    assert.deepEqual(JSON.parse(owned.bytes), { role });
+    assert.deepEqual(JSON.parse(owned.bytes), { role, ...(role === 'evidence' ? fixtureEvidence : {}) });
   }
   assert.equal(transport.mock.callCount(), 8);
   assert.deepEqual(await readdir(join(runRoot, 'resources', 'results')), []);
@@ -408,7 +428,7 @@ test(`external Results uses ${mode} for enrichment through the session`, async t
     await mkdir(join(runRoot, 'native'), { recursive: true });
     const extra = template.handoff.science.find(entry => entry.receipt.role === role)?.content;
     await writeFile(join(runRoot, 'native', role + '.json'), JSON.stringify({
-      role, ...(extra?.method_steps ? { method_steps: extra.method_steps } : {}),
+      role, ...(role === 'evidence' ? fixtureEvidence : {}), ...(extra?.method_steps ? { method_steps: extra.method_steps } : {}),
     }));
     await recordReadingEvent(session, { kind: 'result', ...event });
   }
@@ -508,19 +528,19 @@ test('a page-limited visual assignment rejects all other physical pages', async 
 
 // 2.2 Results register a resource manifest and Integration hands off the matching visuals.
 async function scienceOutputs(f, catalog, runId = 'run', supplementPath) {
-  const runRoot = join(f.root, 'runs', runId), resourceRoot = join(runRoot, 'resources', 'results'), source = f.options.scientificInput.sources[0];
+  const runRoot = join(f.root, f.runsDirectory ?? 'runs', runId), resourceRoot = join(runRoot, 'resources', 'results'), source = f.options.scientificInput.sources[0];
   await mkdir(resourceRoot, { recursive: true }); await mkdir(join(runRoot, 'native'), { recursive: true });
   const image = Buffer.from('synthetic figure'), imagePath = join(resourceRoot, 'figure.png'); await writeFile(imagePath, image);
   const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
   const presentation = catalog ? structuredClone(catalog) : { visuals: [] };
-  presentation.sources = [{ id: source.id, path: 'Clippings/paper.pdf', kind: 'main' }];
+  presentation.sources = [{ id: source.id, path: relative(f.root, source.path).replaceAll('\\', '/'), kind: 'main' }];
   if (supplementPath) presentation.sources.push({ id: 'supplement', path: supplementPath, kind: 'supplementary' });
   presentation.visuals = presentation.visuals.map(visual => ({ ...visual, source_id: source.id, locator: { kind: 'pdf-page', page: 1 } }));
   const rows = presentation.visuals.map(visual => ({ id: visual.id, path: visual.path, source_id: source.id, source_path: imagePath, sha256: sha(image), byte_length: image.length, parent: source, locator: visual.locator }));
   const manifest = Buffer.from(JSON.stringify({ version: 'reading-resources-1.0', resources: rows }));
   await writeFile(join(runRoot, 'native', 'results-resources.json'), manifest);
   const ref = { path: join(runRoot, 'science', 'results-resources.json'), resources_root: resourceRoot, sha256: sha(manifest), byte_length: manifest.length };
-  return (role, extra = {}) => ({ role, text: 'synthetic', ...(role === 'results' ? { resource_manifest: ref } : role === 'integration' ? { presentation, visual_handoff: { resource_manifest: ref } } : {}), ...extra });
+  return (role, extra = {}) => ({ role, text: 'synthetic', ...(role === 'evidence' ? fixtureEvidence : {}), ...(role === 'results' ? { resource_manifest: ref } : role === 'integration' ? { presentation, visual_handoff: { resource_manifest: ref } } : {}), ...extra });
 }
 
 for (const instructionProfile of ['configured-reading-2.2', 'configured-reading-2.3'])
@@ -752,10 +772,11 @@ for (const { instructionProfile, retries } of [
   assert.equal(plan.recommended_additional_calls,2*retries);
 });
 
-async function startSyntheticDrafting(t, { codex = false, opencodeFixture = false, instructionProfile, useDefaultProfile = false, truncatedPaperId = false, externalWriter = false, externalTranslation = false, nativeApiRoles, sourceLanguage = 'en', sessionOptions = {}, prepareTemplate } = {}) {
-  const f = await configuredFixture(t, { systemTemp: true, codex });
+async function startSyntheticDrafting(t, { codex = false, opencodeFixture = false, instructionProfile, useDefaultProfile = false, revision11 = false, truncatedPaperId = false, externalWriter = false, externalTranslation = false, nativeApiRoles, sourceLanguage = 'en', sessionOptions = {}, prepareTemplate, retainedSource, evalRetention, reuseRoot, sourceName } = {}) {
+  const f = await configuredFixture(t, { systemTemp: true, codex, retainedSource, evalRetention, reuseRoot, sourceName });
   const runId = sessionOptions.runId ?? f.options.runId;
   f.options.scientificInput.identity.run_id = runId;
+  const runRoot = join(f.root, f.runsDirectory, runId);
   if (opencodeFixture) await configurePostrunHost(t,f,runId);
   const modelVariant = nativeApiRoles ? await configureNativeApiRoles(f, nativeApiRoles) : undefined;
   const choice = { mode: 'external-api', provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoning_effort: 'high', credential_env: 'APA_SYNTHETIC_TOKEN' };
@@ -773,21 +794,22 @@ async function startSyntheticDrafting(t, { codex = false, opencodeFixture = fals
   const contentComplete = useDefaultProfile || instructionProfile === 'configured-reading-2.4';
   const template = contentComplete
     ? await reviewedReadingFirstFixture(t, { instructionProfile: 'configured-reading-2.4', figurePath: `Figures/${runId}/figure.png` }) : await configuredSessionTemplate(t);
-  const scienceOverrides = prepareTemplate?.(template);
+  const scienceOverrides = prepareTemplate?.(template, f.options.scientificInput.sources);
   const capability = continuationCapability();
   if (codex) Object.assign(capability.continuation, { tool: 'collaboration.followup_task', instruction_argument: 'message' });
   if (!opencodeFixture) f.profile.capabilities = { task_continuation: capability };
   if (truncatedPaperId) {
     f.options.scientificInput.identity.paper_id = 'pap_' + f.options.scientificInput.sources[0].sha256.slice(7, 37);
   }
-  const session = contentComplete
-    ? await createReadingSession({ ...f.options, ...sessionOptions, sourceLanguage, ...(instructionProfile ? { instructionProfile } : {}) }) : await createFrozenReading22(f.options);
+  const create = revision11 ? createFrozenRevision11Reading24 : contentComplete ? createReadingSession : createFrozenReading22;
+  const session = await create(contentComplete
+    ? { ...f.options, ...sessionOptions, sourceLanguage, ...(instructionProfile ? { instructionProfile } : {}) } : f.options);
   if (contentComplete) {
     template.views = originalLanguageFixtureViews(template.views, template.presentationCatalog, sourceLanguage);
     template.editor.views_fingerprint = readingFirstViewsFingerprint(template.views);
   }
-  const runRoot = join(f.root, 'runs', runId), content = await scienceOutputs(f, {
-    ...(contentComplete ? originalLanguageFixture(template.presentationCatalog, sourceLanguage) : template.presentationCatalog), source_pdf: 'Clippings/paper.pdf',
+  const content = await scienceOutputs(f, {
+    ...(contentComplete ? originalLanguageFixture(template.presentationCatalog, sourceLanguage) : template.presentationCatalog), source_pdf: 'Clippings/' + basename(f.options.scientificInput.sources[0].path),
   }, runId);
   const resultEvent = (action, observation = observe(action)) => ({ kind: 'result', action_id: action.action_id, observation });
   const accept = async (currentSession, action, path, value) => {
@@ -879,6 +901,7 @@ for (const flawed of [true, false]) test('2.4 conclusion check ' + (flawed ? 'ro
         view.sections.find(section => section.id === 'discussion').paragraphs = initialSummary[view.language];
       }
       return {
+        evidence: { result_modules: modules },
         results: { result_modules: modules.map(module => ({ ...module, explanations: [] })) },
         interpretation: { result_modules: modules },
         integration: { result_modules: modules.map(module => ({ ...module, section_ids: expectedSections,
@@ -907,7 +930,8 @@ for (const flawed of [true, false]) test('2.4 conclusion check ' + (flawed ? 'ro
   assert.deepEqual(integration.integration_decisions, [decision]);
   assert.deepEqual(integration.result_modules.map(module => module.section_ids), [expectedSections, expectedSections]);
   for (const note of overall.packet.presentation.notes) {
-    for (const paragraph of [...finalFindings[note.language], ...initialSummary[note.language]]) assert.ok(note.content.includes(paragraph));
+    const content = await readFile(note.content_ref.path,'utf8');
+    for (const paragraph of [...finalFindings[note.language], ...initialSummary[note.language]]) assert.ok(content.includes(paragraph));
   }
   assert.ok(overall.instruction.includes('Compare conclusion-shaping summaries in the discussion or conclusion with the corresponding rendered results'),
     'the dispatched task must compare the overall summaries with the supporting results');
@@ -926,6 +950,7 @@ for (const flawed of [true, false]) test('2.4 conclusion check ' + (flawed ? 'ro
     'Discussion: “only way” overstates the joint-sufficiency Results and Interpretation module (paper p. 1). Retain the experiment-specific support and the Integrator’s bounded decision.',
     'Discussion: “GDH1 consumed α-KG” misassigns the downstream use in the enzyme-direction Results and Interpretation module (paper p. 1). Lactylated GDH1 increased α-KG production and ALKBH5 used it.',
   ].map((detail, index) => ({ severity: 'material', kind: index === 0 ? 'claim-strength' : 'mechanism-direction', detail,
+    evidence_location: 'paper p. 1, discussion', completion_condition: bounded.en[index],
     repair_owner: 'writer', affected_languages: ['en', 'zh-CN'],
     repair_scope: { status: 'located', section_ids: ['discussion'], knowledge_ids: [], visual_ids: [], editor_fields: [] },
   }));
@@ -943,12 +968,15 @@ for (const flawed of [true, false]) test('2.4 conclusion check ' + (flawed ? 'ro
   const local = await readingAction();
   assert.equal(local.packet.review_scope, 'local');
   assert.equal(local.packet.handoff, undefined);
-  assert.deepEqual(local.packet.issues, issues);
-  for (const note of local.packet.presentation.notes) {
-    for (const paragraph of bounded[note.language]) assert.ok(note.content.includes(paragraph));
-    for (const paragraph of initialSummary[note.language]) assert.ok(!note.content.includes(paragraph));
+  assert.deepEqual(local.packet.review_issue_refs.map(ref=>ref.detail), issues.map(issue=>issue.detail));
+  assert.equal(local.packet.presentation.notes,undefined);
+  for (const entry of local.packet.review_read_targets) {
+    const language = entry.target_id.split('#').at(-1);
+    const content = JSON.parse(await readFile(entry.content_ref.path,'utf8'));
+    for (const paragraph of bounded[language]) assert.ok(content.after.includes(paragraph));
+    for (const paragraph of initialSummary[language]) assert.ok(!content.after.includes(paragraph));
   }
-  assert.equal((await accept(session, local.action, 'review-r2', template.review)).status, 'reading_complete');
+  assert.equal((await accept(session, local.action, 'review-r2', { ...template.review, issue_outcomes: fixtureResolvedIssues(local.packet) })).status, 'reading_complete');
   const done = await nextReadingAction(session);
   assert.equal(done.status, 'reading_complete');
   assert.equal(done.summary.budget.total_used, 14);
@@ -965,6 +993,66 @@ test('external Writer reads accepted science and advances through the original o
   assert.equal(next.summary.budget.total_used, 8);
 });
 
+test('2.4 local Verifier closes the named issues and routes a newly found denominator error', async t => {
+  const {session, template, runRoot, accept, resultEvent} = await startSyntheticDrafting(t, {useDefaultProfile:true});
+  const next = () => nextReadingAction(session);
+  const submit = async (key, value) => accept(session, await next(), key, value);
+  await submit('zh-CN', template.views[1]);
+  await submit('presentation', template.editor);
+  await recordReadingEvent(session, {kind:'render-assets', renderOptions:{}});
+
+  const sectionScope = {status:'located', section_ids:['findings'], knowledge_ids:[], visual_ids:[], editor_fields:[]};
+  const issue = (kind, detail, completionCondition) => ({
+    severity:'material', kind, detail, completion_condition:completionCondition, repair_owner:'writer',
+    evidence_location:'paper p. 1, Fig. 8G and findings', affected_languages:['en', 'zh-CN'], repair_scope:sectionScope,
+  });
+  const original = [
+    issue('figure-label', 'The caption swaps the two comparison groups.', 'Use the group labels shown in Fig. 8G.'),
+    issue('figure-direction', 'The prose reverses the direction of the group comparison.', 'Match the plotted direction.'),
+  ];
+  assert.equal((await submit('review', {...template.review, issues:original})).status, 'revision_required');
+  const revised = template.views.map(view => ({...view, sections:view.sections.map(section => section.id === 'findings'
+    ? {...section, paragraphs:section.paragraphs.map((paragraph, index) => index > 0 ? paragraph : paragraph + (view.language === 'en'
+      ? ' Fig. 8G identifies each group and shows the direction of the comparison.'
+      : ' 图 8G 标出各组及比较方向。'))} : section)}));
+  await submit('en-r2', revised[0]);
+  await submit('zh-CN-r2', revised[1]);
+  await submit('presentation-r2', {...template.editor, views_fingerprint:readingFirstViewsFingerprint(revised)});
+
+  const action = await next();
+  assert.equal(action.summary.task.id, 'review-r2');
+  const instruction = await readFile(action.arguments.prompt, 'utf8');
+  assert.match(instruction, /new_issue_ids/);
+  const packet = JSON.parse(instruction.split('\n\n').at(-1));
+  const reports = fixtureResolvedIssues(packet);
+  assert.deepEqual(reports.map(row => row.issue_id), ['issue-1', 'issue-2']);
+  const denominator = issue('figure-denominator', 'The text asserts a fitting denominator that Fig. 8G does not establish.',
+    'Limit the sentence to the fit inputs reported in the figure and caption.');
+  denominator.changed_target_ids = ['section:findings#en'];
+  denominator.change_impact = 'The revised text made the disputed group denominator explicit.';
+  const review = {...template.review, issues:[denominator], issue_outcomes:reports, new_issue_ids:['issue-1']};
+  const event = resultEvent(action);
+  await recordReadingEvent(session, {...event, kind:'host_observation'});
+  const submitReview = async value => {
+    await writeFile(join(runRoot, 'native', 'review-r2.json'), JSON.stringify(value));
+    return recordReadingEvent(session, event);
+  };
+  await assert.rejects(() => submitReview({...review, issue_outcomes:reports.slice(0, 1)}), {
+    code:'READING_REVIEW_ISSUE_EVIDENCE_REQUIRED', details:{field:'issue_outcomes.issue-2'},
+  });
+  await assert.rejects(() => submitReview({...review, issues:[{...denominator, evidence_location:''}]}), {
+    code:'READING_REVIEW_ISSUE_EVIDENCE_REQUIRED', details:{field:'issues.0.evidence_location'},
+  });
+  assert.equal((await submitReview(review)).status, 'completed_with_limits');
+  const saved = await readOwnedArtifact({artifactRoot:runRoot, artifactId:'reading-review-r2'});
+  assert.deepEqual(JSON.parse(saved.bytes), review);
+  const continuation = await recordReadingEvent(session, {kind:'inspect-continuation'});
+  assert.deepEqual(continuation.issue_ids, ['issue-1']);
+  assert.equal(continuation.issues[0].detail, denominator.detail);
+  assert.equal(continuation.issues[0].repair_owner, 'writer');
+  assert.ok(continuation.tasks.some(task => task.role === 'english-writer'));
+});
+
 for (const { sourceLanguage, correctCaption, nativeApi, metadataAfterStop, legacyTarget, reusedLanding, ambiguousLanding, conflictingSource } of [
   { sourceLanguage: 'en', correctCaption: false },
   { sourceLanguage: 'en', correctCaption: false, metadataAfterStop: true },
@@ -979,7 +1067,7 @@ for (const { sourceLanguage, correctCaption, nativeApi, metadataAfterStop, legac
 ]) test(`2.4 source-only original-page chart handoff (${sourceLanguage}, ${correctCaption ? 'visual correction' : 'new chart knowledge'}${nativeApi ? ', native API' : ''}${metadataAfterStop ? ', metadata after stop' : ''}${reusedLanding ? ', reused landing' : ''}${legacyTarget ? `, legacy ${legacyTarget} target` : ''}${ambiguousLanding ? `, ${ambiguousLanding} translated titles` : ''}${conflictingSource ? ', conflicting source' : ''})`, async t => {
   const runId = reusedLanding ? 'postrun-reused-landing' : 'run';
   const { f, template, runRoot, session: start, accept, modelVariant } = await startSyntheticDrafting(t, {
-    useDefaultProfile: true, sourceLanguage,
+    useDefaultProfile: true, sourceLanguage, revision11: Boolean(reusedLanding),
     ...(nativeApi ? { nativeApiRoles: ['results', 'english-writer'] } : {}),
     sessionOptions: { runId, maxTotalCalls: 17, ...(correctCaption ? { enrichmentPolicy: { sources: [], allow_targeted_methods: true } } : {}) },
     prepareTemplate: metadataAfterStop || reusedLanding || ambiguousLanding ? fixture => {
@@ -1015,6 +1103,7 @@ for (const { sourceLanguage, correctCaption, nativeApi, metadataAfterStop, legac
     : legacyTarget === 'general' ? ['research report'] : ['findings'];
   const issue = {
     severity: 'material', kind: 'chart-type-coverage', detail: 'Identify the chart shown on the assigned original page.',
+    evidence_location: 'paper p. 1, panel f', completion_condition: 'Panel f has a registered chart type and matched reading note.',
     repair_owner: 'science', affected_languages: ['en', 'zh-CN'],
     repair_scope: { status: 'located', section_ids: partialRevision || conflictingSource ? ['findings', 'conclusion'] : ['findings'],
       knowledge_ids: correctCaption ? ['method'] : [], visual_ids: [visual.id], editor_fields: [] },
@@ -1333,7 +1422,10 @@ for (const { sourceLanguage, correctCaption, nativeApi, metadataAfterStop, legac
   }
   const edited = await submit(editorFile, editorResult, editor);
   assert.equal(edited.status, 'pending_review', JSON.stringify(edited));
-  assert.equal((await submit('review-r2', template.review)).status, 'reading_complete');
+  const localVerifier = await nextReadingAction(session);
+  const reviewPacket = await packet(localVerifier);
+  const verdict = { ...template.review, ...fixtureCropFallbacks(reviewPacket), issue_outcomes: fixtureResolvedIssues(reviewPacket) };
+  assert.equal((await submit('review-r2', verdict, localVerifier)).status, 'reading_complete');
   const complete = await next();
   const source = await inspectReadingFirstPublicationSource(complete.publication_source);
   const rebuilt = await inspectReadingFirstPublicationSource(await readingRuntime.restoreReadingFirstPublicationSource(source.recipe));
@@ -1646,7 +1738,7 @@ async function collectPostrunFixtureRole({ session, root, runRoot, action, event
 for (const hasStop of [true, false, 'terminal']) test('a locked missing translation knowledge link can be finalized on the original action ' +
   (hasStop === 'terminal' ? 'and reports exhausted correction scope' : hasStop ? 'after the controller checks progress' : 'on the first rejected collection'), async t => {
   const { f, template, session, runRoot, resultEvent } = await startSyntheticDrafting(t, {
-    instructionProfile: 'configured-reading-2.4',
+    revision11: true, instructionProfile: 'configured-reading-2.4',
     prepareTemplate(template) {
       for (const view of template.views) {
         const originalLanguage = view.language === 'en';
@@ -1737,6 +1829,7 @@ for (const needsBudget of [false, true]) test('a scoped Writer revision rejects 
   assert.ok(outside.every(Boolean));
   const issue = {
     severity: 'material', kind: 'claim-strength', detail: 'Narrow the result claim and its conclusion.',
+    evidence_location: 'paper p. 1, findings and conclusion', completion_condition: 'Restrict both statements to the studied comparison.',
     repair_owner: 'writer', affected_languages: ['en', 'zh-CN'],
     repair_scope: { status: 'located', section_ids: sectionIds, knowledge_ids: ['method'], visual_ids: [], editor_fields: [] },
   };
@@ -2017,12 +2110,13 @@ test('session requires explicit source and authorization and rejects nonexistent
   await assert.rejects(() => resumeReadingSession({ runRoot: '' }), /READING_SESSION_ROOT_INVALID/);
 });
 
-async function configuredFixture(t, { systemTemp = false, codex = false, host = 'test-host' } = {}) {
-  const base = systemTemp ? tmpdir() : join(process.cwd(), '.tmp', 'apa-session-enrichment-20261030');
+async function configuredFixture(t, { systemTemp = false, codex = false, host = 'test-host', retainedSource, evalRetention, reuseRoot, sourceName } = {}) {
+  const base = retainedSource ? join(process.cwd(), '.tmp', 'apa-review-scoped-repair-live')
+    : systemTemp ? tmpdir() : join(process.cwd(), '.tmp', 'apa-session-enrichment-20261030');
   await mkdir(base, { recursive: true });
-  const root = await mkdtemp(join(base, 'session-test-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  if (systemTemp) await symlink(join(process.cwd(), 'node_modules'), join(root, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  const root = reuseRoot ?? await mkdtemp(join(base, 'session-test-'));
+  if (!retainedSource && !reuseRoot) t.after(() => rm(root, { recursive: true, force: true }));
+  if (systemTemp && !reuseRoot) await symlink(join(process.cwd(), 'node_modules'), join(root, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
   await mkdir(join(root, 'config'), { recursive: true });
   const parser = join(root, 'mineru'), bin = join(parser, 'venv', process.platform === 'win32' ? 'Scripts' : 'bin');
   await mkdir(bin, { recursive: true });
@@ -2033,21 +2127,27 @@ async function configuredFixture(t, { systemTemp = false, codex = false, host = 
   const profile = { schema_version: 'apa-host-profile-1.0', host, detected_at: '2026-10-30T10:00:00Z', session: { model: 'm', reasoning_effort: 'high' }, models: [{ model: 'm', reasoning_efforts: ['high'] }], dispatch, sources: { session: 'system-context', models: 'tool-schema', dispatch: 'tool-schema' } };
   const choice = { mode: 'explicit', model: 'm', reasoning_effort: 'high' };
   const config = { schema_version: 'apa-local-config-1.0', models: { science: choice, overrides: {}, roles: Object.fromEntries(['english-writer', 'chinese-writer', 'translation', 'reading-editor', 'independent-verifier'].map(role => [role, choice])) }, paths: { runs: 'runs', parse: 'parse', candidates: 'candidates' }, parser: { runtime_home: parser }, reading: { source_language: 'en', presentation_mode: 'reading-editor' }, writing_skills: Object.fromEntries(['nature-writing', 'nature-polishing', 'nature-shared', 'humanizer', 'humanizer-zh', 'stss'].map(key => [key, { enabled: false }])), host: { name: profile.host, dispatch } };
+  if (evalRetention) {
+    config.paths = { runs: 'Eval/apa-v3/runs', parse: 'Eval/apa-v3/parse', candidates: 'Eval/apa-v3/reading' };
+    await writeFile(join(root, 'AGENTS.md'), evalRetention === 'automatic' ? '- 本库启用 APA 新运行发布后 Eval 自动回收。\n' : 'Synthetic isolated vault.\n');
+  }
   await writeFile(join(root, 'config', 'apa.local.json'), JSON.stringify(config));
-  await mkdir(join(root, 'Clippings'));
-  const bytes = Buffer.from('synthetic source'), source = join(root, 'Clippings', 'paper.pdf'); await writeFile(source, bytes);
-  const scientificInput = { profile: 'reading-first-1.0', identity: { run_id: 'run', paper_id: 'pap_' + 'a'.repeat(32) }, sources: [{ id: 'paper', path: source, sha256: 'sha256:' + createHash('sha256').update(bytes).digest('hex'), byte_length: bytes.length }], context: 'synthetic', role_artifacts: ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'integration'] };
+  await mkdir(join(root, 'Clippings'), { recursive: true });
+  const bytes = retainedSource ? await readFile(retainedSource) : Buffer.from(sourceName ? 'synthetic source ' + sourceName : 'synthetic source');
+  const source = join(root, 'Clippings', sourceName ?? 'paper.pdf'); await writeFile(source, bytes);
+  const sourceHash = createHash('sha256').update(bytes).digest('hex');
+  const scientificInput = { profile: 'reading-first-1.0', identity: { run_id: 'run', paper_id: 'pap_' + (sourceName ? sourceHash.slice(0, 32) : 'a'.repeat(32)) }, sources: [{ id: 'paper', path: source, sha256: 'sha256:' + sourceHash, byte_length: bytes.length }], context: 'synthetic', role_artifacts: ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading', 'integration'] };
   const evidence = { current_host: { name: profile.host, reference: 'test session' }, dispatch: { source: 'tool-schema', tool: dispatch.tool, reference: 'test schema' }, fresh_context: { source: 'host-docs', reference: 'test host docs', blank_context: true }, file_read: { status: 'pass', reference: 'test read' }, input: { status: 'pass', reference: 'test source and parser' } };
   if (codex) evidence.fresh_context = { source: 'tool-schema', reference: 'test schema', ...dispatch.fresh_context };
   const observedTool = { status: 'pass', source: 'tool-declaration', reference: 'synthetic', method: 'synthetic declaration', observation: 'declared available' };
   evidence.results_tools = { python: { ...observedTool, path: join(bin, process.platform === 'win32' ? 'python.exe' : 'python') }, libraries: { ...observedTool, names: ['fitz'] }, visual_read: observedTool, file_read: observedTool };
-  return { root, profile, evidence, options: { repoRoot: root, runId: 'run', scientificInput, sourceLanguage: 'en', authorizationId: 'test', deadline: '2099-01-01T00:00:00Z', maxCalls: 8, maxTotalCalls: 14, sessionContext: { model: 'm', effort: 'high' }, hostProfile: profile, evidence, includeRepairs: true } };
+  return { root, runsDirectory: config.paths.runs, profile, evidence, options: { repoRoot: root, runId: 'run', scientificInput, sourceLanguage: 'en', authorizationId: 'test', deadline: '2099-01-01T00:00:00Z', maxCalls: 8, maxTotalCalls: 14, sessionContext: { model: 'm', effort: 'high' }, hostProfile: profile, evidence, includeRepairs: true } };
 }
 
-test('Codex migration resumes at Results, preserves the original evidence and charges the stopped execution', async t => {
+async function codexMigrationFixture(t, createSource = createFrozenReading22, withEvidenceInventory = false) {
   const f = await configuredFixture(t, { systemTemp: true, host: 'claude-code' });
   f.profile.capabilities = { task_continuation: continuationCapability() };
-  const source = await createFrozenReading22(f.options), oldRoot = join(f.root, 'runs', 'run');
+  const source = await createSource(f.options), oldRoot = join(f.root, 'runs', 'run');
   const statePath = root => join(root, 'control', 'science-state.json');
   const accept = async (session, root, action, value, handle) => {
     const observation = observe(action, handle);
@@ -2060,7 +2160,7 @@ test('Codex migration resumes at Results, preserves the original evidence and ch
   for (const role of ['evidence', 'methods']) {
     const action = await nextReadingAction(source);
     assert.equal(action.role, role);
-    await accept(source, oldRoot, action, { role });
+    await accept(source, oldRoot, action, role === 'evidence' && withEvidenceInventory ? { role, ...fixtureEvidence } : { role });
   }
   const stopped = await nextReadingAction(source);
   const handle = 'stopped-results';
@@ -2085,10 +2185,15 @@ test('Codex migration resumes at Results, preserves the original evidence and ch
   const scienceMigration = { sourceRunId: 'run', sourceCheckpoint: old.fingerprint, transcript, stopResultLine: 2, userReply: '确认' };
   const { scientificInput, sourceLanguage, maxCalls, maxTotalCalls, includeRepairs, ...input } = f.options;
   const options = { ...input, maxTotalCalls, runId: 'run-codex', authorizationId: 'migration-test', hostProfile, evidence, scienceMigration };
+  return { f, accept, options, statePath, oldRoot, newRoot: join(f.root, 'runs', 'run-codex'), oldState, old, stopped };
+}
+
+test('Codex migration resumes at Results, preserves the original evidence and charges the stopped execution', async t => {
+  const { f, accept, options, statePath, oldRoot, newRoot, oldState, old, stopped } = await codexMigrationFixture(t);
+  const { scienceMigration, maxTotalCalls, hostProfile, evidence } = options;
   await assert.rejects(() => createReadingSession({ ...options, scienceMigration: { ...scienceMigration, stopResultLine: 1 } }), { code: 'SCIENCE_MIGRATION_STOP_INVALID' });
   await assert.rejects(() => createReadingSession({ ...options, maxTotalCalls: maxTotalCalls + 1 }), { code: 'SCIENCE_MIGRATION_SOURCE_INVALID' });
   let migrated = await createReadingSession(options);
-  const newRoot = join(f.root, 'runs', 'run-codex');
   const content = await scienceOutputs(f, null, 'run-codex');
   for (const role of ['results', 'interpretation', 'scientific-reading', 'integration']) {
     const action = await nextReadingAction(migrated);
@@ -2113,6 +2218,71 @@ test('Codex migration resumes at Results, preserves the original evidence and ch
   assert.equal(writer.stage, 'reading');
   assert.equal(writer.summary.budget.total_used, 9);
   assert.deepEqual(await readFile(statePath(oldRoot)), oldState);
+});
+
+async function createFrozenReading24WithoutRevision(options) {
+  const checkout = join(options.repoRoot, 'frozen-reading-24-without-revision');
+  const codeRoot = fileURLToPath(new URL('../../', import.meta.url));
+  for (const path of ['scripts', 'Schema', 'prompts', 'docs/apa-v3', 'Templates/apa-v3', 'package.json']) {
+    await cp(join(codeRoot, path), join(checkout, path), { recursive: true });
+  }
+  const path = join(checkout, 'scripts/lib/reading-profiles.mjs');
+  const current = await readFile(path, 'utf8');
+  const historical = current.replace(/^export const CURRENT_REVISION_SUBMISSION = .+;/m,
+    'export const CURRENT_REVISION_SUBMISSION = undefined;');
+  assert.notEqual(historical, current);
+  await writeFile(path, historical);
+  const { prepareReadingSessionExecution } = await import(pathToFileURL(join(checkout, 'scripts/v3/reading-session-cli.mjs')).href);
+  return createReadingSession(options, await prepareReadingSessionExecution(options));
+}
+
+for (const [createSource, revision] of [
+  [createFrozenRevision11Reading24, 'reading-revision-1.1'],
+  [createReadingSession, 'reading-revision-1.2'],
+  [createFrozenReading24WithoutRevision, undefined],
+]) test('Codex migration preserves 2.4 revision: ' + (revision ?? 'absent'), async t => {
+  const { options, statePath, oldRoot, newRoot, oldState, old, stopped } = await codexMigrationFixture(t, createSource, revision !== undefined);
+  const binding = envelope => envelope.data.prepared.runControl.reading_first_binding.configured_setup;
+  assert.equal(binding(old).revision_submission_profile, revision);
+  await createReadingSession(options);
+  const saved = JSON.parse(await readFile(statePath(newRoot), 'utf8'));
+  assert.equal(binding(saved).instruction_profile, 'configured-reading-2.4');
+  assert.equal(binding(saved).revision_submission_profile, revision);
+  assert.equal(binding(saved).language_handoff, binding(old).language_handoff);
+  for (const role of ['evidence', 'methods']) assert.deepEqual(saved.data.entries[role].receipt, old.data.entries[role].receipt);
+
+  const reopened = await resumeReadingSession({ runRoot: newRoot });
+  await recordReadingEvent(reopened, { kind: 'runtime-evidence', hostProfile: options.hostProfile, evidence: options.evidence });
+  const results = await nextReadingAction(reopened);
+  assert.equal(results.role, 'results');
+  assert.equal(results.host_action, 'collaboration.spawn_agent');
+  assert.notEqual(results.action_id, stopped.action_id);
+  assert.equal(results.summary.budget.total_used, 5);
+  assert.equal(results.summary.budget.remaining_total, 9);
+  assert.equal(results.summary.budget.continuations, 1);
+  const instruction = await readFile(results.arguments.message, 'utf8');
+  const payload = JSON.parse(instruction.split('\n\n').at(-2));
+  assert.deepEqual(payload.result_module_inventory, revision === undefined ? undefined : fixtureInventory);
+  assert.deepEqual(payload.upstream.evidence.receipt, old.data.entries.evidence.receipt);
+  assert.equal(payload.upstream.evidence.artifact_root, oldRoot);
+  if (revision === undefined) assert.doesNotMatch(instruction, /Frozen submission profile:/);
+  else assert.ok(instruction.includes('Frozen submission profile: ' + revision + '.'));
+  assert.deepEqual(await readFile(statePath(oldRoot)), oldState);
+});
+
+test('Codex migration rejects an unsupported 2.4 revision before dispatch', async t => {
+  const { options, statePath, oldRoot, newRoot, old } = await codexMigrationFixture(t, createReadingSession, true);
+  const revision = 'reading-revision-9.9';
+  old.data.prepared.runControl.reading_first_binding.configured_setup.revision_submission_profile = revision;
+  old.data.brokerConfig.run_controls[0].reading_first_binding.configured_setup.revision_submission_profile = revision;
+  old.fingerprint = readingRuntime.fingerprintReadingFirst(old.data);
+  const fixtureBytes = JSON.stringify(old);
+  await writeFile(statePath(oldRoot), fixtureBytes);
+  await assert.rejects(() => createReadingSession({
+    ...options, scienceMigration: { ...options.scienceMigration, sourceCheckpoint: old.fingerprint },
+  }), { code: 'READING_REVISION_PROFILE_UNSUPPORTED' });
+  await assert.rejects(() => readFile(statePath(newRoot)), { code: 'ENOENT' });
+  assert.equal(await readFile(statePath(oldRoot), 'utf8'), fixtureBytes);
 });
 
 test('session summary exposes source matches from preparation and after recovery', async t => {
@@ -2154,7 +2324,7 @@ test('science intent survives recovery and is never automatically dispatched twi
   assert.deepEqual(await recordReadingEvent(session, progressEvent), await recordReadingEvent(session, progressEvent));
   await assert.rejects(() => recordReadingEvent(session, { ...progressEvent, observation: withEvidence({ ...progress, raw_result_text: 'changed' }) }), /SCIENCE_HOST_EVENT_CONFLICT/);
   await mkdir(join(f.root, 'runs', 'run', 'native'), { recursive: true });
-  await writeFile(join(f.root, 'runs', 'run', 'native', 'evidence.json'), JSON.stringify({ role: 'evidence', text: 'synthetic' }));
+  await writeFile(join(f.root, 'runs', 'run', 'native', 'evidence.json'), JSON.stringify({ role: 'evidence', ...fixtureEvidence, text: 'synthetic' }));
   await recordReadingEvent(session, { kind: 'result', action_id: first.action_id, observation });
   assert.equal((await nextReadingAction(session)).role, 'methods');
 });
@@ -2384,7 +2554,7 @@ test('new stage pauses require a fresh reply across repeated advancement and a r
   const runRoot = join(f.root, 'runs', 'run');
   await recordReadingEvent(session, { kind: 'host_observation', action_id: action.action_id, observation });
   await mkdir(join(runRoot, 'native'), { recursive: true });
-  await writeFile(join(runRoot, 'native', 'evidence.json'), JSON.stringify({ role: 'evidence' }));
+  await writeFile(join(runRoot, 'native', 'evidence.json'), JSON.stringify({ role: 'evidence', ...fixtureEvidence }));
   await recordReadingEvent(session, { kind: 'result', action_id: action.action_id, observation });
 
   const paused = await nextAction(session);
@@ -2918,6 +3088,7 @@ test('Results replaces only assigned chart panels and retires an unused chart no
   const imageBytes = await readFile(imagePath);
   const issue = {
     severity: 'material', kind: 'visual-interpretation', detail: 'Update the chart registration for panels e and f.',
+    evidence_location: 'paper p. 1, panels e and f', completion_condition: 'Retain the other panels and register the corrected chart types.',
     repair_owner: 'science', affected_languages: ['en', 'zh-CN'],
     repair_scope: { status: 'located', section_ids: ['findings'], knowledge_ids: ['old-range','old-single'], visual_ids: [visual.id],
       editor_fields: [], chart_panels: ['a', 'e', 'f'].map(panel => ({ visual_id: visual.id, panel })) },
@@ -2989,7 +3160,10 @@ test('Results replaces only assigned chart panels and retires an unused chart no
   assert.deepEqual(editorInput.presentation.visuals[0].chart_types, fixedChartTypes);
   assert.deepEqual(editorInput.presentation.visuals[0].caption, template.presentationCatalog.visuals[0].caption);
   await submit('presentation-r2', { ...template.editor, views_fingerprint: readingFirstViewsFingerprint([newSource,target]) }, editor);
-  assert.equal((await submit('review-r2', template.review)).status, 'reading_complete');
+  const localVerifier = await nextReadingAction(session);
+  const reviewPacket = await packet(localVerifier);
+  const verdict = { ...template.review, ...fixtureCropFallbacks(reviewPacket), issue_outcomes: fixtureResolvedIssues(reviewPacket) };
+  assert.equal((await submit('review-r2', verdict, localVerifier)).status, 'reading_complete');
   const complete = await nextReadingAction(session);
   const source = await inspectReadingFirstPublicationSource(complete.publication_source);
   assert.deepEqual(source.presentation.visuals[0].chart_types, fixedChartTypes);
@@ -3007,20 +3181,44 @@ test('Results replaces only assigned chart panels and retires an unused chart no
   }
 });
 
-async function completedPostrunPublicationFixture(t, runId) {
-  const { f, template, session, runRoot, accept } = await startSyntheticDrafting(t, {
-    useDefaultProfile: true, opencodeFixture: true, sessionOptions: { runId },
+async function completedPostrunPublicationFixture(t, runId, issues = [], options = {}) {
+  const started = await startSyntheticDrafting(t, {
+    ...options, useDefaultProfile: true, opencodeFixture: true, sessionOptions: { runId },
   });
+  return completePostrunDraft(t, started, issues);
+}
+
+async function completePostrunDraft(t, { f, template, session, runRoot, accept }, issues = []) {
   await accept(session, await nextReadingAction(session), 'zh-CN', template.views[1]);
   await accept(session, await nextReadingAction(session), 'presentation', template.editor);
   await recordReadingEvent(session, { kind: 'render-assets', renderOptions: {} });
-  assert.equal((await accept(session, await nextReadingAction(session), 'review', template.review)).status, 'reading_complete');
+  assert.equal((await accept(session, await nextReadingAction(session), 'review', { ...template.review, issues })).status, 'reading_complete');
   const main = await postrunMainSession(t, f, runRoot);
   // The regular next path records which reviewed candidate was visible before the user replied.
   const complete = await main.step('next');
   assert.equal(complete.status, 'reading_complete', JSON.stringify(complete));
   return { f, runRoot, main };
 }
+
+test('OpenCode shows unresolved Figure 8G labels before approval and returns the same records after publication and replay', async t => {
+  const minor = { severity: 'minor', kind: 'figure-interpretation', repair_owner: 'writer',
+    detail: 'Panel G identifies P4, P5 and P6 as ns.', evidence_location: 'Figure 8G, p. 16',
+    completion_condition: 'Identify P4, P5 and P6.', impact: 'The affected lines are missing from the text.' };
+  const { main } = await completedPostrunPublicationFixture(t, 'run_fixture_publish_fig8g', [minor]);
+  await main.user('before-disclosure', '发布');
+  const proposal = await main.step('approve');
+  assert.equal(proposal.status, 'awaiting_approval');
+  assert.equal(proposal.unresolved_minor_issues.length, 1);
+  assert.equal(proposal.unresolved_minor_issues[0].impact, minor.impact);
+  assert.equal(proposal.unresolved_minor_issues[0].evidence_location, minor.evidence_location);
+  await assert.rejects(main.step('approve'), { code: 'APA_OPENCODE_PUBLICATION_APPROVAL_REQUIRED' });
+  await main.user('after-disclosure', '发布');
+  const published = await main.step('approve');
+  assert.equal(published.status, 'published');
+  assert.deepEqual(published.unresolved_minor_issues, proposal.unresolved_minor_issues);
+  assert.deepEqual((await main.step('prepare-publication')).unresolved_minor_issues, proposal.unresolved_minor_issues);
+  assert.deepEqual((await main.step('approve')).unresolved_minor_issues, proposal.unresolved_minor_issues);
+});
 
 test('OpenCode single-paper approve prepares in the same turn and resumes its interrupted queued approval', async t => {
   const runId = 'run_fixture_publish_same_turn';
@@ -3207,7 +3405,7 @@ async function postrunMainSession(t, f, runRoot) {
     await host.prompt(sessionID, id, { text });
     history.push({ type:'user', id, text });
   };
-  await user('activation', '用 APA 阅读 "'+join(directory, 'Clippings', 'paper.pdf')+'"');
+  await user('activation', '用 APA 阅读 "'+f.options.scientificInput.sources[0].path+'"');
   const [key] = host.storage.keys();
   const update = fields => host.storage.set(key, {...host.storage.get(key), ...fields});
   update({runId, runRoot, activationConfirmed:true, state:'restricted'});
@@ -3217,7 +3415,7 @@ async function postrunMainSession(t, f, runRoot) {
 }
 
 async function configurePostrunHost(t, f, runId) {
-  const main = await postrunMainSession(t,f,join(f.root,'runs',runId));
+  const main = await postrunMainSession(t,f,join(f.root,f.runsDirectory ?? 'runs',runId));
   f.postrunMain = main;
   const model = {providerID:'fixture',id:'reader'};
   const properties = Object.fromEntries(['agent','description','prompt','model','sessionID'].map(key=>[key,{type:'string'}]));
@@ -3317,22 +3515,27 @@ async function postrunPublish(t, main, root, complete) {
     proposal:prepared.proposal_sha256,hashes:prepared.hashes,counts:prepared.counts,file_count:prepared.file_count,runtime_module:row}));
 }
 
-for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor', 'explicit-extra-window', 'retry-editor-across-windows', 'registered-extra-window', 'postrun-plugin', 'postrun-minimum']) test('2.4 continues multiple located original-page Results gaps ('+scenario+')', async t => {
+for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor', 'explicit-extra-window', 'retry-editor-across-windows', 'registered-extra-window', 'page-only-results', 'page-outside-prior-scope', 'postrun-plugin', 'postrun-minimum',
+  'abstract-only', 'abstract-ambiguous-page', 'abstract-unverified-source', 'abstract-already-reported']) test('2.4 continues multiple located original-page Results gaps ('+scenario+')', async t => {
   const minimum = scenario === 'postrun-minimum';
   const plugin = scenario === 'postrun-plugin' || minimum;
   const runId = plugin ? 'run_postrun_synthetic' : 'run';
   const retryAcrossWindows=scenario==='retry-editor-across-windows';
-  const registeredExtra=scenario==='registered-extra-window' || plugin;
+  const abstractOnly=scenario.startsWith('abstract-');
+  const pageOnly=scenario.startsWith('page-');
+  const registeredExtra=scenario==='registered-extra-window' || plugin || abstractOnly || pageOnly;
   const registered=scenario==='registered-retry-editor' || registeredExtra;
   const retryEditor=scenario==='retry-editor' || scenario==='registered-retry-editor' || retryAcrossWindows;
   const extraWindow=scenario==='explicit-extra-window' || retryAcrossWindows || registeredExtra;
   const maxTotalCalls=plugin ? 36 : registeredExtra ? 17 : retryAcrossWindows ? 22 : extraWindow ? 20 : registered ? 17 : 16;
   const {f, template, runRoot, session:start, accept} = await startSyntheticDrafting(t, {
     instructionProfile: 'configured-reading-2.4',
+    // Legacy postrun recovery and whole-note review fixtures use their original input contract.
+    revision11: plugin || retryEditor || abstractOnly,
     opencodeFixture:plugin,
     sessionOptions: {runId,includeRepairs:registered,maxCalls:8,maxTotalCalls,
       ...(registered ? {enrichmentPolicy:{sources:[],allow_targeted_methods:false}} : {})},
-    prepareTemplate({presentationCatalog, views}) {
+    prepareTemplate({presentationCatalog, views}, [source]) {
       const second=structuredClone(presentationCatalog.visuals[0]);
       Object.assign(second,{id:'fig-second',path:`Figures/${runId}/figure-second.png`,label:{en:'Fig. 2','zh-CN':'Figure 2'}});
       presentationCatalog.visuals.push(second);
@@ -3343,6 +3546,10 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
           'zh-CN':'面板 a–b；a，旧分布；b，单模型。面板摘要据已登记的结果图索引汇编。'};
         first.chart_types=[{knowledge_id:'method',panel:'a, b',label:{en:'old distribution and single model','zh-CN':'旧分布与单模型'}}];
       }
+      if (abstractOnly) return { evidence:{
+        source_inventory:[{id:source.id,disposition:'assessed',sha256:scenario==='abstract-unverified-source' ? 'sha256:'+'0'.repeat(64) : source.sha256,pages:2}],
+        ...(scenario==='abstract-already-reported' ? {} : {source_abstract:{status:'unavailable',reason:'The original passage was not included in the Evidence handoff.',source:fixtureEvidence.source_abstract.source}}),
+      }};
       if (extraWindow) return { evidence:{author_claims:[{id:'abstract-claim',claim:'The abstract describes the comparison.',status:'supported',attribution:'author_interpretation',
         sources:[{source_id:'paper',locator:{kind:'pdf-page',page:1}}]}]} };
     },
@@ -3362,6 +3569,7 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
   const catalog=JSON.parse(integration.bytes).presentation;
   const issues=catalog.visuals.map(visual=>({
     severity:'material',kind:'result-comparison',detail:'Confirm the comparison displayed in '+visual.id+'.',
+    evidence_location:visual.source_id+' p. '+visual.locator.page+', '+visual.id,completion_condition:'Use the checked groups and direction for '+visual.id+'.',
     repair_owner:'science',affected_languages:['en','zh-CN'],
     repair_scope:{status:'located',section_ids:['findings'],knowledge_ids:[],visual_ids:[visual.id],editor_fields:[],
       ...(registeredExtra ? {chart_panels:[{visual_id:visual.id,panel:'a'},{visual_id:visual.id,panel:'b'}]} : {})},
@@ -3369,7 +3577,12 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
       impact:'May change the result.',severity:'material',owner_role:'results',
       source_kind:'original_page',source_ids:[visual.source_id],target_sections:['findings']},
   }));
-  issues.push({severity:'material',kind:'writing',detail:'Clarify the scope of the conclusion.',repair_owner:'writer',
+  if (pageOnly) for (const issue of issues) {
+    issue.source_refs=[{source_id:'paper',locator:{kind:'pdf-page',page:1}}];
+    issue.repair_scope.visual_ids=[];
+    delete issue.repair_scope.chart_panels;
+  }
+  issues.push({severity:'material',kind:'writing',detail:'Clarify the scope of the conclusion.',evidence_location:'paper p. 1, findings',completion_condition:'Restrict conclusions to the observed groups.',repair_owner:'writer',
     repair_scope:{status:'located',section_ids:['findings'],knowledge_ids:[],visual_ids:[],editor_fields:[]}});
   const scope=issues.slice(0,2).map((issue,index)=>({issue_id:'issue-'+(index+1),gap_id:issue.scientific_gap.id,
     source_ids:issue.scientific_gap.source_ids,visual_ids:issue.repair_scope.visual_ids}));
@@ -3403,7 +3616,7 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
   const resolutions=issues.slice(0,2).map(({scientific_gap:gap,repair_scope:repairScope})=>({gap_id:gap.id,classification:'paper_fact',status:'recovered',
     explanation:'Physical page 1 shows the authorized comparison.',consequence:'Use the original comparison.',
     target_sections:gap.target_sections,source_ids:gap.source_ids,
-    ...(registeredExtra ? {chart_registration:repairScope.chart_panels.map(row=>({...row,status:'unchanged'}))} : {})}));
+    ...(registeredExtra && !pageOnly ? {chart_registration:repairScope.chart_panels.map(row=>({...row,status:'unchanged'}))} : {})}));
   const output={run_id:runId,role:'results',resolutions};
   if (!registered) {
     const wrongPage={...output,visual_corrections:[{visual_id:catalog.visuals[0].id,source_id:catalog.visuals[0].source_id,page:2}]};
@@ -3492,21 +3705,35 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
   const reviewInput=await packet(verifier);
   assert.equal(reviewInput.review_scope,'local');
   if (retryEditor) {
-    assert.ok(reviewInput.presentation.notes.some(note=>note.content.includes('The original pages confirm the revised comparison.')));
-    assert.ok(reviewInput.presentation.notes.some(note=>note.content.includes('原页核对确认修订后的比较。')));
+    const notes = await Promise.all(reviewInput.presentation.notes.map(note=>readFile(note.content_ref.path,'utf8')));
+    assert.ok(notes.some(content=>content.includes('The original pages confirm the revised comparison.')));
+    assert.ok(notes.some(content=>content.includes('原页核对确认修订后的比较。')));
   }
   assert.equal(verifier.summary.budget.total_limit,maxTotalCalls);
   const totalUsed=registered && retryEditor ? 17 : retryEditor ? 16 : 15;
   assert.equal(verifier.summary.budget.total_used,totalUsed);
   if (extraWindow) {
-    const newIssues=issues.slice(0,2).map(({scientific_gap,...issue})=>({...issue,detail:'Check the remaining comparison for '+issue.repair_scope.visual_ids[0],
-      ...(registeredExtra ? {repair_scope:{...issue.repair_scope,chart_panels:issue.repair_scope.chart_panels.slice(0,1)}} : {})}));
+    const newIssues=issues.slice(0,2).map(({scientific_gap,...issue})=>({...issue,detail:'Check the remaining comparison for '+(issue.repair_scope.visual_ids[0] ?? scientific_gap.id),
+      ...(registeredExtra && !pageOnly ? {repair_scope:{...issue.repair_scope,chart_panels:issue.repair_scope.chart_panels.slice(0,1)}} : {})}));
     const abstractSection=revised[0].sections.find(row=>row.module_id==='abstract');
-    newIssues.unshift({severity:'material',kind:'source-fidelity',repair_owner:'writer',detail:'Check the author abstract on physical page 1.',
+    newIssues.unshift({severity:'material',kind:'source-fidelity',repair_owner:'writer',detail:'Check the author abstract on physical page 1.',evidence_location:'paper p. 1, author abstract',completion_condition:'Match the author abstract in its original language.',
       repair_scope:{status:'located',section_ids:[abstractSection.id],knowledge_ids:[],visual_ids:[],editor_fields:[]}});
     const sourceRef=page=>({source_id:'paper',locator:{kind:'pdf-page',page}});
     const limitSection=revised[0].sections.find(row=>row.module_id==='limitations').id;
-    newIssues[2].repair_scope={...newIssues[2].repair_scope,section_ids:['findings',limitSection]};
+    if (pageOnly) {
+      newIssues[0]={...issues[2]};
+      if (scenario==='page-outside-prior-scope') newIssues[1].source_refs=[sourceRef(2)];
+    } else newIssues[2].repair_scope={...newIssues[2].repair_scope,section_ids:['findings',limitSection]};
+    if (abstractOnly) {
+      newIssues[0].kind='abstract-fidelity';
+      newIssues[0].detail=scenario==='abstract-ambiguous-page' ? 'Restore the abstract on physical pp. 1–2.' : 'Restore the author abstract on physical p. 1.';
+      for (const [index,kind] of ['comparison-condition','result-coverage'].entries()) {
+        const issue=newIssues[index+1];
+        issue.kind=kind;
+        issue.repair_owner='writer';
+        delete issue.repair_scope.chart_panels;
+      }
+    }
     const method=template.review.key_nodes.find(node=>node.kind==='method_application');
     const keyNodes=[...template.review.key_nodes.filter(node=>node!==method),
       {...method,section_ids:[...method.section_ids,'findings'],source_refs:[sourceRef(2)]},
@@ -3522,36 +3749,82 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
         await recordRetry(continuation);
       }
     }
-    assert.equal((await submit('review-r2',{...template.review,key_nodes:keyNodes,issues:newIssues},verifier)).status,'completed_with_limits');
+    assert.equal((await submit('review-r2',{...template.review,...fixtureCropFallbacks(reviewInput),key_nodes:keyNodes,issues:newIssues,
+      issue_outcomes:fixtureResolvedIssues(reviewInput).map((row,index)=>({...row,status:'unresolved',
+        ...(row.requirement_outcomes ? {requirement_outcomes:row.requirement_outcomes.map(part=>({...part,status:'unresolved',
+          finding:newIssues[[1,2,0][index]].detail}))} : {}),
+        issue_ids:['issue-'+[2,3,1][index]],finding:newIssues[[1,2,0][index]].detail}))},verifier)).status,'completed_with_limits');
     await restart();
     const terminal=await next();
     assert.equal(terminal.status,'completed_with_limits');
     assert.equal(terminal.summary.budget.total_used,plugin ? 34 : totalUsed);
     const extra=await recordReadingEvent(session,{kind:'inspect-continuation'});
+    if (pageOnly) {
+      if (scenario==='page-outside-prior-scope') {
+        assert.equal(extra.can_continue,false);
+        assert.equal(extra.reason,'READING_FIRST_CONTINUATION_SCIENCE_SCOPE_UNAUTHORIZED');
+        return;
+      }
+      assert.equal(extra.can_continue,true,extra.reason);
+      const scope=extra.original_page_results_repair;
+      assert.deepEqual(scope.map(row=>[row.issue_id,row.visual_ids,row.source_refs]),
+        [['issue-2',[],[sourceRef(1)]],['issue-3',[],[sourceRef(1)]]]);
+      const authorization={authorization_id:'original-page-only',reason:'Check the assigned pages only.',
+        checkpoint_fingerprint:extra.checkpoint_fingerprint,issue_ids:extra.issue_ids,
+        max_additional_calls:extra.required_additional_calls,max_additional_task_calls:extra.required_additional_task_calls,
+        max_additional_review_rounds:1,original_page_results_repair:scope,review_source_scope:extra.review_source_scope};
+      const approve=patch=>recordReadingEvent(session,{kind:'authorize-continuation',authorization:{...authorization,...patch}});
+      await assert.rejects(()=>approve({original_page_results_repair:scope.slice(1)}),/ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
+      assert.equal((await approve({})).status,'authorized');
+      await restart();
+      const action=await next(), packetIn=await packet(action);
+      assert.equal(action.summary.task.id,'enrich-late-results-r3');
+      assert.deepEqual(packetIn.original_page_results_repair.scope,scope);
+      assert.equal(packetIn.chart_registration,undefined);
+      const value={run_id:runId,role:'results',resolutions:packetIn.gaps.map(gap=>({gap_id:gap.id,
+        status:'recovered',classification:'paper_fact',source_ids:gap.source_ids,source_refs:[sourceRef(1)],
+        target_sections:gap.target_sections,explanation:'Checked the assigned page.',consequence:'Keep the comparison.'}))};
+      const wrong=structuredClone(value);
+      wrong.resolutions[0].source_refs=[sourceRef(2)];
+      await assert.rejects(()=>submit('enrich-late-results-r3',wrong,action),/ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
+      await submit('enrich-late-results-r3',value,action);
+      await restart();
+      assert.equal((await next()).summary.task.id,'en-r3');
+      return;
+    }
     assert.equal(extra.can_continue,true,JSON.stringify(extra));
+    if (abstractOnly && scenario!=='abstract-only') {
+      assert.equal(extra.original_page_results_repair,undefined);
+      assert.deepEqual(extra.remaining_task_keys,['en-r3','zh-CN-r3','presentation-r3','review-r3']);
+      return;
+    }
     assert.deepEqual(extra.remaining_task_keys,['enrich-late-results-r3','en-r3','zh-CN-r3','presentation-r3','review-r3']);
     assert.deepEqual(extra.tasks.map(task=>task.role),['results','english-writer','translation','reading-editor','independent-verifier']);
     assert.equal(extra.required_additional_calls,registeredExtra ? 3 : 0);
     assert.equal(extra.required_additional_task_calls,4);
     assert.equal(extra.max_additional_review_rounds,1);
     const approvedScope=extra.original_page_results_repair;
-    assert.equal(approvedScope.length,3);
-    assert.deepEqual(approvedScope.map(item=>item.source_refs),registeredExtra
+    assert.equal(approvedScope.length,abstractOnly ? 1 : 3);
+    assert.deepEqual(approvedScope.map(item=>item.source_refs),abstractOnly ? [[sourceRef(1)]] : registeredExtra
       ? [[sourceRef(1)],[sourceRef(1)],[sourceRef(1)]] : [[sourceRef(1)],[sourceRef(1),sourceRef(2)],[sourceRef(1),sourceRef(2)]]);
-    if (registeredExtra) assert.deepEqual(approvedScope.slice(1).map(item=>item.chart_panels),newIssues.slice(1).map(issue=>issue.repair_scope.chart_panels));
+    if (registeredExtra && !abstractOnly) assert.deepEqual(approvedScope.slice(1).map(item=>item.chart_panels),newIssues.slice(1).map(issue=>issue.repair_scope.chart_panels));
     assert.deepEqual(approvedScope[0].visual_ids,[]);
     assert.equal(extra.issues[0].repair_owner,'writer');
     const localApproval={authorization_id:'second-local-window', reason:'Approve Results checks plus one extra local review.',
       checkpoint_fingerprint:extra.checkpoint_fingerprint,issue_ids:extra.issue_ids,max_additional_calls:registeredExtra ? 3 : 0,
-      max_additional_task_calls:4,max_additional_review_rounds:1,original_page_results_repair:approvedScope};
+      max_additional_task_calls:4,max_additional_review_rounds:1,original_page_results_repair:approvedScope,
+      review_source_scope:extra.review_source_scope};
     const approve=changes=>recordReadingEvent(session,{kind:'authorize-continuation',authorization:{...localApproval,...changes}});
     await assert.rejects(()=>approve({max_additional_task_calls:3}),/AUTHORIZATION_INVALID/);
-    await assert.rejects(()=>approve({max_additional_review_rounds:0}),/SCIENCE_SCOPE_UNAUTHORIZED/);
+    await assert.rejects(()=>approve({max_additional_review_rounds:0}),abstractOnly
+      ? /CONTINUATION_(?:AUTHORIZATION_INVALID|REVIEW_REQUIRED)|ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/
+      : /SCIENCE_SCOPE_UNAUTHORIZED/);
     await assert.rejects(()=>approve({original_page_results_repair:approvedScope.slice(1)}),/ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
     if (registeredExtra) {
       await assert.rejects(()=>approve({max_additional_calls:2}),/BUDGET_INSUFFICIENT/);
       const expanded=structuredClone(approvedScope);
-      expanded[1].chart_panels.push({visual_id:catalog.visuals[0].id,panel:'b'});
+      if (abstractOnly) expanded[0].source_refs.push(sourceRef(2));
+      else expanded[1].chart_panels.push({visual_id:catalog.visuals[0].id,panel:'b'});
       await assert.rejects(()=>approve({original_page_results_repair:expanded}),/ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
     }
     assert.equal((await next()).summary.budget.total_used,plugin ? 34 : totalUsed);
@@ -3605,6 +3878,14 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
       explanation:'The assigned page supports this revised explanation.',consequence:'Read the source accurately.',
       target_sections:gap.target_sections,source_ids:gap.source_ids,source_refs:approvedScope.find(row=>row.gap_id===gap.id).source_refs,
       ...(approvedScope.find(row=>row.gap_id===gap.id).chart_panels ? {chart_registration:approvedScope.find(row=>row.gap_id===gap.id).chart_panels.map(row=>({...row,status:'unchanged'}))} : {})}));
+    const abstractText='A synthetic study compares two groups. The abstract ends here.';
+    if (abstractOnly) {
+      assert.equal(newInput.chart_registration,undefined);
+      assert.equal(newInput.original_page_results_repair.review_issues.length,1);
+      assert.match(newInput.original_page_results_repair.result_contract,/complete author abstract verbatim/);
+      newerResults[0].explanation=abstractText;
+      newerResults[0].consequence=abstractText;
+    }
     if (plugin) {
       newerResults[1].explanation = 'The error axis increases upwards. Lower error indicates better performance. The green marker is approximately 2.0234.';
       newerResults[2].explanation = 'Each category has one aggregate bar per model. The separate proportion panel increases along the horizontal axis.';
@@ -3614,7 +3895,7 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
     await assert.rejects(()=>submit('enrich-late-results-r3',{run_id:runId,role:'results',resolutions:badRef},newer),/ORIGINAL_PAGE_RESULTS_REPAIR_INVALID/);
     const revisedPresentation=structuredClone(template.presentationCatalog);
     const output={run_id:runId,role:'results',resolutions:newerResults};
-    if (registeredExtra) {
+    if (registeredExtra && !abstractOnly) {
       const [first,second]=revisedPresentation.visuals;
       const finding=revisedPresentation.map.findings.find(row=>row.section_id==='findings');
       const [summary,chartLabel,findingLabel]=[ `visuals/${first.id}/caption`, `visuals/${first.id}/chart_types/0/label`, `map/findings/${finding.id}/label` ];
@@ -3639,8 +3920,17 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
     await restart();
     const v3=revised.map(view=>({...view,enrichment_consumption:[...resolutions,...newerResults].map(answer=>({gap_id:answer.gap_id,
       section_heading:view.sections.find(item=>item.id===answer.target_sections[0]).heading}))}));
-    if (registeredExtra) v3[1]=originalLanguageFixtureViews(v3,revisedPresentation,'en')[1];
-    await submit('en-r3',v3[0]);
+    if (abstractOnly) {
+      v3[0].sections=v3[0].sections.map(row=>row.id===abstractSection.id ? {...row,paragraphs:[abstractText]} : row);
+      v3[1].sections=v3[1].sections.map(row=>row.id===abstractSection.id ? {...row,paragraphs:['一项合成研究比较两组。摘要到此结束。']} : row);
+      const writer=await next(), writerInput=await packet(writer);
+      assert.deepEqual(writerInput.enrichment_context.resolutions.find(row=>row.gap_id===approvedScope[0].gap_id),newerResults[0]);
+      assert.match(await readFile(writer.arguments.prompt,'utf8'),/preserve every sentence verbatim/);
+      await submit('en-r3',v3[0],writer);
+    } else {
+      if (registeredExtra) v3[1]=originalLanguageFixtureViews(v3,revisedPresentation,'en')[1];
+      await submit('en-r3',v3[0]);
+    }
     if (plugin) await postrunTranslationRepair(t, {session,runRoot,runId,source:v3[0],target:v3[1],action:await next()});
     else await submit('zh-CN-r3',v3[1]);
     const latestEditor={...template.editor,views_fingerprint:readingFirstViewsFingerprint(v3)};
@@ -3683,18 +3973,26 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
     const extraVerifier=await next(), extraInput=await packet(extraVerifier);
     assert.equal(extraInput.review_scope,'local');
     assert.deepEqual(extraInput.review_source_refs,registeredExtra ? [sourceRef(1)] : [sourceRef(1),sourceRef(2)]);
+    assert.deepEqual(extraInput.review_source_scope,extra.review_source_scope);
+    if (abstractOnly) {
+      assert.deepEqual(extraInput.enrichment_context.resolutions.find(row=>row.gap_id===approvedScope[0].gap_id),newerResults[0]);
+      assert.equal(extraInput.issues.length,3);
+    }
     assert.equal(extraVerifier.summary.budget.total_used,plugin ? 40 : maxTotalCalls+(registeredExtra ? 3 : 0));
     assert.equal(extraVerifier.summary.budget.total_limit,maxTotalCalls+(plugin ? 7 : registeredExtra ? 3 : 0));
-    const finalReview = plugin ? {...template.review,issues:[
-      {severity:'minor',kind:'figure-wording',detail:'Distinguish increasing axis values from decreasing error as the preferred direction.'},
-      {severity:'minor',kind:'figure-reading',detail:'Label the value read from the green marker as approximate.'},
-      {severity:'minor',kind:'figure-wording',detail:'Identify the horizontal proportion axis.'},
+    const finalReview = plugin ? {...template.review,new_issue_ids:['issue-1','issue-2','issue-3'],issues:[
+      {severity:'minor',kind:'figure-wording',detail:'Distinguish increasing axis values from decreasing error as the preferred direction.',
+        repair_owner:'writer',evidence_location:'Findings, first figure axis',impact:'Axis direction can be confused with the error criterion.'},
+      {severity:'minor',kind:'figure-reading',detail:'Label the value read from the green marker as approximate.',
+        repair_owner:'writer',evidence_location:'Findings, first figure green marker',impact:'The note implies more precision than the graph supplies.'},
+      {severity:'minor',kind:'figure-wording',detail:'Identify the horizontal proportion axis.',
+        repair_owner:'writer',evidence_location:'Findings, first figure horizontal axis',impact:'Readers have to infer which axis presents proportions.'},
     ]} : template.review;
-    assert.equal((await submit('review-r3',finalReview,extraVerifier)).status,'reading_complete');
+    assert.equal((await submit('review-r3',{...finalReview,...fixtureCropFallbacks(extraInput),issue_outcomes:fixtureResolvedIssues(extraInput)},extraVerifier)).status,'reading_complete');
     await restart();
     const complete=await next();
     assert.equal(complete.status,'reading_complete');
-    if (registeredExtra) {
+    if (registeredExtra && !abstractOnly) {
       const source=await inspectReadingFirstPublicationSource(complete.publication_source);
       assert.deepEqual(source.presentation.visuals[0].caption,revisedPresentation.visuals[0].caption);
       assert.deepEqual(source.presentation.visuals[0].chart_types,revisedPresentation.visuals[0].chart_types);
@@ -3711,7 +4009,7 @@ for (const scenario of ['initial-only', 'retry-editor', 'registered-retry-editor
     assert.equal((await readOwnedArtifact({artifactRoot:runRoot,artifactId:'reading-review-r2'})).receipt.role,'independent-verifier');
     return;
   }
-  assert.equal((await submit('review-r2',template.review,verifier)).status,'reading_complete');
+  assert.equal((await submit('review-r2',{...template.review,...fixtureCropFallbacks(reviewInput),issue_outcomes:fixtureResolvedIssues(reviewInput)},verifier)).status,'reading_complete');
   await restart();
   const complete=await next();
   assert.equal(complete.status,'reading_complete');
@@ -4265,4 +4563,591 @@ for (const superseded of [false,true]) test('the committed paper rejects continu
   const inspection=await readingRuntime.inspectReadingFirstContinuation({controller:run.controller});
   assert.equal(inspection.reason,'READING_FIRST_CONTINUATION_PUBLISHED');
   await assert.rejects(()=>readingRuntime.authorizeReadingFirstContinuation({controller:run.controller,authorization:{authorization_id:'denied'}}),/CONTINUATION_PUBLISHED/);
+});
+
+test('1.2 scoped Editor intake binds repaired targets to the submitted bytes and recovers its pending Verifier', async t => {
+  const {f,template,session,runRoot,accept} = await startSyntheticDrafting(t,{
+    useDefaultProfile:true,opencodeFixture:true,sessionOptions:{includeRepairs:true,maxCalls:8,maxTotalCalls:16},
+  });
+  const next = () => nextReadingAction(session);
+  const packet = async action => JSON.parse((await readFile(action.arguments.prompt,'utf8')).split('\n\n').at(-1));
+  const submit = async (key,value) => accept(session,await next(),key,value);
+  await submit('zh-CN',template.views[1]);
+  await submit('presentation',template.editor);
+  await recordReadingEvent(session,{kind:'render-assets',renderOptions:{}});
+  const issue = {severity:'material',kind:'editor-overview',repair_owner:'editor',
+    detail:'The overview mislabels the comparison group.',evidence_location:'Figure 1',completion_condition:'Name the correct group.',
+    repair_scope:{status:'located',section_ids:['findings'],knowledge_ids:[],visual_ids:[],editor_fields:[]},
+    repair_requirements:[{requirement_id:'overview-group',repair_owner:'editor',target:{kind:'section',id:'findings'},
+      completion_condition:'Name the correct group in the overview.'}],
+  };
+  const firstReview = await next();
+  const firstReviewBytes = (await readFile(firstReview.arguments.prompt)).length;
+  assert.equal((await accept(session,firstReview,'review',{...template.review,issues:[issue]})).status,'revision_required');
+  const edit = await next();
+  const payload = await packet(edit);
+  assert.equal(payload.revision_submission_profile,'reading-revision-1.2');
+  assert.equal(payload.views,undefined);
+  assert.equal(payload.prior_editor,undefined);
+  assert.equal(payload.view_receipts,undefined);
+  assert.ok(payload.editor_validation_input.sha256);
+  assert.deepEqual(payload.editor_primary_issues,[0]);
+  const revised = structuredClone(template.editor);
+  revised.languages.en.overview[0].text='Use the first comparison group.';
+  revised.languages['zh-CN'].overview[0].text='取第一比较组。';
+  const [requirement] = payload.repair_requirements;
+  const declarations = [{review_receipt_fingerprint:requirement.review_receipt_fingerprint,issue_id:requirement.issue_id,
+    requirement_id:requirement.requirement_id,before_location:requirement.locator_prefix,after_location:requirement.locator_prefix+'#overview',
+    status:'addressed',evidence_location:'Figure 1'}];
+  const editPath = join(runRoot,'native','presentation-r2.json');
+  const raw = JSON.stringify(revised);
+  const event = {kind:'result',action_id:edit.action_id,observation:observe(edit)};
+  await recordReadingEvent(session,{...event,kind:'host_observation'});
+  await writeFile(editPath,raw);
+  await assert.rejects(()=>recordReadingEvent(session,event),{code:'READING_REPAIR_DECLARATIONS_REQUIRED'});
+  const digest = createHash('sha256').update(edit.action_id).digest('hex');
+  const receiptRoot = join(runRoot,'control','repair-declarations');
+  await mkdir(receiptRoot,{recursive:true});
+  const receiptPath = join(receiptRoot,digest+'.json');
+  await writeFile(receiptPath,JSON.stringify({format:'reading-repair-declarations-1.0',action_id:edit.action_id,
+    task_id:edit.summary.task.id,artifact_fingerprint:'sha256:'+createHash('sha256').update(raw).digest('hex'),declarations}));
+  revised.languages.en.overview[0].text = 'Use the second comparison group.';
+  await writeFile(editPath,JSON.stringify(revised));
+  await assert.rejects(()=>recordReadingEvent(session,event),{code:'READING_REPAIR_DECLARATION_BINDING_INVALID'});
+  await writeFile(editPath,raw);
+  assert.equal((await recordReadingEvent(session,event)).status,'pending_review');
+  const verifier = await next();
+  const reviewInput = await packet(verifier);
+  assert.equal(reviewInput.presentation.notes,undefined);
+  assert.equal(reviewInput.repair_declaration_notes[0].requirement_id,'overview-group');
+  assert.equal(reviewInput.review_read_targets.every(row=>row.issue_id==='issue-1'),true);
+  const reviewEvent = {kind:'result',action_id:verifier.action_id,observation:observe(verifier)};
+  await recordReadingEvent(session,{...reviewEvent,kind:'host_observation'});
+  const fragment = reviewInput.review_read_targets[0].content_ref;
+  const expectedFragment = await readFile(fragment.path);
+  await writeFile(fragment.path,Buffer.concat([expectedFragment,Buffer.from(' ')]));
+  await assert.rejects(async()=>{
+    const tampered = await resumeReadingSession({runRoot});
+    await recordReadingEvent(tampered,{kind:'runtime-evidence',hostProfile:f.profile,evidence:f.evidence});
+    await nextReadingAction(tampered);
+  }, /READING_FIRST_REVIEW_BASELINE_CHANGED/);
+  await writeFile(fragment.path,expectedFragment);
+  const resumed = await resumeReadingSession({runRoot});
+  await recordReadingEvent(resumed,{kind:'runtime-evidence',hostProfile:f.profile,evidence:f.evidence});
+  const pending = await nextReadingAction(resumed);
+  assert.equal(pending.action,'wait');
+  assert.equal(pending.action_id,verifier.action_id);
+  await writeFile(join(runRoot,'native','review-r2.json'),JSON.stringify({...template.review,issue_outcomes:fixtureResolvedIssues(reviewInput)}));
+  await recordReadingEvent(resumed,reviewEvent);
+  assert.equal((await nextReadingAction(resumed)).status,'reading_complete');
+  t.diagnostic(JSON.stringify({first_review_instruction_bytes:firstReviewBytes,
+    local_review_instruction_bytes:(await readFile(verifier.arguments.prompt)).length,
+    affected_objects:reviewInput.rendered_changes.length,allowed_original_pages:reviewInput.review_source_refs.length,
+    note:'Synthetic host receipts. Model read bytes and behavioral recovery were not run.'}));
+});
+
+test('1.2 bounded Verifier survives tenfold unrelated merge drafts, two local rounds and publication preparation', async t => {
+  const cox = { en:'Cox proportional hazards regression','zh-CN':'Cox 比例风险回归' };
+  const kaplan = { en:'Kaplan–Meier estimator','zh-CN':'Kaplan–Meier 估计量' };
+  const fromTitle = (value, key, id) => ({id,canonical_key:key,title:value,aliases:[value.en]});
+  const primary = fromTitle(cox,'cox-model-example','method');
+  const secondary = fromTitle(kaplan,'kaplan-meier-example','curve-summary');
+  async function seedRegistry(vaultRoot, distractions) {
+    const vault = await readingFirstIndexFixture(t,{suffix:'b',vaultRoot});
+    vault.generation.shared_nodes = [...vault.generation.shared_nodes];
+    const draft = (id,alias,definition) => {
+      const path = 'Wiki/methods/' + id + '.md';
+      const bytes = Buffer.from('---\npipeline_version: "3.0"\ntype: method\nknowledge_id: ' + id
+        + '\ncanonical_key: ' + id + '\naliases: [' + JSON.stringify(alias) + ']\n---\n\n# ' + id + '\n\n' + definition + '\n');
+      vault.generation.shared_nodes.push({entity_id:id,path});
+      vault.generation.objects.push({path,kind:'support',sha256:'sha256:'+createHash('sha256').update(bytes).digest('hex')});
+      vault.files.push({path,kind:'support',bytes});
+    };
+    draft('cox-partial-likelihood',cox.en,'Partial likelihood evaluates the relative risk contributions at observed event times.');
+    for (let i=1;i<=distractions;i++) draft('kaplan-curves-'+i,kaplan.en,
+      'UnrelatedScopeMarker' + i + ' is a synthetic description of survival curve reconstruction.');
+    await vault.save(vault.build());
+  }
+  async function runVariant(localTest, distractions) {
+    const {f,template,session:start,runRoot,accept} = await startSyntheticDrafting(localTest,{
+      useDefaultProfile:true,sessionOptions:{includeRepairs:true,maxCalls:8,maxTotalCalls:18},
+      prepareTemplate({presentationCatalog,views}) {
+        Object.assign(presentationCatalog.knowledge[0],primary,{paragraphs:{
+          en:['Event contributions define partial likelihood under proportional hazards.'],
+          'zh-CN':['比例风险模型的部分似然由事件时点的贡献构成。'],
+        }});
+        presentationCatalog.knowledge.push({...structuredClone(presentationCatalog.knowledge[0]),...secondary,paragraphs:{
+          en:['Product-limit estimation multiplies successive conditional survival fractions.'],
+          'zh-CN':['乘积限估计依次相乘各时点的条件生存比例。'],
+        }});
+        for (const view of views) {
+          view.placements.knowledge.push({...view.placements.knowledge[0],id:secondary.id});
+        }
+      },
+    });
+    await seedRegistry(f.root,distractions);
+    let session=start;
+    const next = ()=>nextReadingAction(session);
+    const submit = async (action,value)=>accept(session,action,action.summary.task.id,value);
+    const extract = async action => {
+      const instruction = await readFile(action.arguments.prompt,'utf8');
+      assert.doesNotMatch(instruction,/UnrelatedScopeMarker|kaplan-curves-/);
+      return {bytes:Buffer.byteLength(instruction),packet:JSON.parse(instruction.split('\n\n').at(-1))};
+    };
+    const sectionScope = {status:'located',section_ids:['findings'],knowledge_ids:['method'],visual_ids:[],editor_fields:[]};
+    const issue = {severity:'material',kind:'knowledge-identity',repair_owner:'editor',
+      detail:'The overview conflates the proportional hazards model with its estimation criterion.',
+      evidence_location:'Methods summary',completion_condition:'Keep the model and the estimation criterion distinct.',
+      repair_scope:sectionScope,repair_requirements:[{requirement_id:'overview-definition',repair_owner:'editor',
+        target:{kind:'section',id:'findings'},completion_condition:'Identify the modelling framework separately.'}]};
+    await submit(await next(),template.views[1]);
+    await submit(await next(),template.editor);
+    await recordReadingEvent(session,{kind:'render-assets',renderOptions:{}});
+    const first = await next(), firstInput = await extract(first);
+    assert.equal(firstInput.packet.presentation.knowledgeMergeCandidates,undefined);
+    const manifestPath = join(runRoot,'science','results-resources.json');
+    const originalManifest = await readFile(manifestPath);
+    const [original] = JSON.parse(originalManifest).resources;
+    const secondaryIssue = {severity:'material',kind:'layout',repair_owner:'renderer',
+      detail:'The bottom of the registered chart is cut off.',evidence_location:'Figure 1, page 1',
+      completion_condition:'Display the complete panel in both languages.',
+      source_refs:[{source_id:original.source_id,locator:original.locator}],
+      affected_paths:firstInput.packet.presentation.notes.map(note=>note.path),
+      repair_scope:{...sectionScope,knowledge_ids:[],visual_ids:[original.id]}};
+    assert.equal((await submit(first,{...template.review,issues:[issue,secondaryIssue]})).status,'revision_required');
+    const resources_root = join(runRoot,'resources','renderer-repair');
+    await mkdir(resources_root);
+    const bytes = Buffer.from('synthetic complete chart with both axes');
+    const replacement = {...original, path:'Figures/run/complete-chart.png',source_path:join(resources_root,'complete-chart.png'),
+      byte_length:bytes.length,sha256:'sha256:'+createHash('sha256').update(bytes).digest('hex'),
+      locator:{...original.locator,rect:[0,0,100,100]}};
+    await writeFile(replacement.source_path,bytes);
+    await recordReadingEvent(session,{kind:'renderer-repair',resourceRepair:{resources_root,resources:[replacement]}});
+    const editor = structuredClone(template.editor);
+    editor.languages.en.overview[0].text='The first group uses the proportional hazards model.';
+    editor.languages['zh-CN'].overview[0].text='第一组使用比例风险模型。';
+    await submit(await next(),editor);
+    const second = await next(), secondInput = await extract(second);
+    const relevant = {knowledge_id:'method',registered_path:'Wiki/methods/cox-partial-likelihood.md'};
+    const matches = packet => packet.presentation.knowledgeMergeCandidates.map(({knowledge_id,registered_path})=>({knowledge_id,registered_path}));
+    assert.deepEqual(matches(secondInput.packet),[relevant]);
+    assert.equal(secondInput.packet.presentation.notes,undefined);
+    assert.equal(secondInput.packet.support_note_files,undefined);
+    assert.deepEqual(secondInput.packet.review_issue_refs.map(ref=>ref.issue_id),['issue-1','issue-2']);
+    const unresolved = fixtureResolvedIssues(secondInput.packet);
+    Object.assign(unresolved[0],{status:'unresolved',issue_ids:['issue-1']});
+    unresolved[0].requirement_outcomes[0].status='unresolved';
+    unresolved[0].requirement_outcomes[0].finding='The estimation criterion still needs its own explanation.';
+    assert.equal((await submit(second,{...template.review,issues:[issue],issue_outcomes:unresolved})).status,'completed_with_limits');
+    session = await resumeReadingSession({runRoot});
+    await recordReadingEvent(session,{kind:'runtime-evidence',hostProfile:f.profile,evidence:f.evidence});
+    const proposal = await recordReadingEvent(session,{kind:'inspect-continuation'});
+    assert.equal(proposal.can_continue,true,JSON.stringify(proposal));
+    const {checkpoint_fingerprint,issue_ids,review_source_scope,required_additional_calls,required_additional_task_calls,max_additional_review_rounds} = proposal;
+    assert.equal((await recordReadingEvent(session,{kind:'authorize-continuation',authorization:{
+      authorization_id:'scoped-synthetic-followup',reason:'Authorize one local follow-up for the remaining overlap.',
+      checkpoint_fingerprint,issue_ids,review_source_scope,max_additional_calls:required_additional_calls,
+      max_additional_task_calls:required_additional_task_calls,max_additional_review_rounds,
+    }})).status,'authorized');
+    editor.languages.en.overview[0].text='The first group uses the proportional hazards model, fitted by partial likelihood.';
+    editor.languages['zh-CN'].overview[0].text='第一组使用比例风险模型，以部分似然拟合。';
+    await submit(await next(),editor);
+    const third = await next(), thirdInput = await extract(third);
+    assert.deepEqual(matches(thirdInput.packet),[relevant]);
+    assert.deepEqual(thirdInput.packet.review_issue_refs.map(ref=>ref.detail),[issue.detail]);
+    assert.ok(thirdInput.packet.rendered_changes.some(row=>row.fragments.some(fragment=>fragment.before.includes('first group uses'))));
+    assert.ok(!thirdInput.packet.rendered_changes.some(row=>row.fragments.some(fragment=>
+      fragment.before.includes(template.editor.languages.en.overview[0].text))));
+    assert.equal((await submit(third,{...template.review,issue_outcomes:fixtureResolvedIssues(thirdInput.packet)})).status,'reading_complete');
+    const done = await next();
+    const {recipe,results_resource_manifest} = await inspectReadingFirstPublicationSource(done.publication_source);
+    const baselines = recipe.checkpoint.state.request_entries.filter(row=>row.request.task.role==='independent-verifier');
+    const baselineCounts = baselines.map(row=>row.payload.presentation.knowledgeMergeCandidates.length);
+    assert.deepEqual(baselineCounts,[distractions+1,distractions+1,distractions+1]);
+    assert.deepEqual(await readFile(manifestPath),originalManifest);
+    assert.equal(results_resource_manifest.resource_repair.resources[0].id,original.id);
+    assert.ok(recipe.candidate.notes.every(note=>note.content.includes('complete-chart.png') && !note.content.includes('figure.png')));
+    const {resolvePublicationResources} = await import('../../scripts/v3/reading-resource-handoff.mjs');
+    const recovered = await resolvePublicationResources({source:done.publication_source,vaultRoot:f.root,run:'run'});
+    assert.ok(recovered.resources.some(row=>row.path===replacement.path && row.sha256===replacement.sha256));
+    assert.ok(!recovered.resources.some(row=>row.path===original.path));
+    const source = f.options.scientificInput.sources[0];
+    const options = {source:done.publication_source,vaultRoot:f.root,evidenceMode:'synthetic',resources:[
+      {path:'Clippings/paper.pdf',source_path:source.path,sha256:source.sha256,byte_length:source.byte_length},
+      ...results_resource_manifest.resource_repair.resources.map(({path,source_path,sha256,byte_length})=>({path,source_path,sha256,byte_length})),
+    ]};
+    const dryRun = await prepareReadingFirstPublication(options);
+    assert.equal(dryRun.status,'dry_run');
+    assert.equal(dryRun.business_writes,0);
+    if (distractions===10) {
+      const {presentation,support_note_files} = baselines.at(-1).payload;
+      for (const ref of [support_note_files[0],presentation.generated_assets[0].content_ref]) {
+        assert.ok(ref?.path);
+        const baseline = await readFile(ref.path);
+        try {
+          await writeFile(ref.path,Buffer.concat([baseline,Buffer.from(' ')]));
+          await assert.rejects(()=>prepareReadingFirstPublication(options),{code:'READING_FIRST_PUBLICATION_DEPENDENCY_CHANGED'});
+        } finally { await writeFile(ref.path,baseline); }
+      }
+    }
+    const roundInputs = [firstInput,secondInput,thirdInput];
+    const metric = {irrelevant_candidates:distractions,complete_baseline_candidates:baselineCounts,
+      instruction_bytes:roundInputs.map(row=>row.bytes),
+      comparison_score_bytes:roundInputs.map(({packet})=>(packet.presentation.knowledgeMergeCandidates ?? []).reduce(
+        (sum,row)=>sum+(typeof row.bm25_score==='number' ? Buffer.byteLength(JSON.stringify(row.bm25_score)) : 0),0)),
+      permitted_pages:roundInputs.map(row=>row.packet.review_source_refs?.length ?? null),
+      scoped_objects:roundInputs.map(row=>row.packet.rendered_changes?.length ?? null),
+      dispatches:done.summary.budget.initial_dispatches,continuations:done.summary.budget.continuations};
+    localTest.diagnostic(JSON.stringify(metric));
+    return metric;
+  }
+  const ordinary = await runVariant(t,1), expanded = await runVariant(t,10);
+  const withoutScores = metric => metric.instruction_bytes.map((count,index)=>count-metric.comparison_score_bytes[index]);
+  assert.deepEqual(withoutScores(expanded),withoutScores(ordinary));
+  assert.deepEqual(expanded.scoped_objects,ordinary.scoped_objects);
+});
+
+for (const cropOnly of [false, true]) test(cropOnly ? 'local review records its assigned crop and prior evidence when original pages are unavailable'
+  : 'local review freezes the approved pages for each reused issue ID', async t => {
+  const retainedSource = cropOnly ? undefined : process.env.APA_REVIEW_SCOPE_LIVE_SOURCE;
+  const { f, template, session, runRoot, accept } = await startSyntheticDrafting(t, {
+    useDefaultProfile: true, sessionOptions: { includeRepairs: true, maxCalls: 8, maxTotalCalls: 22 }, retainedSource,
+  });
+  const next = () => nextReadingAction(session);
+  const submit = async (task, value, action) => accept(session, action ?? await next(), task, value);
+  const instruction = action => action.arguments.prompt ?? action.arguments.message;
+  const packet = async action => JSON.parse((await readFile(instruction(action), 'utf8')).split('\n\n').at(-1));
+  const sourceRef = page => ({ source_id: 'paper', locator: { kind: 'pdf-page', page } });
+  const issue = (kind, pages) => ({ severity: 'material', kind, repair_owner: 'editor',
+    detail: 'Correct the overview location for ' + kind + '.', evidence_location: pages.length ? pages.map(page => 'physical page ' + page).join(', ') : 'The supplied figure crop.',
+    completion_condition: 'The overview uses the supported comparison.', ...(pages.length ? { source_refs: pages.map(sourceRef) } : {}),
+    repair_scope: { status: 'located', section_ids: ['findings'], knowledge_ids: [], visual_ids: pages.length ? [] : ['fig-one'], editor_fields: [] },
+  });
+  const authorize = async (pages, olderScope) => {
+    const proposal = await recordReadingEvent(session, { kind: 'inspect-continuation' });
+    assert.equal(proposal.can_continue, true, JSON.stringify(proposal));
+    assert.deepEqual(proposal.issue_ids, ['issue-1']);
+    assert.deepEqual(proposal.review_source_scope.map(row => row.source_refs), [pages.map(sourceRef)]);
+    const { checkpoint_fingerprint, issue_ids, review_source_scope, required_additional_calls, required_additional_task_calls, max_additional_review_rounds } = proposal;
+    const authorization = { checkpoint_fingerprint, issue_ids, review_source_scope,
+      authorization_id: 'confirm-' + pages[0], reason: 'Synthetic recheck of specified original pages.',
+      max_additional_calls: required_additional_calls, max_additional_task_calls: required_additional_task_calls, max_additional_review_rounds };
+    if (olderScope) await assert.rejects(() => recordReadingEvent(session, { kind: 'authorize-continuation',
+      authorization: { ...authorization, review_source_scope: olderScope } }), { code: 'READING_FIRST_REVIEW_SOURCE_APPROVAL_INVALID' });
+    const accepted = await recordReadingEvent(session, { kind: 'authorize-continuation', authorization });
+    assert.equal(accepted.status, 'authorized', JSON.stringify(accepted));
+    return review_source_scope;
+  };
+  const edit = async (round, description) => {
+    const editor = structuredClone(template.editor);
+    for (const language of ['en', 'zh-CN']) editor.languages[language].overview[0].text = description[language];
+    assert.equal((await submit('presentation-r' + round, editor)).status, 'pending_review');
+    return next();
+  };
+  await submit('zh-CN', template.views[1]);
+  await submit('presentation', template.editor);
+  await recordReadingEvent(session, { kind: 'render-assets', renderOptions: {} });
+  const initialIssue = issue('abstract-fidelity', [1]);
+  if (cropOnly) delete initialIssue.repair_owner;
+  const initial = await submit('review', { ...template.review, issues: [initialIssue] });
+  if (cropOnly) {
+    assert.equal(initial.status, 'review_unroutable');
+    const routed = await recordReadingEvent(session, { kind: 'annotate-review-scope',
+      annotations: [{ issue_id: 'issue-1', fields: { repair_owner: 'editor' } }] });
+    assert.equal(routed.status, 'revision_required');
+  }
+  const firstScope = await authorize([1]);
+  const secondReview = await edit(2, { en: 'The abstract describes the supported comparison.', 'zh-CN': '摘要说明有证据支持的比较。' });
+  const secondInput = await packet(secondReview);
+  assert.deepEqual(secondInput.review_source_scope, firstScope);
+  assert.deepEqual(secondInput.review_source_refs, [sourceRef(1)]);
+  const figurePages = cropOnly ? [] : [16, 17];
+  const remaining = {...issue('figure-interpretation', figurePages),
+    changed_target_ids:['section:findings#en'],change_impact:'The replacement overview compare groups without the relevant figure conditions.'};
+  await submit('review-r2', { ...template.review, issues: [remaining],
+    issue_outcomes: fixtureResolvedIssues(secondInput), new_issue_ids: ['issue-1'] }, secondReview);
+  const secondScope = await authorize(figurePages, firstScope);
+  const thirdReview = await edit(3, { en: 'Figure 8 identifies the conditions for the supported comparison.', 'zh-CN': '图 8 标明了该比较所用的条件。' });
+  const thirdInput = await packet(thirdReview);
+  assert.deepEqual(thirdInput.review_source_scope, secondScope);
+  assert.deepEqual(thirdInput.review_source_refs, figurePages.map(sourceRef));
+  assert.deepEqual(thirdInput.review_source_limits, cropOnly ? [{
+    review_receipt_fingerprint: secondScope[0].review_receipt_fingerprint, issue_id: 'issue-1',
+    missing_source_location: secondScope[0].missing_source_location,
+  }] : []);
+  assert.notEqual(firstScope[0].review_receipt_fingerprint, secondScope[0].review_receipt_fingerprint);
+  assert.equal(thirdInput.review_issue_refs[0].review_receipt_fingerprint, secondScope[0].review_receipt_fingerprint);
+  if (retainedSource) {
+    const proof = { project_root: f.root, run_root: runRoot, instruction_paths: [instruction(secondReview), instruction(thirdReview)],
+      sources: thirdInput.sources, source_scopes: [firstScope, secondScope] };
+    await writeFile(join(f.root, 'formal-verifier-pages.json'), JSON.stringify(proof, null, 2));
+    t.diagnostic(JSON.stringify(proof));
+  }
+  const receipt = { ...template.review, issue_outcomes: fixtureResolvedIssues(thirdInput) };
+  if (cropOnly) {
+    assert.equal(thirdInput.review_crop_assignments.length, 1);
+    const [assignment] = thirdInput.review_crop_assignments;
+    assert.deepEqual(assignment.crop_paths, ['Figures/run/figure.png']);
+    await assert.rejects(() => submit('review-r3', receipt, thirdReview), { code: 'READING_FIRST_REVIEW_CROP_FALLBACK_REQUIRED' });
+    receipt.review_crop_fallbacks = [{ ...assignment, prior_review_evidence: 'The accepted review located the comparison in the supplied figure crop.' }];
+  }
+  assert.equal((await submit('review-r3', receipt, thirdReview)).status, 'reading_complete');
+  if (cropOnly) {
+    const accepted = JSON.parse((await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'reading-review-r3' })).bytes);
+    assert.deepEqual(accepted.review_crop_fallbacks, receipt.review_crop_fallbacks);
+    const initialReview = JSON.parse((await readOwnedArtifact({ artifactRoot: runRoot, artifactId: 'reading-review' })).bytes);
+    assert.equal(initialReview.issues[0].repair_owner, undefined);
+    const completed = await next();
+    const disclosure = await inspectReadingFirstPublicationSource(completed.publication_source);
+    assert.equal(disclosure.recipe.checkpoint.state.reviewIssueLedger[0].repair_owner, 'editor');
+  }
+});
+
+test('独立命令进程使用冻结阅读回执准备、批准并恢复队列', async t => {
+  const runId = 'run_fixture_publication_queue_cli';
+  const { f } = await completedPostrunPublicationFixture(t, runId);
+  const cli = fileURLToPath(new URL('../../scripts/v3/reading-first-publication-queue-cli.mjs', import.meta.url));
+  const command = async (operation, args) => {
+    const { stdout } = await promisify(execFile)(process.execPath, [cli, operation, '--vault-root', f.root, ...args],
+      { maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    return JSON.parse(stdout);
+  };
+  const selected = await command('prepare', ['--run', runId, '--evidence-mode', 'synthetic']);
+  assert.equal(selected.status, 'awaiting_approval', JSON.stringify(selected.members));
+  assert.equal(selected.proposal.entries[0].input.run, runId);
+  const fixed = selected.preparation_metrics.stages.find(row => row.phase === 'resource_handoff');
+  assert.equal(fixed.reviewed_content_reused, 1);
+  const warm = await command('prepare', ['--run', runId, '--evidence-mode', 'synthetic']);
+  assert.equal(warm.proposal_sha256, selected.proposal_sha256);
+  assert.equal(warm.preparation_metrics.stages.find(row => row.phase === 'resource_handoff').reviewed_content_reused, 1);
+  assert.ok(selected.proposal.entries[0].input.resources.some(row => row.path === 'Clippings/paper.pdf'));
+  const proposalFile = join(f.root, 'queue-cli-proposal.json');
+  await writeFile(proposalFile, JSON.stringify(selected));
+  const committed = await command('approve', ['--proposal', proposalFile, '--proposal-sha256', selected.proposal_sha256,
+    '--authorization-id', 'cli-queue-synthetic', '--user-reply', '发布']);
+  assert.equal(committed.status, 'complete', JSON.stringify(committed.error));
+  const drained = await command('drain', ['--evidence-mode', 'synthetic']);
+  assert.equal(drained.status, 'complete');
+  assert.deepEqual(drained.published, []);
+  const state = await command('status', ['--run', runId]);
+  assert.equal(state.entry.transaction_id, committed.published[0].transaction_id);
+});
+
+for (const mode of ['preview', 'automatic']) test('Eval ' + mode + ' follows a verified single-paper publication and leaves its durable evidence usable', async t => {
+  const runId = 'run_eval_retention_' + mode;
+  const { f, runRoot } = await completedPostrunPublicationFixture(t, runId, [], { evalRetention: mode });
+  const control = join(runRoot, 'control');
+  const early = join(control, 'reading-checkpoint-4.json');
+  const earlyBytes = await readFile(early);
+  const checkpointNumbers = (await readdir(control))
+    .map(name => /^reading-checkpoint-(\d+)\.json$/.exec(name)?.[1]).filter(Boolean).map(Number);
+  const head = join(control, 'reading-checkpoint-' + Math.max(...checkpointNumbers) + '.json');
+  const headBytes = await readFile(head);
+  const cli = fileURLToPath(new URL('../../scripts/v3/reading-first-publication-queue-cli.mjs', import.meta.url));
+  const command = async (operation, args) => {
+    const { stdout } = await promisify(execFile)(process.execPath, [cli, operation, '--vault-root', f.root, ...args],
+      { maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    return JSON.parse(stdout);
+  };
+  const prepared = mode === 'preview'
+    ? await command('prepare', ['--run', runId, '--evidence-mode', 'synthetic'])
+    : await prepareReadingFirstPublicationQueue({ vaultRoot: f.root, runs: [runId], evidenceMode: 'synthetic' });
+  assert.equal(prepared.status, 'awaiting_approval', JSON.stringify(prepared.members));
+  assert.equal(await fs.promises.stat(join(runRoot, 'eval-retention-plan.json')).catch(error => error.code), 'ENOENT');
+  const authorization_id = 'eval-test-' + mode;
+  let published;
+  if (mode === 'preview') {
+    const proposalPath = join(f.root, 'prepared-eval-proposal.json');
+    await writeFile(proposalPath, JSON.stringify(prepared));
+    published = await command('approve', ['--proposal', proposalPath, '--proposal-sha256', prepared.proposal_sha256,
+      '--authorization-id', authorization_id, '--user-reply', '发布']);
+  } else {
+    published = await approveAndDrainReadingFirstPublicationQueue({
+      vaultRoot: f.root, proposal: prepared.proposal, expectedProposalSha256: prepared.proposal_sha256,
+      authorization: { authorization_id, user_reply: '发布' },
+    });
+  }
+  assert.equal(published.status, 'complete', JSON.stringify(published.error));
+  assert.equal(published.published.length, 1);
+  assert.equal(published.eval_retention[0].members[0].status, mode === 'automatic' ? 'complete' : 'preview',
+    JSON.stringify(published.eval_retention));
+  assert.deepEqual(await readFile(head), headBytes);
+  const receipt = JSON.parse(await readFile(join(runRoot, 'publication', 'VERIFICATION.json')));
+  assert.equal(receipt.transaction_id, published.published[0].transaction_id);
+  assert.equal(receipt.status, 'passed');
+  const snapshot = await readRegisteredCommit({ vaultRoot: f.root });
+  assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
+  const knowledge = await readCommittedReadingFirstKnowledgeRegistry({ vaultRoot: f.root });
+  assert.ok(knowledge.length > 0);
+  const storage = join(runRoot, 'eval-retention');
+  if (mode === 'automatic') {
+    await assert.rejects(readFile(early), { code: 'ENOENT' });
+    const earlyRelative = relative(f.root, early).replaceAll('\\', '/');
+    const originals = await Promise.all((await readdir(storage)).filter(name => name.endsWith('.archive.json'))
+      .map(async name => JSON.parse(await readFile(join(storage, name)))));
+    const mapping = originals.find(row => row.original_path === earlyRelative);
+    assert.ok(mapping, JSON.stringify(originals.map(row => row.original_path)));
+    const archiveBytes = await readFile(join(f.root, mapping.archive_path));
+    const restored = mapping.encoding === 'gzip' ? gunzipSync(archiveBytes) : archiveBytes;
+    assert.deepEqual(restored, earlyBytes);
+    const archived = await readdir(storage);
+    const drained = await drainReadingFirstPublicationQueue({ vaultRoot: f.root, evidenceMode: 'synthetic', authorizationId: authorization_id });
+    assert.deepEqual(drained.published, []);
+    assert.equal(drained.eval_retention[0].members[0].status, 'complete');
+    assert.deepEqual(await readdir(storage), archived);
+    const secondRunId = 'run_eval_after_publication';
+    await completedPostrunPublicationFixture(t, secondRunId, [], { evalRetention: mode, reuseRoot: f.root, sourceName: 'second.pdf' });
+    const secondPreview = JSON.parse(await readFile(join(f.root, 'Eval', 'apa-v3', 'reading', secondRunId, '.apa-v3', 'presentation.json')));
+    assert.ok(secondPreview.knowledge_dependencies?.some(row => knowledge.some(item => item.path === row.path)),
+      JSON.stringify(secondPreview.knowledge_dependencies));
+    assert.equal((await readRegisteredCommit({ vaultRoot: f.root })).generation_id, snapshot.generation_id);
+  } else {
+    assert.deepEqual(await readFile(early), earlyBytes);
+    assert.equal(await fs.promises.stat(storage).catch(error => error.code), 'ENOENT');
+    const retried = await command('drain', ['--evidence-mode', 'synthetic']);
+    assert.deepEqual(retried.published, []);
+    assert.equal(retried.eval_retention[0].members[0].status, 'preview');
+    assert.deepEqual(await readFile(early), earlyBytes);
+  }
+});
+
+for (const skip of [false, true]) test('Eval correction gate ' + (skip ? 'honors an explicit skip' : 'protects pending evidence'), async t => {
+  const run = 'run_eval_minor_' + (skip ? 'skip' : 'pending');
+  const minor = { severity: 'minor', kind: 'figure-interpretation', repair_owner: 'writer',
+    detail: 'Panel G identifies P4, P5 and P6 as ns.', evidence_location: 'Figure 8G, p. 16',
+    completion_condition: 'Identify P4, P5 and P6.', impact: 'The affected lines are missing from the text.' };
+  const { f, runRoot } = await completedPostrunPublicationFixture(t, run, [minor], { evalRetention: 'automatic' });
+  await fs.promises.appendFile(join(f.root, 'AGENTS.md'), '- 本库启用 APA 发布后默认修正。\n');
+  const prepared = await prepareReadingFirstPublicationQueue({ vaultRoot: f.root, runs: [run], evidenceMode: 'synthetic' });
+  const published = await approveAndDrainReadingFirstPublicationQueue({
+    vaultRoot: f.root, proposal: prepared.proposal, expectedProposalSha256: prepared.proposal_sha256,
+    authorization: { authorization_id: run, user_reply: skip ? '仅发布' : '发布' },
+  });
+  assert.equal(published.published.length, 1);
+  const member = published.eval_retention[0].members[0];
+  assert.equal(member.status, skip ? 'complete' : 'pending', JSON.stringify(member));
+  const early = join(runRoot, 'control', 'reading-checkpoint-4.json');
+  if (skip) await assert.rejects(readFile(early), { code: 'ENOENT' });
+  else {
+    assert.equal(member.code, 'READING_EVAL_CORRECTION_PENDING');
+    assert.ok((await readFile(early)).length);
+  }
+});
+
+test('Eval retention retries a blocked inventory without altering published receipts', async t => {
+  const runId = 'run_eval_retry_inventory';
+  const { f, runRoot } = await completedPostrunPublicationFixture(t, runId, [], { evalRetention: 'automatic' });
+  const prepared = await prepareReadingFirstPublicationQueue({ vaultRoot: f.root, runs: [runId], evidenceMode: 'synthetic' });
+  const file = join(runRoot, 'eval-retention-plan.json');
+  await fs.promises.mkdir(file);
+  const published = await approveAndDrainReadingFirstPublicationQueue({
+    vaultRoot: f.root, proposal: prepared.proposal, expectedProposalSha256: prepared.proposal_sha256,
+    authorization: { authorization_id: 'eval-retry', user_reply: '发布' },
+  });
+  assert.equal(published.published.length, 1);
+  assert.equal(published.eval_retention[0].members[0].status, 'retained');
+  const early = join(runRoot, 'control', 'reading-checkpoint-4.json');
+  assert.ok((await readFile(early)).length);
+  const receipt = join(runRoot, 'runtime-cleanup.json');
+  const bytes = await readFile(receipt);
+  await fs.promises.rmdir(file);
+  const { advanceEvalRetention } = await import('../../scripts/v3/reading-eval-retention.mjs');
+  for (let i = 0; i < 2; i++) {
+    const result = await advanceEvalRetention({ vaultRoot: f.root, run: runId });
+    assert.equal(result[0].members[0].status, 'complete', JSON.stringify(result));
+    await assert.rejects(readFile(early), { code: 'ENOENT' });
+    assert.deepEqual(await readFile(receipt), bytes);
+  }
+});
+
+test('Eval retention preserves an unfinished member and shared evidence until verification and consumer release', async t => {
+  const first = 'run_eval_partial_first', second = 'run_eval_partial_second';
+  const { f, runRoot: firstRoot } = await completedPostrunPublicationFixture(t, first, [], { evalRetention: 'automatic' });
+  const unfinished = await startSyntheticDrafting(t, { useDefaultProfile: true, opencodeFixture: true,
+    evalRetention: 'automatic', reuseRoot: f.root, sourceName: 'second.pdf', sessionOptions: { runId: second } });
+  const checkpoint = root => join(root, 'control', 'reading-checkpoint-4.json');
+  const firstCheckpoint = checkpoint(firstRoot), secondCheckpoint = checkpoint(unfinished.runRoot);
+  const [firstBefore, secondBefore] = await Promise.all([readFile(firstCheckpoint), readFile(secondCheckpoint)]);
+  const { abandonReadingRuntimeSnapshotReference, prepareReadingRuntimeSnapshot,
+    readReadingRuntimeSnapshotReference } = await import('../../scripts/v3/reading-runtime-snapshot.mjs');
+  const consumer = { repoRoot: f.root, runId: second, runRoot: unfinished.runRoot };
+  const { fingerprint: expectedFingerprint } = readReadingRuntimeSnapshotReference(consumer);
+  const codeRoot = join(f.root, 'pending-code');
+  await Promise.all(['scripts', 'Schema', 'prompts', 'docs/apa-v3'].map(path => mkdir(join(codeRoot, path), { recursive: true })));
+  await writeFile(join(codeRoot, 'package.json'), '{"type":"module"}');
+  const { receipt: { artifact_id, sha256, byte_length } } = await readOwnedArtifact({
+    artifactRoot: consumer.runRoot, artifactId: 'session-state-1',
+  });
+  // Bind the first run's checkpoint as test evidence of the second run's pending rebind.
+  const pending = prepareReadingRuntimeSnapshot({ ...consumer, codeRoot, reference: { expectedFingerprint, pending: true,
+    pendingCheckpoint: { artifact_id, sha256, byte_length },
+    testEvidence: [{ path: firstCheckpoint, sha256: 'sha256:' + createHash('sha256').update(firstBefore).digest('hex'),
+      byte_length: firstBefore.length }],
+  } });
+  const queue = runs => prepareReadingFirstPublicationQueue({ vaultRoot: f.root, runs, evidenceMode: 'synthetic' });
+  const approve = (prepared, authorization_id) => approveAndDrainReadingFirstPublicationQueue({
+    vaultRoot: f.root, proposal: prepared.proposal, expectedProposalSha256: prepared.proposal_sha256,
+    authorization: { authorization_id, user_reply: '发布' },
+  });
+  const planned = await queue([first, second]);
+  assert.equal(planned.status, 'awaiting_approval');
+  assert.deepEqual(planned.proposal.members.map(row => row.run), [first, second]);
+  assert.deepEqual(planned.proposal.entries.map(row => row.input.run), [first]);
+  const authorization = 'eval-partial-first';
+  const partial = await approve(planned, authorization);
+  assert.equal(partial.status, 'request_incomplete', JSON.stringify(partial));
+  assert.deepEqual(partial.published.map(row => row.run_id), [first]);
+  const initial = partial.eval_retention.find(row => row.authorization_id === authorization);
+  assert.equal(initial.status, 'pending', JSON.stringify(initial));
+  assert.deepEqual(initial.members.map(row => [row.run, row.status]), [[first, 'pending'], [second, 'waiting_publication']]);
+  const retained = initial.members[0];
+  assert.equal(retained.publication_status, 'published');
+  assert.ok(retained.blocked.some(row => row.path === firstCheckpoint), JSON.stringify(retained));
+  assert.deepEqual(await readFile(firstCheckpoint), firstBefore);
+  assert.deepEqual(await readFile(secondCheckpoint), secondBefore);
+  await assert.rejects(readFile(join(unfinished.runRoot, 'runtime-terminal.json')), { code: 'ENOENT' });
+
+  const verification = join(firstRoot, 'publication', 'VERIFICATION.json');
+  const verifiedBytes = await readFile(verification);
+  const recorded = JSON.parse(verifiedBytes);
+  assert.equal(recorded.status, 'passed');
+  assert.equal(recorded.transaction_id, partial.published[0].transaction_id);
+  abandonReadingRuntimeSnapshotReference({ ...consumer, expectedFingerprint, pendingFingerprint: pending.fingerprint });
+  await rename(verification, verification + '.held');
+  try {
+    const retry = await drainReadingFirstPublicationQueue({ vaultRoot: f.root, evidenceMode: 'synthetic' });
+    assert.deepEqual(retry.published, []);
+    assert.equal(retry.eval_retention.find(row => row.authorization_id === authorization).members[0].code, 'READING_EVAL_PROOF_REQUIRED');
+    assert.deepEqual(await readFile(firstCheckpoint), firstBefore);
+  } finally {
+    await rename(verification + '.held', verification);
+  }
+
+  const released = await drainReadingFirstPublicationQueue({ vaultRoot: f.root, evidenceMode: 'synthetic' });
+  assert.deepEqual(released.published, []);
+  const members = released.eval_retention.find(row => row.authorization_id === authorization).members;
+  assert.deepEqual(members.map(row => [row.run, row.status]), [[first, 'complete'], [second, 'waiting_publication']]);
+  await assert.rejects(readFile(firstCheckpoint), { code: 'ENOENT' });
+  assert.deepEqual(await readFile(secondCheckpoint), secondBefore);
+
+  await completePostrunDraft(t, unfinished);
+  const followup = await approve(await queue([second]), 'eval-partial-second');
+  assert.equal(followup.status, 'complete', JSON.stringify(followup));
+  assert.deepEqual(followup.published.map(row => row.run_id), [second]);
+  const settled = followup.eval_retention.find(row => row.authorization_id === authorization);
+  assert.equal(settled?.status, 'complete', JSON.stringify(followup.eval_retention));
+  assert.deepEqual(settled.members.map(row => [row.run, row.status]), [[first, 'complete'], [second, 'complete']]);
+  assert.deepEqual(await readFile(verification), verifiedBytes);
+  await assert.rejects(readFile(firstCheckpoint), { code: 'ENOENT' });
+  await assert.rejects(readFile(secondCheckpoint), { code: 'ENOENT' });
+  const archiveDir = join(firstRoot, 'eval-retention');
+  const mappings = await Promise.all((await readdir(archiveDir)).filter(name => name.endsWith('.archive.json'))
+    .map(async name => JSON.parse(await readFile(join(archiveDir, name)))));
+  const mapping = mappings.find(row => row.original_path === relative(f.root, firstCheckpoint).replaceAll('\\', '/'));
+  assert.ok(mapping);
+  const archive = await readFile(join(f.root, mapping.archive_path));
+  assert.deepEqual(mapping.encoding === 'gzip' ? gunzipSync(archive) : archive, firstBefore);
+  const snapshot = await readRegisteredCommit({ vaultRoot: f.root });
+  assert.equal(snapshot.ok, true);
+  assert.deepEqual(snapshot.generation.papers.map(row => row.run_id).sort(), [first, second]);
 });

@@ -46,6 +46,80 @@ export function assertMethodsFirstScience(value, sources, { sourceLanguage } = {
   return value;
 }
 
+export function assertEvidenceAbstract(value, sources) {
+  const abstract = value?.source_abstract;
+  const primary = sources?.find(item => item.kind === 'main') ?? sources?.[0];
+  if (!abstract || !['reported', 'not_separate', 'unavailable'].includes(abstract.status)
+    || !primary || abstract.source?.source_id !== primary.id || !validMethodSourceLocation(abstract.source, sources)
+    || abstract.source.locator.kind !== 'pdf-page'
+    || (abstract.status === 'reported' ? !text(abstract.text) || abstract.reason !== undefined
+      : !text(abstract.reason) || abstract.text !== undefined)) fail('evidence.source_abstract');
+}
+
+export function evidenceResultInventory(value, sources) {
+  const modules = value?.result_modules;
+  if (!list(modules)) fail('evidence.result_modules');
+  const ids = new Set();
+  return modules.map(module => {
+    if (!text(module?.id) || ids.has(module.id) || !list(module.sources)
+      || !module.sources.every(ref => validMethodSourceLocation(ref, sources))) {
+      fail('evidence.result_modules', { module_id: module?.id });
+    }
+    ids.add(module.id);
+    const panels = module.panels;
+    if (panels !== undefined && (!list(panels) || panels.some(panel => !text(panel?.id) || !validMethodSourceLocation(panel, sources))
+      || new Set(panels.map(panel => panel.id)).size !== panels.length)) fail('evidence.result_modules.panels', { module_id: module.id });
+    return { id: module.id, sources: module.sources, ...(panels ? { panels } : {}) };
+  });
+}
+
+// Unchanged IDs are implicit. Explicit split/merge rows replace disjoint positions in the Evidence order.
+export function resolvedResultOrder(inventory, mapping = []) {
+  if (!Array.isArray(mapping)) fail('result_module_mapping');
+  const oldIds = inventory.map(row => row.id);
+  const replacements = new Map(), outputs = new Set();
+  for (const row of mapping) {
+    if (!list(row?.old_ids) || !list(row.new_ids) || !text(row.reason)
+      || row.old_ids.some(id => !oldIds.includes(id) || replacements.has(id))
+      || row.new_ids.some(id => !text(id) || outputs.has(id) || oldIds.includes(id) && !row.old_ids.includes(id))
+      || new Set(row.old_ids).size !== row.old_ids.length || new Set(row.new_ids).size !== row.new_ids.length) {
+      fail('result_module_mapping');
+    }
+    const first = oldIds.find(id => row.old_ids.includes(id));
+    for (const id of row.old_ids) replacements.set(id, id === first ? row.new_ids : []);
+    for (const id of row.new_ids) outputs.add(id);
+  }
+  return oldIds.flatMap(id => replacements.get(id) ?? [id]);
+}
+
+export function assertResultPanelReferences(module, inventory, mapping = []) {
+  const original = mapping.find(row => row.new_ids.includes(module.id))?.old_ids ?? [module.id];
+  const panels = inventory.filter(row => original.includes(row.id)).flatMap(row => row.panels ?? []);
+  for (const comparison of module.comparisons) {
+    for (const observation of comparison.observations) {
+      if (observation.panel_ids === undefined) continue;
+      if (!list(observation.panel_ids) || new Set(observation.panel_ids).size !== observation.panel_ids.length
+        || observation.panel_ids.some(id => !panels.some(panel => panel.id === id
+          && observation.sources.some(ref => ref.source_id === panel.source_id && ref.locator.kind === panel.locator.kind
+            && (ref.locator.kind === 'pdf-page' ? ref.locator.page === panel.locator.page
+              : ref.locator.paragraph === panel.locator.paragraph && ref.locator.figure === panel.locator.figure))))) {
+        fail('result_modules.comparisons.observations.panel_ids', { module_id: module.id });
+      }
+    }
+  }
+}
+
+export function assertEvidenceResultCoverage(value, inventory) {
+  const expected = resolvedResultOrder(inventory, value.result_module_mapping);
+  const actual = value.result_modules.map(module => module.id);
+  for (const module of value.result_modules) assertResultPanelReferences(module, inventory, value.result_module_mapping);
+  const missing = expected.filter(id => !actual.includes(id));
+  const unexpected = actual.filter(id => !expected.includes(id));
+  if (expected.length !== actual.length || expected.some((id, index) => actual[index] !== id)) {
+    fail('result_modules.inventory', { missing_module_ids: missing, unexpected_module_ids: unexpected, expected_order: expected });
+  }
+}
+
 function acceptedModuleIds(upstream, role) {
   const modules = upstream?.[role]?.result_modules;
   if (!list(modules)) fail('result_modules.upstream_refs', { upstream_role: role });

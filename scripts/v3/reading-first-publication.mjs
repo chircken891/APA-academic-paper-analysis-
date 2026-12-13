@@ -7,7 +7,7 @@ import YAML from 'yaml';
 import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
 import { inspectManagedNote, mergeManagedNote } from './phase22-managed-markdown.mjs';
 import { readCommittedGeneration, assertActiveGeneration, assertIndexGeneration, phase22GenerationPaths,
-  readRegisteredCommit, INDEX_READING_FIRST_PROFILE } from './phase22-active-version.mjs';
+  readRegisteredCommit, INDEX_READING_FIRST_PROFILE, inventoryStamp } from './phase22-active-version.mjs';
 import { buildBilingualIndex } from './phase22-search.mjs';
 import { assertReadingFirstPublicationManifest, parseRegisteredResearchMap, registeredResearchMapPaths, verifyReadingFirstPresentation } from './reading-first-index.mjs';
 import { isSupportedConfiguredReadingProfile, isMethodsFirstReadingProfile } from '../lib/reading-profiles.mjs';
@@ -83,15 +83,13 @@ function currentBindings(bindings) {
 }
 function tools() {
   return ['./reading-first-publication.mjs', './reading-first-publish.mjs', './reading-first-publication-queue.mjs',
+    './reading-first-publication-discovery.mjs', './reading-resource-handoff.mjs',
     './reading-first-knowledge.mjs', './research-map-canvas.mjs', './reading-source-policy.mjs', './note-relocation.mjs', './reading-resources.mjs', './phase22-publication.mjs', './phase22-review.mjs',
     './phase22-active-version.mjs', './phase22-search.mjs', './reading-first-index.mjs', './phase22-managed-markdown.mjs',
     './phase22-contract-loader.mjs', './phase22-language-spans.mjs', './semantic-package-validator.mjs',
     './reading-first-knowledge-registry.mjs', './research-map-stages.mjs', '../lib/obsidian-link.mjs',
     ...PHASE22_SCHEMA_IDS.map(id => '../../Schema/' + id.replace(/-1\.0$/, '') + '.schema.json')]
     .map(path => binding(fileURLToPath(new URL(path, import.meta.url))));
-}
-function inventoryStamp(rows) {
-  return rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) }));
 }
 function decode(row) {
   if (row.bytes_base64 === null) return null;
@@ -178,7 +176,7 @@ async function baseFor(root, currentPolicy = false, checked) {
   return { snapshot, generation: clone(snapshot.generation), index: clone(snapshot.index),
     files: new Map(snapshot.generation.objects.map(row => [row.path, regularBytes(root, row.path)])) };
 }
-async function integratorVisualResources(data, resources) {
+export async function integratorVisualResources(data, resources) {
   if (data.recipe.schema_version !== 'reading-first-publication-source-1.0') return [];
   if (data.recipe.binding?.configured_setup?.results_resources) {
     const manifest = data.results_resource_manifest;
@@ -1034,6 +1032,7 @@ async function buildReview({ source, data, options, base, preimages, projected }
     index: { path: pairPaths.index, byte_sha256: built.sha256 }, active: { path: pairPaths.active, byte_sha256: sha(jsonBytes(built.generation)) },
     write_set: output.map(({ bytes, ...row }) => row), diagnostics,
     provenance_limits: { native_presentation: data.native_presentation.status, scientific_review_scope: data.review.scope, independent_first_read: 'not_asserted',
+      ...(data.unresolved_minor_issues?.length ? { unresolved_minor_issues: data.unresolved_minor_issues } : {}),
       ...(corrections ? { user_corrections: corrections } : {}),
       ...(Object.keys(knowledgeRenderHashes).length ? { knowledge_render_hashes: knowledgeRenderHashes } : {}) } };
   contractValidator ??= createPhase22ContractValidator();
@@ -1141,11 +1140,20 @@ export async function rebuildRegisteredReadingFirstReview(recipe, proof) {
 }
 
 /** Read-only preparation; registration and production apply retain their existing explicit authority. */
+export async function measurePublicationStage(onPhase, phase, operation) {
+  if (!onPhase) return operation();
+  const started = performance.now();
+  try { return await operation(); }
+  finally { await onPhase({ phase, elapsed_ms: performance.now() - started, peak_rss_kb: process.resourceUsage().maxRSS }); }
+}
+
 export async function prepareReadingFirstPublication(args = {}) {
   const source = args.source ?? await captureReadingFirstPublicationSource({ controller: args.controller, presentation: args.presentation });
-  const review = await buildReadingFirstPublicationReview({ ...args, source });
+  const review = await measurePublicationStage(args.onPreparationPhase, 'assemble_review', () => buildReadingFirstPublicationReview({ ...args, source }));
   const { dryRunBilingualPublication } = await import('./phase22-publication.mjs');
-  const dry = await dryRunBilingualPublication({ vaultRoot: args.vaultRoot, run: review.reviewManifest.identity.run_id, review });
+  const dry = await measurePublicationStage(args.onPreparationPhase, 'formal_dry_run', () => dryRunBilingualPublication({
+    vaultRoot: args.vaultRoot, run: review.reviewManifest.identity.run_id, review,
+  }));
   const record = records.get(review);
   const toolStamps = rows => rows.map(({ path, sha256, byte_length }) => ({ path, sha256, byte_length }));
   return { ...dry, review, sourceInputs: { readingFirst: { source } }, publication_sources: record.publicationSources,
@@ -1154,7 +1162,8 @@ export async function prepareReadingFirstPublication(args = {}) {
 }
 
 /** Plan sequential writes in memory. Projected outputs never acquire a live review or transaction capability. */
-export async function projectReadingFirstPublicationQueue({ vaultRoot, requests, evidenceMode = 'actual' }) {
+export async function projectReadingFirstPublicationQueue({ vaultRoot, requests, evidenceMode = 'actual',
+  checkDependencies = false, onMemberFailure }) {
   const root = rootPath(vaultRoot);
   const checked = await assertReadingFirstRegisteredSourcesCurrent({ vaultRoot: root });
   const registry = new Map((await readCommittedReadingFirstKnowledgeRegistry({ vaultRoot: root })).map(row => [row.path, row]));
@@ -1162,8 +1171,9 @@ export async function projectReadingFirstPublicationQueue({ vaultRoot, requests,
   const projected = new Map();
   const before = path => projected.has(path) ? projected.get(path) : regularBytes(root, path, { missing: true });
   let base = { ...await baseFor(root, true, checked), carryHistoricalDocuments: true };
-  const outputs = [];
-  for (const { source, generation, resources, user_corrections, paperOverwrite, presentationAssetRegistrations: assetApprovals } of requests) {
+  const outputs = [], preceding = [];
+  const projectMember = async ({ source, generation, resources, user_corrections, paperOverwrite,
+    presentationAssetRegistrations: assetApprovals }) => {
     const data = await inspectReadingFirstPublicationSource(source);
     const boundRoot = data.recipe.binding?.configured_setup?.knowledge_registry?.vault_root;
     if (data.origin !== 'live' || data.recipe.knowledge_rebase || boundRoot && resolve(boundRoot) !== root) {
@@ -1181,7 +1191,52 @@ export async function projectReadingFirstPublicationQueue({ vaultRoot, requests,
       ...(user_corrections === undefined ? {} : { user_corrections: clone(user_corrections) }),
       ...(paperOverwrite === undefined ? {} : { paperOverwrite: clone(paperOverwrite) }),
       ...(approvals.length ? { presentationAssetRegistrations: approvals } : {}) }, base, preimages: null, projected });
+    return { preview, review };
+  };
+  for (const request of requests) {
+    let member;
+    try { member = await projectMember(request); }
+    catch (error) {
+      if (!onMemberFailure || !await onMemberFailure(request, error)) throw error;
+      outputs.push(null);
+      continue;
+    }
+    const { review, preview } = member;
     const { outputInventory: inventory, reviewManifest: manifest } = review;
+    const dependencies = [];
+    if (checkDependencies) {
+      const outputsByPath = new Set(inventory.filter(row => !['active', 'index', 'manifest', 'commit'].includes(row.kind))
+        .map(row => row.path.normalize('NFC').toLowerCase()));
+      const assets = new Set(manifest.assets.map(row => row.path.normalize('NFC').toLowerCase()));
+      const ownDocuments = inventory.filter(row => row.kind === 'paper' || row.kind === 'support' || row.path.endsWith('.canvas'));
+      for (const previous of preceding) {
+        const reasons = [];
+        for (const path of previous.paths) {
+          const key = path.normalize('NFC').toLowerCase();
+          if (outputsByPath.has(key) || assets.has(key)) reasons.push({ kind: 'target_or_resource', path });
+        }
+        const replacements = new Map(previous.paths.map(path => [path, path + '.queue-dependency']));
+        for (const document of ownDocuments) {
+          if (document.path.endsWith('.canvas')) {
+            try {
+              const moved = relocateCanvasLinks(document.bytes, document.path, document.path, replacements, [...base.files.keys()]);
+              if (!Buffer.from(moved).equals(document.bytes)) reasons.push({ kind: 'reference', path: document.path });
+            } catch (error) {
+              reasons.push({ kind: 'unknown_reference', path: document.path, code: error.code ?? error.message });
+            }
+          } else {
+            const content = document.bytes.toString('utf8');
+            if (relocateNoteLinks(content, document.path, document.path, replacements) !== content) {
+              reasons.push({ kind: 'reference', path: document.path });
+            }
+            if (content.includes('apa-paper:' + previous.paper_id)) reasons.push({ kind: 'paper_reference', path: document.path });
+          }
+        }
+        if (reasons.length) dependencies.push({ run: previous.run, reasons });
+      }
+      preceding.push({ run: manifest.identity.run_id, paper_id: manifest.identity.paper_id, paths: inventory
+        .filter(row => !['active', 'index', 'manifest', 'commit'].includes(row.kind)).map(row => row.path) });
+    }
     const active = JSON.parse(inventory.find(row => row.kind === 'active').bytes);
     const index = JSON.parse(inventory.find(row => row.kind === 'index').bytes);
     assertActiveGeneration(active);
@@ -1207,8 +1262,10 @@ export async function projectReadingFirstPublicationQueue({ vaultRoot, requests,
     }
     base = { snapshot: null, generation: active, index, files, carryHistoricalDocuments: true };
     outputs.push({ status: 'projected_dry_run', business_writes: 0, model_calls: 0,
+      ...(checkDependencies ? { dependencies } : {}),
       summary: { run_id: manifest.identity.run_id, generation: manifest.generation, previous_generation: manifest.previous_generation,
         files: inventory.map(({ bytes, ...row }) => row),
+        ...(manifest.provenance_limits.unresolved_minor_issues ? { unresolved_minor_issues: manifest.provenance_limits.unresolved_minor_issues } : {}),
         projected_review_hash: review.hashes.review_bundle_hash,
         projected_output_inventory_hash: review.hashes.output_inventory_hash },
       ...(preview.record ? { rebase_fingerprint: preview.record.rebase_fingerprint,

@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join, posix, resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
-import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit } from './phase22-active-version.mjs';
+import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit, inventoryStamp } from './phase22-active-version.mjs';
 import { createPhase22ContractValidator } from './phase22-contract-loader.mjs';
 import { buildBilingualIndex } from './phase22-search.mjs';
 import { assertReadingFirstPublicationManifest, verifyReadingFirstPaperIdentity, verifyReadingFirstPresentation } from './reading-first-index.mjs';
@@ -36,7 +36,6 @@ const keys = (value, allowed) => value !== null && typeof value === 'object' && 
   && Object.keys(value).every(key => allowed.includes(key));
 const localized = (value, valid) => keys(value, languages) && languages.every(language => valid(value[language]));
 const toolHashes = () => Object.fromEntries(KNOWLEDGE_ADDITION_TOOL_URLS.map(path => [new URL(path).pathname.split('/').at(-1), sha(readFileSync(new URL(path)))]));
-const inventoryStamp = rows => rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) }));
 const stamp = review => hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes });
 const href = (from, to) => posix.relative(posix.dirname(from), to).split('/').map(encodeObsidianLinkComponent).join('/');
 
