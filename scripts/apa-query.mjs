@@ -8,7 +8,7 @@ import { libraryInventory, libraryLandscape, libraryDossier, libraryClues } from
 import { renderSynthesisOutput } from './v3/synthesis-renderer.mjs';
 import { validateSynthesisOutput } from './v3/library-synthesis.mjs';
 import { prepareExternalNovelty, executeExternalNovelty, assessExternalNovelty } from './v3/external-novelty.mjs';
-import { prepareWritingProjectSave, prepareWritingProjectUpdate, exportWritingProjectReferences } from './v3/writing-project.mjs';
+import { prepareWritingProjectSave, prepareWritingProjectUpdate, exportWritingProjectReferencePair, exportWritingProjectReferences } from './v3/writing-project.mjs';
 
 const defaultVaultRoot = fileURLToPath(new URL('../', import.meta.url));
 const usage = 'node scripts/apa-query.mjs search --query <text> [--limit <n> --hits-per-paper <n> --snippet-chars <n> --full] | inventory | landscape [--canvas] | dossier --node <id|alias> | clues --from <paper|node|question> [--canvas] | request|draft|review|validate-result|render-result|project-save|project-update-request|project-update-candidate|novelty|topic-save|topic-update-request|topic-update-candidate|source-change|topic-cancel --input <json-file|-> [--section <section>] | export-refs --project-id <id> [--format bibtex|ris|both] | topic-hints --generation-id <id> | topic-sources --topic-id <id> --generation-id <id> | source --paper-id <id> --generation-id <id> [--source-id <id>] [--vault-root <path>]';
@@ -137,11 +137,7 @@ async function noveltyRequest(input) {
 
 async function exportReferences(options) {
   const input = { repoRoot: options.vaultRoot, projectId: options.projectId };
-  if (options.format !== 'both') return exportWritingProjectReferences({ ...input, format: options.format });
-  const bibtex = await exportWritingProjectReferences({ ...input, format: 'bibtex' });
-  const ris = await exportWritingProjectReferences({ ...input, format: 'ris' });
-  if (bibtex.generation_id !== ris.generation_id || bibtex.project_content_sha256 !== ris.project_content_sha256) throw Object.assign(new Error('P23_CURRENT_CHANGED'), { code: 'P23_CURRENT_CHANGED' });
-  return { ok: true, generation_id: bibtex.generation_id, bibtex, ris };
+  return options.format === 'both' ? exportWritingProjectReferencePair(input) : exportWritingProjectReferences({ ...input, format: options.format });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

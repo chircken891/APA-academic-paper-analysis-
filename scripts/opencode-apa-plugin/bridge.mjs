@@ -6,7 +6,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { checkRunRoot, controlFile, createNodeRunner, digest, fail, ownedFile, readJson } from './bridge-runtime.mjs';
 import { batchMemberOwner, claimBatchMember, createBatchMembers, markBatchOrigin, regroupBatchSources } from './bridge-batch.mjs';
 import { collectRuntimeEvidence, modelSelector } from './bridge-preflight.mjs';
-import { groupSources, inspectSources, inspection, needsGrouping } from './bridge-sources.mjs';
+import { assertFrozenPluginCapabilities } from './package-evidence.mjs';
+import { supportsEvidenceRevision } from './revision-contracts.mjs';
+import * as intakeSources from './bridge-sources.mjs';
 import { createPreparation } from './preparation.mjs';
 import { selectedHostRoles, hostApiApproval } from './bridge-host-api.mjs';
 import { frozenPayload } from './roles-materials.mjs';
@@ -14,6 +16,7 @@ import { reviewScopeStep } from './roles.mjs';
 import { translationLinkIssue } from './translation-links.mjs';
 import { createPublicationBridge } from './bridge-publication.mjs';
 import { createContinuationBridge } from './bridge-continuation.mjs';
+import { defaultHostModel } from './preparse-wake.mjs';
 
 const limit = 8192;
 const fits = value => Buffer.byteLength(JSON.stringify(value), 'utf8') <= limit;
@@ -31,13 +34,22 @@ const editorLocationFields = new Map([
 const lastMessage = (binding, regex) => binding.admittedMessages?.findLast(row => row.messageID && regex.test(row.text));
 const authority = (binding, row) => 'opencode-' + digest(JSON.stringify([binding.sessionID, row.messageID]));
 const registeredSourceRepairs = { includeRepairs: true, enrichmentPolicy: { sources: [], allow_targeted_methods: false } };
+const { groupSources, inspectSources, inspection, needsGrouping } = intakeSources;
+const preparseProfile = 'reading-preparse-1.0';
+const runIdentifier = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
 const notices = {
   'await-budget': '请在本会话回复“授权阅读 N 次任务，总调用 M 次”。',
-  'await-parse': '正在等待本篇原解析任务。再次查询准备状态可沿同一解析任务继续。',
+  'await-parse': '原解析任务仍在执行。可结束当前回复，插件会在解析结束后唤醒发起会话。',
+  'result-pending-verification': '解析结果已落盘，等待原会话核验。',
+  'await-batch-verification': '本篇已核验，待本批所有解析结果明确后派发。',
+  'await-batch-preparse': '本篇来源与授权已冻结，等待发起会话调度解析。',
+  'source-language-required': '请按主文确认原文语言。单篇可回复“原文语言：英语”，批次按“第 2 篇原文语言：中文”逐篇填写。',
+  'authorization-required': '解析结果已保留。请核对本篇仍缺的宿主角色材料权限或 OpenCode Go 外发批准。',
+  'stop-pending': '已登记停止请求。保留在途解析及其回执，解析退出后可沿本次批准复查和关闭。',
   'setup-required': '请在 APA 配置入口核对本项目所选宿主、模型和解析器。',
   'already-read': '本库已登记同一来源。可使用 APA 库内查询。',
-  'path-required': '请在本会话提供 Clippings 中的 PDF 绝对路径。',
-  'batch-required': '已登记多份论文路径。请通过 batch-prepare 为每篇准备独立的阅读运行。',
+  'path-required': '请在本会话提供 Clippings 中的文件或目录路径。',
+  'batch-required': '已确认多篇，调用 batch-prepare 统一解析。一次授权可覆盖全批每篇的额度。解析结束后分别新开阅读会话。',
   'single-reading': '主文和补充材料同属一篇。请调用 prepare 推进原会话。',
 };
 
@@ -67,17 +79,22 @@ export function readingBudget(budget, mode) {
   return budget.maxCalls === undefined ? budget : { ...budget, maxCalls: tasks };
 }
 
-const externalPattern = /^授权 OpenCode Go 角色 ([a-z-]+(?:,[a-z-]+)*)[，,]\s*最多 ([1-9]\d*) 项任务[，,]\s*每项 ([1-9]\d*) 次请求[，,]\s*每次 ([1-9]\d*) tokens$/u;
+export const externalPattern = /^授权(每篇)? OpenCode Go 角色 ([a-z-]+(?:,[a-z-]+)*)[，,]\s*最多 ([1-9]\d*) 项任务[，,]\s*每项 ([1-9]\d*) 次请求[，,]\s*每次 ([1-9]\d*) tokens$/u;
 
-function trustedExternalAuthorization(binding, roles) {
-  const message = lastMessage(binding, externalPattern);
+function trustedExternalAuthorization(binding, roles, { batch = false, allowSubset = false } = {}) {
+  const message = binding.admittedMessages?.findLast(row => {
+    const match = row.messageID && externalPattern.exec(row.text);
+    return match && (!batch || match[1]) && (allowSubset || !match[1])
+      && (!allowSubset || roles.every(role => match[2].split(',').includes(role)));
+  });
   if (!message) return undefined;
-  const [, roleText, taskText, requestText, tokenText] = externalPattern.exec(message.text);
+  const [, , roleText, taskText, requestText, tokenText] = externalPattern.exec(message.text);
   const selected = roleText.split(',');
   const maxTasks = Number(taskText), maxRequests = Number(requestText), maxTokens = Number(tokenText);
-  if (new Set(selected).size !== selected.length || roles.length !== selected.length || roles.some(role => !selected.includes(role)) ||
+  if (new Set(selected).size !== selected.length || !allowSubset && roles.length !== selected.length || roles.some(role => !selected.includes(role)) ||
     !Number.isSafeInteger(maxTasks) || maxTasks < selected.length || maxRequests > 12 || maxTokens > 16384) fail('APA_OPENCODE_EXTERNAL_AUTHORIZATION_INVALID');
-  return { authorization_id: authority(binding, message), roles: selected, max_tasks: maxTasks, max_requests: maxRequests, max_tokens: maxTokens };
+  return { authorization_id: authority(binding, message), roles: allowSubset ? roles : selected,
+    max_tasks: maxTasks, max_requests: maxRequests, max_tokens: maxTokens };
 }
 
 function externalChoices(config, sourceLanguage) {
@@ -108,6 +125,7 @@ function compactDispatch(result, extra) {
 
 function shortAction(result) {
   const action = fields(result, [...actionFields, 'message', 'reply_error', 'editor_repair_output']);
+  if (result.review_diagnostics) action.review_diagnostics = result.review_diagnostics;
   if (result.kind === 'review-scope' && result.routing) action.routing = result.routing;
   if (result.action === 'dispatch' && result.arguments && result.port !== 'opencode-go') action.arguments = result.arguments;
   if (result.summary) action.summary = result.summary;
@@ -138,7 +156,9 @@ function pageJson(data, offset = 0, identity) {
 }
 
 const prepareSummary = result => bounded({
-  ...fields(result, ['status', 'reason', 'run_id', 'source_id', 'first_page_hint', 'error', 'job', 'sourceLanguage', 'source', 'basis', 'existing', 'matches', 'source_path', 'target_path', 'budget']),
+  ...fields(result, ['status', 'reason', 'run_id', 'source_id', 'first_page_hint', 'error', 'job', 'sourceLanguage', 'source', 'basis', 'existing', 'matches', 'source_path', 'target_path', 'budget',
+    'event_id', 'wake', 'attempt', 'result_path', 'missing_roles', 'missing_paths', 'next_operation',
+    'source_count', 'paper_count', 'mode', 'pending_indices', 'more_sources', 'scans', 'counts', 'decisions', 'dispositions', 'errors', 'registry_diagnostics']),
   ...(result.message || notices[result.status] ? { message: result.message ?? notices[result.status] } : {}),
 });
 
@@ -146,8 +166,10 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
   const rootReady = () => realpath(directory);
   const { getNodePath, runNode } = createNodeRunner(directory, options.nodePath);
   const sessionCli = join(directory, 'scripts', 'v3', 'reading-session-cli.mjs');
+  const intakeCli = join(directory, 'scripts', 'v3', 'reading-intake-cli.mjs');
+  const intakeCall = (action, input) => runNode([intakeCli, action, '--vault-root', directory], { input, acceptPartial: true });
   const preparation = createPreparation({ directory, options, runNode, getNodePath });
-  const batchMembers = createBatchMembers({ runNode });
+  const batchMembers = createBatchMembers({ runNode, intakeStatus: input => intakeCall('status', input) });
   const working = binding => join(directory, '.tmp', 'opencode-apa-plugin', binding.runId);
   const exportDir = binding => join(working(binding), 'actions');
   const assertRoot = async () => {
@@ -344,8 +366,20 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       const continuation = await inspectContinuation(binding, host, result.continuation);
       const outer = { ...fields(short, ['action', 'kind', 'status', 'code', 'run_id', 'publishable']),
         ...fields(continuation, ['action', 'kind', 'message', 'next_operation']) };
-      if (fits({ ...outer, continuation })) return { ...outer, continuation };
-      return { ...outer, continuation: await shortContinuation(binding, continuation) };
+      const diagnostics = result.review_diagnostics;
+      const response = {...outer,continuation,...(diagnostics ? {review_diagnostics:diagnostics} : {})};
+      if (fits(response)) return response;
+      if (diagnostics) {
+        outer.review_diagnostics = {...fields(diagnostics,[
+          'resolved_original','partially_resolved_original','pending_original','insufficient_evidence_requirements','new_material','authorization',
+        ]),response:await saveResponse(binding,{review_diagnostics:diagnostics})};
+      }
+      if (fits({...outer,continuation})) return {...outer,continuation};
+      const shortened = await shortContinuation(binding,continuation);
+      return fits({...outer,continuation:shortened}) ? {...outer,continuation:shortened} : {
+        ...fields(outer,['action','kind','status','code','run_id','publishable','next_operation','review_diagnostics']),
+        continuation:fields(shortened,['action','kind','status','reason','code','can_continue','next_operation','response']),
+      };
     }
     await save(binding, host);
     return short;
@@ -491,6 +525,15 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     return stored ?? action;
   }
 
+  async function repairScope(binding, operation, { action_id, amendment } = {}) {
+    const flags = await runFlags(binding);
+    if (operation === 'inspect-repair-scope') {
+      return call(operation, [...flags, ...(action_id ? ['--action-id',action_id] : [])]);
+    }
+    if (operation !== 'amend-repair-scope') fail('APA_OPENCODE_OPERATION_UNAVAILABLE',{operation});
+    return call(operation, [...flags,'--input','-'], {input:amendment});
+  }
+
   async function inspectAction(binding, action = binding.pendingAction) {
     const frozen = await trustedAction(binding, action);
     const runRoot = binding.runRoot;
@@ -534,6 +577,12 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       "process.stdout.write(JSON.stringify({ manifest: execution?.manifest, runId: execution?.runId }))",
     ].join('\n'), pathToFileURL(sessionCli).href, runRoot]);
     if (executed.runId !== binding.runId || !executed.manifest) fail('APA_OPENCODE_RUNTIME_BINDING_INVALID');
+    assertFrozenPluginCapabilities(setup?.revision_submission_profile, executed.manifest);
+    const revisionProfile = setup?.revision_submission_profile;
+    const repairScopeAmendments = supportsEvidenceRevision(revisionProfile) && payload?.repair_requirements?.length &&
+      ['english-writer','chinese-writer','reading-editor'].includes(assignment.role)
+      ? (await repairScope(binding,'inspect-repair-scope',{action_id:actionId})).repair_scope_amendments
+      : undefined;
     return {
       action: frozen,
       assignment,
@@ -543,11 +592,14 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       continuation,
       manifest: executed.manifest,
       codeRoot: executed.manifest.code_root,
+      revisionProfile,
+      repairScopeAmendments,
       ...(assignment.role === 'reading-editor' ? { editorValidationOptions: {
         expandedMethodIndex: setup?.expanded_method_index,
         stagedResearchMap: setup?.staged_research_map,
       } } : {}),
       runRoot,
+      vaultRoot: setup?.knowledge_registry?.vault_root,
       parseRoot: prepared.paths.parseRoot,
       candidateRoot: checkpoint?.state.candidateInventories?.at(-1)?.outputRoot ?? prepared.paths.candidateRoot,
       resultsManifest: state.results_resources?.resource_manifest,
@@ -555,6 +607,197 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       python: setup?.parser?.python,
       nodePath: await getNodePath(),
     };
+  }
+
+  const origin = binding => ({ sessionID: binding.sessionID, activationMessageID: binding.activationMessageID });
+  const intakeTarget = binding => binding.batchId && !binding.batchMember ? { batchId: binding.batchId } : { runRoot: binding.runRoot };
+  const intakeStatus = binding => intakeCall('status', intakeTarget(binding));
+  const intakeEvent = (action, binding, args) => intakeCall(action, {
+    ...intakeTarget(binding), sessionID: binding.sessionID, ...args,
+  });
+
+  async function clearUnboundPathRequired(binding, host) {
+    if (!binding.runId || binding.preparationStatus?.status !== 'path-required' || binding.batchId ||
+      binding.batchMember || binding.runRoot || binding.intakeProfile || binding.intakeRequest || binding.pendingAction || binding.roleDispatches?.length ||
+      !runIdentifier.test(binding.runId)) return;
+    const root = await assertRoot();
+    const config = await optional(readJson(join(root, 'config', 'apa.local.json')));
+    const locations = [
+      join(root, '.runtime', 'apa-code-refs', binding.runId + '.json'),
+      join(root, '.runtime', 'apa-reading-batches', binding.runId + '.json'),
+      join(root, '.tmp', 'opencode-apa-prepare', binding.runId, 'request.json'),
+      ...(config?.paths?.runs ? [resolve(root, config.paths.runs, binding.runId)] : []),
+    ];
+    if ((await Promise.all(locations.map(path => optional(lstat(path))))).some(Boolean)) return;
+    delete binding.runId;
+    delete binding.preparationStatus;
+    await save(binding, host);
+  }
+
+  async function sourceScope(binding, host, options) {
+    await clearUnboundPathRequired(binding, host);
+    const result = await intakeSources.discoverSources(await assertRoot(), runNode, binding, options);
+    await save(binding, host);
+    return result;
+  }
+
+  async function modernEntry(binding) {
+    if (binding.intakeProfile === preparseProfile) return true;
+    if (!await optional(lstat(intakeCli))) return false;
+    if (binding.batchPrepared || binding.runRoot) return false;
+    if (binding.runId && runIdentifier.test(binding.runId) && await optional(lstat(
+      join(directory, '.tmp', 'opencode-apa-prepare', binding.runId, 'request.json')))) return false;
+    return true;
+  }
+
+  async function freezeIntake(binding, host, group) {
+    const root = await assertRoot();
+    if (binding.intakeRequest) {
+      const saved = binding.intakeRequest;
+      if (saved.group !== group) return prepareSummary({ status: group ? 'single-reading' : 'batch-required' });
+      const bytes = await readFile(await ownedFile(root, saved.path));
+      if (digest(bytes) !== saved.sha256) fail('APA_OPENCODE_INTAKE_REQUEST_CHANGED');
+      return submitIntake(binding, host, root, saved.path, JSON.parse(bytes), group);
+    }
+    const scope = await sourceScope(binding, host);
+    if (scope.status !== 'grouped') return scope.status === 'sources-discovered' ? inspection : scope;
+    const papers = binding.papers ?? [];
+    if (!papers.length) return { status: 'no-new-reading' };
+    if (group && papers.length === 1) return { ...prepareSummary({ status: 'single-reading' }), next_operation: 'prepare' };
+    if (!group && papers.length > 1) return { ...prepareSummary({ status: 'batch-required' }), next_operation: 'batch-prepare' };
+    const approval = trustedBudget(binding);
+    if (!approval || group && !approval.perPaper) return { status: 'await-budget', message: group
+      ? '本批共 ' + papers.length + ' 篇。在本会话一次回复“授权每篇阅读 N 次任务，总调用 M 次”，额度分别适用于每篇。' : notices['await-budget'] };
+    const config = await optional(readJson(join(root, 'config', 'apa.local.json')));
+    if (!config) return prepareSummary({ status: 'setup-required' });
+    const effective = readingBudget(approval, config.reading?.presentation_mode);
+    if (effective.status === 'await-budget') return effective;
+    const { perPaper, ...allowedBudget } = effective;
+    const runtime = await refreshEvidence(binding, host);
+    const model = runtime?.hostProfile?.session?.model;
+    if (!model) return { status: 'setup-required', reason: 'APA_OPENCODE_CURRENT_MODEL_UNKNOWN' };
+    const defaults = { ...allowedBudget, ...registeredSourceRepairs, sessionContext: { model }, hostProfile: runtime.hostProfile };
+    const preparedPapers = papers.map(paper => ({ ...paper,
+      ...(binding.mainLanguageHints?.[paper.pdf] ? { firstPageHint: binding.mainLanguageHints[paper.pdf] } : {}),
+      sourceMessageId: binding.sourceMessageID ?? binding.activationMessageID }));
+    let input;
+    if (group) {
+      binding.batchId ??= 'batch-oc-' + digest(JSON.stringify([binding.sessionID, binding.activationMessageID])).slice(0, 24);
+      binding.runId ??= binding.batchId;
+      input = {
+        schema_version: 'reading-batch-request-1.0', batchId: binding.batchId, defaults, papers: preparedPapers, origin: origin(binding),
+      };
+    } else {
+      binding.runId ??= 'apa-oc-' + digest(JSON.stringify([binding.sessionID, binding.activationMessageID])).slice(0, 24);
+      input = { paper: { ...preparedPapers[0], runId: binding.runId }, defaults, origin: origin(binding) };
+    }
+    const path = await controlFile(root, working(binding), group ? 'batch-manifest' : 'intake-manifest', input);
+    binding.intakeRequest = { group, path, sha256: digest(await readFile(path)) };
+    binding.intakeModel = model;
+    const explicitModel = modelSelector((await host?.getSession?.(binding.sessionID))?.model);
+    const defaultModel = explicitModel ? null : await defaultHostModel(host?.ctx);
+    binding.intakeUsesDefaultModel = defaultModel?.replace(/#default$/u, '') === model.replace(/#default$/u, '');
+    await save(binding, host);
+    return submitIntake(binding, host, root, path, input, group);
+  }
+
+  async function submitIntake(binding, host, root, file, input, group) {
+    if (input.origin.sessionID !== binding.sessionID || input.origin.activationMessageID !== binding.activationMessageID ||
+      (group ? input.batchId !== binding.batchId : input.paper.runId !== binding.runId)) fail('APA_OPENCODE_INTAKE_REQUEST_CHANGED');
+    if (group) {
+      const cli = join(root, 'scripts', 'v3', 'reading-batch-cli.mjs');
+      const prepared = await runNode([cli, 'prepare', '--root', root, '--batch', binding.batchId, '--manifest', file], { acceptPartial: true });
+      if (prepared.papers.some(row => row.status !== 'prepared')) {
+        return batchProjection(prepared, undefined, 0, root, host);
+      }
+      await markBatchOrigin(root, binding.batchId, binding.sessionID);
+      binding.batchPrepared = true;
+    } else {
+      const prepared = await intakeCall('prepare-single', input);
+      if (!prepared.run_root) return prepared;
+      binding.runRoot = await checkRunRoot(root, prepared.run_root, binding.runId);
+    }
+    binding.intakeProfile = preparseProfile;
+    binding.intakeModel = input.defaults.sessionContext.model;
+    await save(binding, host);
+  }
+
+  function languageConfirmations(binding, status) {
+    return Object.fromEntries(status.papers.flatMap((row, i) => {
+      if (!row.sourceSha256 || row.status !== 'source-language-required') return [];
+      const lines = text => text.split(/[；;\r\n]+/u).map(line =>
+        /^(?:第\s*(\d+)\s*篇\s*)?原文语言[：:]\s*(英语|中文|en|zh-CN)$/u.exec(line.trim()))
+        .filter(match => match && (status.batch_id ? Number(match[1]) === i + 1 : !match[1] || Number(match[1]) === 1));
+      const reply = binding.admittedMessages?.findLast(({ text }) => lines(text).length === 1);
+      if (!reply) return [];
+      const sourceLanguage = ['英语', 'en'].includes(lines(reply.text)[0][2]) ? 'en' : 'zh-CN';
+      return [[row.run_id, { sessionID: binding.sessionID, messageID: reply.messageID, sourceSha256: row.sourceSha256, sourceLanguage }]];
+    }));
+  }
+
+  async function intakeAuthorizations(binding, status) {
+    if (!status.papers.some(row => row.sourceLanguage)) return {};
+    const config = await readJson(join(directory, 'config', 'apa.local.json'));
+    const entries = status.papers.flatMap(row => {
+      if (!row.sourceLanguage || !Array.isArray(row.source_paths)) return [];
+      const batch = Boolean(status.batch_id);
+      const hostApiAuthorization = hostApiApproval(binding, selectedHostRoles(config, row.sourceLanguage), row.source_paths,
+        { batch, allowSubset: true });
+      const externalRoles = Object.keys(externalChoices(config, row.sourceLanguage));
+      const externalApiAuthorization = externalRoles.length
+        ? trustedExternalAuthorization(binding, externalRoles, { batch, allowSubset: true }) : undefined;
+      const supplied = { hostApiAuthorization, externalApiAuthorization };
+      const matches = auth => binding.admittedMessages?.findLast(row => auth?.authorization_id === authority(binding, row));
+      const evidence = Object.fromEntries(Object.entries(supplied).flatMap(([key, auth]) => {
+        const message = matches(auth);
+        return message ? [[key, { messageID: message.messageID, user_reply: message.text }]] : [];
+      }));
+      const message = matches(hostApiAuthorization) ?? matches(externalApiAuthorization);
+      if (!message) return [];
+      return [[row.run_id, { ...supplied, messageID: message.messageID, user_reply: message.text, evidence }]];
+    });
+    return Object.fromEntries(entries);
+  }
+
+  async function advanceIntake(binding, host, { start = true } = {}) {
+    let status = await intakeStatus(binding);
+    if (status.wake?.delivery === 'cancelled') return { ...status, status: 'cancelled', ready: false, complete: false };
+    if (start && status.papers.some(row => row.status === 'prepared')) status = await intakeEvent('start', binding, {});
+    if (status.event_id && !status.ready) host?.observePreparse?.(binding, status);
+    if (status.complete) {
+      status = await intakeEvent('next', binding, { confirmations: languageConfirmations(binding, status),
+        authorizations: await intakeAuthorizations(binding, status) });
+      // The first verification may establish the language without an authorization
+      // decision. Reuse already admitted authorizations as soon as the role is known.
+      if (status.papers.some(row => row.status === 'authorization-required')) {
+        const authorizations = await intakeAuthorizations(binding, status);
+        if (Object.keys(authorizations).length) {
+          status = await intakeEvent('next', binding, { authorizations });
+        }
+      }
+    }
+    return status;
+  }
+
+  async function consumeIntake(binding, member) {
+    const result = await intakeCall('claim', { ...intakeTarget(binding), sessionID: binding.sessionID });
+    if (result.status !== 'verified') return { result, member };
+    return { result: { ...result, status: 'ready' }, budget: fields(result,
+      ['authorizationId', 'maxCalls', 'maxTotalCalls', 'includeRepairs', 'instructionProfile', 'enrichmentPolicy',
+        'hostApiAuthorization', 'externalApiAuthorization', 'sessionContext']), member };
+  }
+
+  function intakeSingleProjection(status) {
+    const row = status.papers?.[0];
+    return prepareSummary({ ...row, status: status.status === 'cancelled' ? 'cancelled' : row?.status ?? status.status, event_id: status.event_id,
+      wake: status.wake && fields(status.wake, ['event_id', 'delivery', 'at', 'messageID', 'reason']),
+      ...(row?.status === 'prepared' ? { next_operation: 'prepare' } : {}) });
+  }
+
+  async function acknowledgeIntake(binding, status, output) {
+    if (!status?.event_id || !status.complete || ['await-parse', 'result-pending-verification', 'reconcile'].includes(output?.status)) return;
+    await intakeEvent('ack', binding, { event_id: status.event_id, delivery: 'advanced',
+      reason: output?.code ?? output?.kind ?? output?.status ?? output?.action });
   }
 
   async function attachMember(binding, host) {
@@ -586,13 +829,14 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       sources: member.sources.map(({id, path, sha256}) => ({id, path, sha256})) };
     binding.batchMemberHostApiAuthorization = member.options.hostApiAuthorization ?? null;
     binding.batchMemberAttachment = { runRoot: member.run_root, batchRunSha256: member.batch_run_sha256 };
+    if (member.intake_profile === preparseProfile) binding.intakeProfile = preparseProfile;
     await save(binding, host);
     return { member, owner };
   }
 
-  async function prepare(binding, host) {
+  async function prepare(binding, host, { start = true, status } = {}) {
     if (!binding.activationConfirmed) fail('APA_OPENCODE_INPUT_NOT_ADMITTED');
-    if (binding.batchId && binding.supplementGrouping) {
+    if (binding.batchId && binding.supplementGrouping && !binding.intakeProfile) {
       const root = await assertRoot();
       await regroupBatchSources({ root, binding, batchMembers });
       binding.supersededBatchId = binding.batchId;
@@ -609,6 +853,19 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     const member = attachment?.member;
     if (member && member.status !== 'prepared') return { result: member };
     if (member?.started) return { result: { status: 'already-started', run_id: member.run_id } };
+    if (member?.intake_profile === preparseProfile) return consumeIntake(binding, member);
+    if (!member && await modernEntry(binding)) {
+      if (!binding.intakeProfile) {
+        if (!start) return { result: { status: 'intake-required',
+          next_operation: binding.intakeScope?.mode === 'batch' ? 'batch-prepare' : 'prepare' } };
+        const pending = await freezeIntake(binding, host, false);
+        if (pending) return { result: pending };
+      }
+      const intake = status ?? await advanceIntake(binding, host, { start });
+      const row = intake.papers?.[0];
+      if (!intake.ready || row?.status !== 'verified') return { result: intakeSingleProjection(intake), intake };
+      return { ...await consumeIntake(binding), intake };
+    }
     if (needsGrouping(binding)) return { result: inspection };
     if (!member && (binding.sourceMode === 'batch' || binding.sourcePaths?.length > 1 && binding.sourceMode !== 'supplements')) {
       return { result: { status: 'batch-required' } };
@@ -648,27 +905,33 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     return { result, budget, member };
   }
 
-  async function create(binding, host) {
+  async function create(binding, host, prepared) {
     if (binding.batchMember && !binding.batchMemberAttachment) {
       const { member } = await attachMember(binding, host);
       if (member.status !== 'prepared') return prepareSummary(member);
     }
     if (await executionExists(binding)) return next(binding, host, 'resume');
-    const { result, budget, member } = await prepare(binding, host);
+    const { result, budget, member } = prepared ?? await prepare(binding, host, { start: false });
     if (result.status !== 'ready') return prepareSummary(result);
     const runtime = await refreshEvidence(binding, host, result);
     const model = runtime?.hostProfile.session.model;
     if (!budget || !model) return { status: 'setup-required', code: 'APA_OPENCODE_CURRENT_MODEL_UNKNOWN' };
+    if (binding.intakeModel && model.replace(/#default$/u, '') !== binding.intakeModel.replace(/#default$/u, '')) {
+      return { status: 'setup-required', code: 'APA_OPENCODE_FROZEN_MODEL_CHANGED', model: binding.intakeModel };
+    }
     if (member && model !== member.options.sessionContext.model) return {
       status: 'setup-required', code: 'APA_OPENCODE_BATCH_FROZEN_MODEL_REQUIRED', model: member.options.sessionContext.model,
     };
     const { perPaper, ...allowedBudget } = budget;
     const config = await readJson(join(await assertRoot(), 'config', 'apa.local.json'));
     const externalRoles = Object.keys(externalChoices(config, result.sourceLanguage));
-    const externalApiAuthorization = externalRoles.length ? trustedExternalAuthorization(binding, externalRoles) : undefined;
+    const externalApiAuthorization = externalRoles.length ? budget.externalApiAuthorization ??
+      trustedExternalAuthorization(binding, externalRoles, { allowSubset: binding.intakeProfile === preparseProfile }) : undefined;
     if (externalRoles.length && !externalApiAuthorization) return { status: 'await-external-authorization', roles: externalRoles };
     const hostChoices = selectedHostRoles(config, result.sourceLanguage);
-    const hostApiAuthorization = binding.batchMemberHostApiAuthorization ?? hostApiApproval(binding, hostChoices, result.scientificInput.sources.map(source => source.path));
+    const hostApiAuthorization = budget.hostApiAuthorization ?? binding.batchMemberHostApiAuthorization ??
+      hostApiApproval(binding, hostChoices, result.scientificInput.sources.map(source => source.path),
+        { allowSubset: binding.intakeProfile === preparseProfile });
     if (Object.keys(hostChoices).length && !hostApiAuthorization) return { status: 'await-host-authorization', roles: Object.keys(hostChoices) };
     const input = {
       ...allowedBudget,
@@ -678,13 +941,15 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       scientificInput: result.scientificInput,
       sourceLanguage: result.sourceLanguage,
       sciencePayloads: result.sciencePayloads,
-      sessionContext: member?.options.sessionContext ?? { model },
+      sessionContext: budget.sessionContext ?? member?.options.sessionContext ?? { model },
+      ...(result.intakeSessionID ? { intakeSessionID: result.intakeSessionID } : {}),
       hostProfile: runtime.hostProfile,
       evidence: runtime.evidence,
       ...(externalApiAuthorization ? { externalApiAuthorization } : {}),
       ...(hostApiAuthorization ? { hostApiAuthorization } : {}),
     };
-    const output = await boundResponse(binding, pending(binding, await call('create', ['--input', '-', '--export-dir', exportDir(binding)], { input })));
+    const created = await call('create', ['--input', '-', '--export-dir', exportDir(binding)], { input });
+    const output = await boundResponse(binding, pending(binding, { run_id: binding.runId, ...created }));
     binding.lastAction = output;
     await save(binding, host);
     return output;
@@ -771,17 +1036,29 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     const cli = join(root, 'scripts', 'v3', 'reading-batch-cli.mjs');
     if (operation === 'batch-status') {
       const id = binding.batchId ?? binding.batchMember?.batchId ?? binding.supersededBatchId;
+      if (!id && binding.intakeScope && !binding.runRoot) return status(binding, host);
       if (!id) fail('APA_OPENCODE_BATCH_NOT_PREPARED');
       if (binding.batchMember && index !== undefined && index !== binding.batchMember.memberIndex) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
       if (await batchMembers.isSuperseded(root, id)) return { batch_id: id, status: 'superseded',
         message: '该批次已归并为原会话中的单篇阅读。请在原会话继续。' };
       if (binding.regroupSelections && !binding.batchMember) return regroupStatus(root, cli, binding, host, index, offset);
       if (binding.batchMember && offset) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
-      const status = await runNode([cli, 'status', '--root', root, '--batch', id], { acceptPartial: true });
-      return batchProjection(status, index ?? binding.batchMember?.memberIndex, offset, root, host);
+      const recorded = await runNode([cli, 'status', '--root', root, '--batch', id], { acceptPartial: true });
+      if (binding.intakeProfile === preparseProfile || recorded.intake_profile === preparseProfile) {
+        return intakeBatchProjection(root, await intakeCall('status', { batchId: id }),
+          host, index ?? binding.batchMember?.memberIndex, offset, recorded, binding);
+      }
+      return batchProjection(recorded, index ?? binding.batchMember?.memberIndex, offset, root, host);
     }
     if (operation === 'batch-prepare') {
       if (binding.batchMember) fail('APA_OPENCODE_BATCH_MEMBER_INDEPENDENT_REQUIRED');
+      if (await modernEntry(binding)) {
+        if (!binding.intakeProfile) {
+          const pending = await freezeIntake(binding, host, true);
+          if (pending) return pending;
+        }
+        return advanceIntakeBatch(root, binding, host);
+      }
       if (binding.supplementGrouping || binding.sourceMode === 'supplements') return prepareSummary({ status: 'single-reading' });
       if (needsGrouping(binding)) return inspection;
       const budget = trustedBudget(binding);
@@ -837,6 +1114,52 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     return dispatchPrepared(root, await runNode([cli, 'status', '--root', root, '--batch', binding.batchId], { acceptPartial: true }), host);
   }
 
+  async function advanceIntakeBatch(root, binding, host) {
+    const status = await advanceIntake(binding, host);
+    if (status.ready) {
+      for (const [index, row] of status.papers.entries()) {
+        if (!row.startup_prompt) continue;
+        try {
+          row.dispatch = await batchMembers.dispatch(root, { batchId: status.batch_id, memberIndex: index + 1 }, host);
+        } catch (error) {
+          row.dispatch = { status: 'blocked', code: error.code ?? 'APA_OPENCODE_BATCH_DISPATCH_FAILED' };
+        }
+      }
+    }
+    const result = await intakeBatchProjection(root, status, host, undefined, 0, undefined, binding);
+    await acknowledgeIntake(binding, status, result);
+    return result;
+  }
+
+  async function intakeBatchProjection(root, status, host, index, offset = 0, recorded, binding) {
+    const rows = status.papers.map((row, i) => ({
+      ...recorded?.papers?.[i],
+      ...row,
+      status: recorded?.papers?.[i]?.status && row.status === 'verified' && row.science_started ?
+        recorded.papers[i].status : row.status,
+      parse_status: row.parse_status ?? row.status,
+      dispatch_ready: Boolean(row.startup_prompt ?? row.dispatch_ready),
+    }));
+    const associations = await batchMembers.associations(root, status.batch_id, rows);
+    for (const [index, row] of rows.entries()) {
+      if (row.claimed_by && associations[index]?.status !== 'claimed') {
+        associations[index] = { status: 'claimed', run_id: row.run_id, session_id: row.claimed_by };
+      }
+    }
+    const sessionCounts = Object.create(null);
+    for (const association of associations.filter(Boolean)) {
+      sessionCounts[association.status] = (sessionCounts[association.status] ?? 0) + 1;
+    }
+    const header = { ...fields(status, ['status', 'event_id', 'complete', 'ready', 'counts', 'file_count']),
+      session_counts: sessionCounts,
+      ...(binding?.sourceDiscovery?.source_count ? { file_count: binding.sourceDiscovery.source_count } : {}),
+      ...(binding?.intakeScope?.counts ? { source_counts: binding.intakeScope.counts } : {}),
+      ...(status.wake ? { wake: fields(status.wake, ['event_id', 'delivery', 'at', 'messageID', 'reason']) } : {}),
+      ...(notices[status.status] ? { message: notices[status.status] } : {}) };
+    return batchProjection({ batch_id: status.batch_id, papers: rows,
+      publication_complete: recorded?.publication_complete }, index, offset, root, host, associations, header);
+  }
+
   async function dispatchPrepared(root, result, host) {
     for (const [index, row] of result.papers.entries()) {
       if (row.status !== 'prepared') continue;
@@ -849,29 +1172,32 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     return batchProjection(result, undefined, 0, root, host);
   }
 
-  async function batchProjection(result, index, offset, root, host) {
+  async function batchProjection(result, index, offset, root, host, associations, header = {}) {
     const rows = result.papers.map(row => ({
-      ...fields(row, ['run_id', 'source_paths', 'status', 'stage', 'budget',
+      ...fields(row, ['run_id', 'source_paths', 'status', 'stage', 'budget', 'parse_status', 'result_path', 'reason', 'source_id',
+        'dispatch_ready', 'attempt', 'sourceLanguage', 'missing_roles', 'missing_paths',
         'pending_decision', 'next_action', 'error', 'match_basis', 'error_details_ref', 'selection', 'publication_queue', 'verification', 'dispatch']),
     }));
     if (index !== undefined && (!Number.isSafeInteger(index) || index < 1 || index > rows.length)) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
     if (!Number.isSafeInteger(offset) || offset < 0 || offset >= rows.length || (index !== undefined && offset)) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
-    const page = { batch_id: result.batch_id, paper_count: rows.length, publication_complete: result.publication_complete === true };
+    const page = { batch_id: result.batch_id, paper_count: rows.length,
+      publication_complete: result.publication_complete === true, ...header };
     const start = index === undefined ? offset : index - 1;
     const chunk = [];
     for (let pos = start; pos < Math.min(rows.length, start + (index === undefined ? 8 : 1)); pos++) {
       const row = rows[pos];
-      const association = row.run_id && await batchMembers.association(root,
-        row.selection ?? {batchId: result.batch_id, memberIndex: pos + 1}, row.run_id);
+      const association = associations?.[pos] ?? (row.run_id && await batchMembers.association(root,
+        row.selection ?? {batchId: result.batch_id, memberIndex: pos + 1}, row.run_id));
       if (association) row.association = association;
-      if (row.status === 'prepared' && association?.status === 'unclaimed' && (!row.dispatch || row.dispatch.status === 'manual')) {
+      if ((row.dispatch_ready ?? row.status === 'prepared') && association?.status === 'unclaimed' &&
+        (!row.dispatch || row.dispatch.status === 'manual')) {
         row.resume_input = '用 APA 阅读批次 ' + (row.selection?.batchId ?? result.batch_id) + ' 第 ' + (row.selection?.memberIndex ?? pos + 1) + ' 篇';
       }
       if (association?.status === 'claimed' && host?.batchMemberSummary) {
         const summary = await host.batchMemberSummary(association.session_id, row.run_id);
         if (summary) row.candidate = summary;
       }
-      if (!fits({...page, papers: [...chunk, row], next_offset: pos + 1})) {
+      if (Buffer.byteLength(JSON.stringify({...page, papers: [...chunk, row], next_offset: pos + 1}), 'utf8') > limit - 512) {
         if (chunk.length) break;
         chunk.push({...fields(row, ['run_id', 'status', 'stage']), detail_ref: '.runtime/apa-reading-batches/' + result.batch_id + '.json'});
       } else chunk.push(row);
@@ -1037,8 +1363,21 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     return boundResponse(binding, result);
   }
 
-  async function status(binding) {
-    if (binding.batchMember && !binding.batchMemberAttachment) return batch(binding, undefined, 'batch-status');
+  async function status(binding, host) {
+    if (binding.batchId && !binding.batchMember && binding.intakeProfile === preparseProfile) {
+      return batch(binding, host, 'batch-status');
+    }
+    if (binding.batchMember && (!binding.batchMemberAttachment ||
+      binding.intakeProfile === preparseProfile && !await executionExists(binding))) return batch(binding, host, 'batch-status');
+    if (binding.intakeProfile === preparseProfile && !await executionExists(binding)) {
+      return intakeSingleProjection(await intakeStatus(binding));
+    }
+    if (!binding.runRoot && !binding.batchPrepared && (binding.intakeScope || Array.isArray(binding.sourceInputs)) && await modernEntry(binding)) {
+      const scope = await intakeSources.discoverSources(await assertRoot(), runNode, structuredClone(binding), { discoverOnly: true });
+      if (scope.status === 'sources-discovered') return { ...inspection,
+        ...fields(scope, ['file_count', 'source_count', 'scans', 'counts', 'errors', 'unavailable_count']) };
+      return scope;
+    }
     if (needsGrouping(binding)) return inspection;
     const { pause, blocker } = await inspectPause(binding);
     const action = fields(binding.lastAction, ['action', 'kind', 'status', 'code', 'stage', 'role', 'boundary_id',
@@ -1078,9 +1417,11 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       }
       fail('APA_OPENCODE_CONTINUATION_OPTIONS_INVALID');
     }
-    if (operation === 'status') return status(binding);
+    if (operation === 'status') return status(binding, host);
     if (binding.kind !== 'main' || host?.sessionID !== binding.sessionID) fail('APA_OPENCODE_ORIGINAL_SESSION_REQUIRED');
     if (!binding.activationConfirmed) fail('APA_OPENCODE_INPUT_NOT_ADMITTED');
+    if (binding.intakeScope?.status === 'await-source-resolution' && !binding.runRoot && !binding.batchPrepared
+      && ['prepare', 'create', 'batch-prepare', 'preflight', 'next', 'resume'].includes(operation)) return status(binding, host);
     if (args.explicit_preview !== undefined && (operation !== 'inspect-sources' || typeof args.explicit_preview !== 'boolean')) {
       fail('APA_OPENCODE_SOURCE_PREVIEW_INVALID');
     }
@@ -1088,8 +1429,25 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       const { member } = await attachMember(binding, host);
       if (member.status !== 'prepared') return prepareSummary(member);
     }
-    if (operation === 'inspect-sources') return inspectSources(await assertRoot(), batchMembers, binding, args.offset, args.explicit_preview === true);
-    if (operation === 'group-sources') return groupSources(binding, args.source_groups);
+    if (operation === 'inspect-sources') {
+      if (!binding.batchMember && !binding.batchPrepared && !binding.runRoot && await modernEntry(binding)) {
+        const scope = await sourceScope(binding, host, { discoverOnly: true });
+        if (!['sources-discovered', 'grouped', 'await-source-resolution'].includes(scope.status)) return scope;
+      }
+      const result = await inspectSources(await assertRoot(), batchMembers, binding, args.offset, args.explicit_preview === true, args.page);
+      await save(binding, host);
+      return result;
+    }
+    if (operation === 'group-sources') {
+      if (binding.intakeProfile || binding.intakeRequest || binding.runRoot || binding.batchPrepared) fail('APA_OPENCODE_SOURCE_GROUPING_FROZEN');
+      const result = await groupSources(await assertRoot(), runNode, binding, args.source_groups, {
+        excluded: args.exclude_sources, deferUnassigned: args.defer_unassigned,
+        confirmation: binding.sourceConfirmation?.sourceFingerprint === binding.sourceDiscovery?.fingerprint
+          ? binding.sourceConfirmation : undefined,
+      });
+      await save(binding, host);
+      return result;
+    }
     if (!binding.runRoot && !binding.batchPrepared && binding.groupedHashes && ['prepare', 'create'].includes(operation)) {
       const current = await batchMembers.sourceIdentities(await assertRoot(), binding.sourcePaths);
       if (current.some((source, i) => !source || source.sha256 !== binding.groupedHashes[binding.sourcePaths[i]])) {
@@ -1097,6 +1455,12 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       }
     }
     if (['preflight', 'next', 'resume'].includes(operation)) {
+      if (binding.batchId && !binding.batchMember && binding.intakeProfile === preparseProfile) {
+        return operation === 'preflight' ? status(binding, host) : advanceIntakeBatch(await assertRoot(), binding, host);
+      }
+      if (binding.intakeRequest?.group) {
+        return operation === 'preflight' ? { status: 'preparing', next_operation: 'batch-prepare' } : batch(binding, host, 'batch-prepare');
+      }
       if (binding.batchId && binding.supplementGrouping) return { ...prepareSummary({ status: 'single-reading' }),
         next_operation: 'prepare' };
       if (binding.batchMember && !binding.batchMemberAttachment) {
@@ -1104,6 +1468,15 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
         if (member.status !== 'prepared') return prepareSummary(member);
       }
       const prepared = binding.preparationStatus;
+      if (!await executionExists(binding) && (binding.intakeProfile === preparseProfile ||
+        !binding.batchMember && !binding.batchPrepared && await modernEntry(binding))) {
+        const preparse = await prepare(binding, host, { start: operation !== 'preflight' });
+        const output = preparse.result.status === 'ready' ? operation === 'preflight'
+          ? { ...prepareSummary(preparse.result), next_operation: 'create' } : await create(binding, host, preparse)
+          : preparse.result;
+        if (operation !== 'preflight' && !binding.batchMember) await acknowledgeIntake(binding, preparse.intake, output);
+        return output;
+      }
       if ((binding.batchMember || prepared?.status === 'ready') && !await executionExists(binding)) {
         if (prepared && prepared.status !== 'ready') return prepared;
         return { status: prepared?.status ?? 'prepared', run_id: binding.runId, next_operation: 'create',
@@ -1111,8 +1484,18 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       }
     }
     switch (operation) {
-      case 'prepare': return prepareSummary((await prepare(binding, host)).result);
-      case 'create': return create(binding, host);
+      case 'prepare': return binding.intakeProfile === preparseProfile && binding.batchId && !binding.batchMember
+        ? status(binding, host) : prepareSummary((await prepare(binding, host)).result);
+      case 'create': {
+        if (binding.intakeProfile === preparseProfile && binding.batchId && !binding.batchMember) return status(binding, host);
+        if (binding.intakeProfile === preparseProfile && !binding.batchMember && !binding.batchId && !await executionExists(binding)) {
+          const prepared = await prepare(binding, host, { start: false });
+          const output = prepared.result.status === 'ready' ? await create(binding, host, prepared) : prepared.result;
+          await acknowledgeIntake(binding, prepared.intake, output);
+          return output;
+        }
+        return create(binding, host);
+      }
       case 'next': case 'resume': {
         try { return await next(binding, host, operation); }
         catch (error) {
@@ -1134,6 +1517,8 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       }
       case 'inspect-continuation': return inspectContinuation(binding, host, undefined, args);
       case 'annotate-review-scope': return annotateReviewScope(binding, host, args.annotations);
+      case 'inspect-repair-scope': case 'amend-repair-scope':
+        return boundResponse(binding, await repairScope(binding,operation,args));
       case 'inspect-action': return inspectDispatchArguments(binding, args);
       case 'read-response': return readResponse(binding, args);
       case 'authorize-continuation': return authorizeContinuation(binding, host);
@@ -1156,6 +1541,20 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
       }
       case 'approve': return publication.approve(binding, host);
       case 'batch-prepare': case 'batch-status': return batch(binding, host, operation, args.member_index, args.offset);
+      case 'retry-parse': {
+        if (binding.intakeProfile !== preparseProfile || binding.batchMember) fail('APA_OPENCODE_PARSE_RETRY_UNAVAILABLE');
+        const message = lastMessage(binding, /^批准重试解析(?:第\s*([1-9]\d*)\s*篇)?$/u);
+        const index = message && /第\s*([1-9]\d*)\s*篇/u.exec(message.text);
+        if (!message || Boolean(index) !== Boolean(binding.batchId)) fail('APA_OPENCODE_PARSE_RETRY_APPROVAL_REQUIRED');
+        const current = await intakeStatus(binding);
+        const row = current.papers[index ? Number(index[1]) - 1 : 0];
+        if (row?.status !== 'parse-failed') fail('APA_OPENCODE_PARSE_RETRY_UNAVAILABLE');
+        const status = await intakeEvent('retry', binding, { runRoot: row.run_root, approval: {
+          authorization_id: authority(binding, message), user_reply: message.text, attempt: row.attempt,
+        } });
+        host.observePreparse?.(binding, status);
+        return binding.batchId ? intakeBatchProjection(await assertRoot(), status, host) : intakeSingleProjection(status);
+      }
       case 'continue-role': {
         if (binding.lastAction?.action !== 'wait') fail('APA_OPENCODE_CONTINUATION_UNAVAILABLE');
         const { action_id, host_handle } = binding.lastAction;
@@ -1166,7 +1565,7 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
         }, { host }));
       }
       case 'cancel': {
-        const message = lastMessage(binding, /^取消(?:本篇|本次)?(?:\s*APA\s*)?阅读$/u);
+        const message = lastMessage(binding, /^(?:取消(?:本篇|本次)?(?:\s*APA\s*)?阅读|终止解析第\s*[1-9]\d*\s*篇)$/u);
         if (!message) fail('APA_OPENCODE_CANCEL_APPROVAL_REQUIRED');
         if (await executionExists(binding)) {
           const result = await recordEvent(binding, { kind: 'terminate', authorization_id: authority(binding, message), user_reply: message.text });
@@ -1177,6 +1576,31 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
           }
           return bounded(result);
         }
+        if (binding.intakeProfile === preparseProfile && !binding.batchMember) {
+          const current = await intakeStatus(binding);
+          const index = /第\s*([1-9]\d*)\s*篇/u.exec(message.text);
+          if (index && !binding.batchId) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
+          const papers = index ? [current.papers[Number(index[1]) - 1]] : current.papers;
+          if (papers.some(row => !row?.run_root)) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
+          if (!index) {
+            host.stopObservingPreparse?.(binding.sessionID);
+            if (current.event_id) await intakeEvent('ack', binding, { event_id: current.event_id, delivery: 'cancelled' });
+          }
+          const results = [];
+          for (const row of papers) {
+            try {
+              results.push(await intakeEvent('close', binding, { runRoot: row.run_root, approval: {
+                authorization_id: authority(binding, message), user_reply: message.text,
+              } }));
+            } catch (error) {
+              if (!['READING_INTAKE_BUSY', 'READING_INTAKE_SCIENCE_STARTED', 'READING_RUNTIME_CONSUMER_ACTIVE'].includes(error.code)) throw error;
+              results.push({ run_id: row.run_id, status: 'reconcile', reason: error.code });
+            }
+          }
+          const status = results.every(result => result.terminal) ? 'terminated'
+            : results.some(result => result.status === 'stop-pending') ? 'stop-pending' : 'reconcile';
+          return bounded({ status, results, ...(notices[status] ? { message: notices[status] } : {}) });
+        }
         binding.preparationStatus = { status: 'cancelled', releaseAssociation: true };
         await save(binding, host);
         return binding.preparationStatus;
@@ -1185,5 +1609,5 @@ export function createBridge({ directory, options = {}, publicationEvidenceMode 
     }
   }
 
-  return { invoke, inspectPause, consumePause, next, recordEvent, executeExternal, inspectAction, getNodePath, runtimeRepairOffer, boundResponse };
+  return { invoke, intakeStatus, intakeEvent, inspectPause, consumePause, next, recordEvent, executeExternal, inspectAction, getNodePath, runtimeRepairOffer, boundResponse, repairScope };
 }

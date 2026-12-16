@@ -2,7 +2,7 @@
 
 ## 新运行
 
-确认项目绝对目录、用户提供的来源路径、实际论文语言、解析产物、授权范围、当前会话模型/强度及有限预算。通过 [reading-session](../../../../scripts/v3/reading-session.mjs) 创建会话，消费该会话生成的绑定、任务和控制记录。配置中的 `ready` 只报告配置及依赖；运行所需当前宿主及读写证据须通过独立 `reading_preflight`。
+先按下文的来源与解析流程冻结运行。认领成功后，将回执和当前宿主证据交给 [reading-session](../../../../scripts/v3/reading-session.mjs)。配置就绪后仍需通过本次独立的 `reading_preflight`。
 
 `createReadingSession(options)` 创建会话，`nextReadingAction(session)` 返回下一动作，`recordReadingEvent(session,event)` 保存真实事件。入口封装已有科学 Controller 和阅读运行时，主代理按各动作冻结的执行路由调用宿主工具或本地执行器。逐项 API 和输入示例见[会话接口说明](../../../../docs/apa-v3/reading-session.md)。
 
@@ -55,13 +55,15 @@ Controller 负责统筹、派发、状态与产物登记及确定性校验。所
 
 所有桌面应用的电脑控制均须用户明确授权，包括启动、点击、截图及 Obsidian CLI `screenshot`、`eval` 等原生观察；Controller 和获派科学角色可用文件工具检查原 PDF 图。原生展示 `not_run` 不阻断交付或发布准备。实际启动、截图和点击与验收状态分开记录，信息不足标记 `unknown`。工作规则不构成宿主硬性拒绝，宿主权限配置另需授权。
 
-### Stage compaction reminders
+#For a 1.4 revision with a missing location, inspect the original action and submit an `amend-repair-scope` event. Resume from the saved scope and draft. If feedback has already been consumed for the same rejection and scope, inspect the exact diagnostics and targets before another continuation.
 
-新建单篇及新准备的批次冻结 `boundary-reminders-3.0`。Evidence 完成、Methods／Results 完成、Writer 前及首次整体审查前，宿主展示返回的提醒与可复制提示词，然后结束本轮。用户在原会话回复“继续”后，Controller 将真实回复与提示中的 `run_id`、`boundary_id`、`pause_id` 一同交给持久 API 或 CLI。重启后可用 `inspect-pause --run-root <运行目录>` 读取当前暂停和阻塞原因。预检失败或待核对的宿主动作按原入口处理。
+## Stage compaction reminders
 
-普通宿主以 `mode:'relayed'` 转达，附可得的宿主会话标识和消息引用，身份记为未经独立核验。宿主有可回查的 Codex 消息记录时，用 `mode:'host-record'` 指向原记录、提醒行及用户回复行。字段和命令见[会话合同](../../../../docs/apa-v3/reading-session.md#命令行会话与回执)。旧单篇及早已准备的批次按冻结的 2.0 快照继续，支持 `explicit-boundary-ack-1.0` 的旧 CLI 在收到回复后使用 `--ack-compaction-boundary <边界>`。
+新建单篇及新准备的批次冻结 `boundary-reminders-4.0`。Methods 与 Results 均已接收后、首次整体审查前，宿主展示返回的提醒与可复制提示词，然后结束本轮。用户在原会话回复“继续”后，Controller 将真实回复与提示中的 `run_id`、`boundary_id`、`pause_id` 一同交给持久 API 或 CLI。重启后可用 `inspect-pause --run-root <运行目录>` 读取当前暂停和阻塞原因。预检失败或待核对的宿主动作按原入口处理。
 
-提示词包含可用的运行与论文身份、原预算、来源及产物引用、检查点和绑定路径等续接元数据，并要求压缩时保留已完成阶段、下一步、科学结论和证据、关键限制、待决事项及真实任务句柄；完整角色模型策略按需从绑定路径回读。未知字段标明未知，不塞入原文及角色全文。四阶段重点分别为：Evidence 后保留已提取设计和证据；Methods/Results 后保留关键方法、结果、数值和限制；Writer 前保留综合主线、分歧及 Writer、翻译、呈现的下一步；整体审查前保留候选路径、呈现版本、审查范围和最多一次局部复核。提示词由已有状态生成，不增加模型调用。等待不消耗调用，也不使任何额度失效。
+普通宿主以 `mode:'relayed'` 转达，附可得的宿主会话标识和消息引用，身份记为未经独立核验。宿主有可回查的 Codex 消息记录时，用 `mode:'host-record'` 指向原记录、提醒行及用户回复行。字段和命令见[会话合同](../../../../docs/apa-v3/reading-session.md#命令行会话与回执)。3.0 继续在四个边界核对暂停身份。2.0 旧单篇及已准备的批次按原快照继续，支持 `explicit-boundary-ack-1.0` 的旧 CLI 在收到回复后使用 `--ack-compaction-boundary <边界>`。
+
+提示词包含可用的运行与论文身份、原预算、来源及产物引用、检查点和绑定路径等续接元数据，并要求压缩时保留已完成阶段、下一步、科学结论和证据、关键限制、待决事项及真实任务句柄；完整角色模型策略按需从绑定路径回读。未知字段标明未知，不塞入原文及角色全文。首次保留研究设计、证据、方法、数值、比较条件和分歧。第二次保留双语候选、图表、Canvas、知识对照、指纹与审查范围。提示词由已有状态生成，不增加模型调用。等待不消耗调用，也不使任何额度失效。
 
 ## 底层接口和历史绑定
 
@@ -71,7 +73,11 @@ Controller 负责统筹、派发、状态与产物登记及确定性校验。所
 
 ## 多会话并行阅读
 
-用户在一个会话对多篇文献提出 APA 阅读时，默认逐篇新开独立宿主会话，当前会话统筹批次，无需用户重复说明。创建会话遵守宿主授权要求；若缺少宿主强制要求的显式新建授权，先完成批次准备并说明所缺授权。已批准多篇输入时，先运行 `node scripts/v3/reading-batch-cli.mjs prepare --root <绝对库根> --manifest <清单路径>`。按返回的每篇 `startup_prompt` 在独立宿主会话读取运行记录，准备真实解析和科学输入，使用冻结 CLI 及参数启动；Codex 每篇使用独立聊天，Claude Code 每篇使用独立会话，创建动作遵循当前宿主的授权约束。批次准备只建运行记录与来源绑定，不派发科学角色。`status --root <绝对库根> --batch <批次ID>` 汇总短检查点、待决事项、队列位置及实际 Raw 补充来源；不以全量正文读取生成状态摘要。
+按用户指定的文件路径或本库 `Clippings/` 目录发现来源。目录只取当前层普通 PDF，显式 DOCX 补件另列。先按路径、长度和 SHA-256 核对登记，再按用户归属或材料中的题名、作者、DOI 与补件标识分组，最后核对论文身份。只对未决项提问，可排除材料、确认共用附件或只处理已确认的论文。零篇停止，一篇留在原会话。多篇由发起会话统一解析，全部成员核验通过、明确失败或获准终止后，仅为已通过且授权齐备的成员新开独立会话。保留每篇原始批准、预算、运行编号和共享代码快照。
+
+OpenCode 后端及插件持续运行时，可在等待解析期间结束回复。单篇完成或全批结束后，只向原会话投递一次合成事件。原会话核验产物与语言，遇到缺少授权、语言歧义或阶段暂停时等待真实用户回复。通知不授予权限。查询只读，禁止用模型轮询。宿主中断或投递未确认时，重新进入后沿原任务用 `next` 或 `resume` 恢复。
+
+新运行按[接口说明](../../../../docs/apa-v3/reading-session.md)执行。批次准备仅冻结记录，发起会话执行 `start`，再以 `next` 核验。各成员以 `claim` 返回的科学输入、原预算和实际宿主证据进入 `create`。旧批次按原快照恢复。
 
 每篇论文使用独立会话与 `runId`，读完按批准顺序逐篇发布。前一篇提交后，后一篇按最新代次重新准备及 dry-run；符合既有规则的差异保存派生批准后执行，超出规则时展示精确差异并等待重新批准。共享节点在渲染后变化时，由 Controller 从原 `publication_source` 调用 `deriveRebasedReadingFirstPublicationSource({source, vaultRoot})`，用派生来源重新准备发布，并展示记录和差异。原来源须保留，以便目标再次变化时重新派生。
 

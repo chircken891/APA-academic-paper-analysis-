@@ -8,6 +8,8 @@ import { assertRegisteredCommit, normalizeIndexPath, readRegisteredCommit, readR
 import { inspectCurrentRegisteredNote } from './current-vault-content.mjs';
 import { inspectBilingualPublicationRecovery, withBilingualPublicationTextLock } from './phase22-publication.mjs';
 import { parseRegisteredResearchMap, verifyReadingFirstPresentation } from './reading-first-index.mjs';
+import { evaluateReconciliationIssue, readReconciliationTarget, RECONCILIATION_PROFILE,
+  verifyRetainedReconciliationProof } from './reading-minor-reconciliation.mjs';
 
 const BASE = 'Eval/apa-v3/post-publication-corrections';
 const PROFILE = 'reading-first-minor-corrections-1.0';
@@ -73,6 +75,8 @@ async function save(root, path, value) {
   await rename(join(root, next), join(root, path));
 }
 
+const reconciliationName = /^RECONCILIATION-([a-f0-9]{64})-([a-f0-9]{64})\.json$/u;
+
 function scopeFolder(id) { return BASE + '/' + sha(id).slice(7); }
 const scopeRecordPath = folder => folder + '/SCOPE.json';
 const planPath = folder => folder + '/PLAN.json';
@@ -80,6 +84,8 @@ const resultPath = (folder, planHash) => folder + '/RESULT-' + planHash.slice(7)
 const archivedPlanPath = (folder, planHash) => folder + '/PLAN-' + planHash.slice(7) + '.json';
 
 const skipsCorrections = reply => /(?:只发布|仅发布|暂不(?:处理|修正|修复)|不(?:做|进行)?发布后修正)/u.test(reply);
+const approvesContentConfirmation = reply => typeof reply === 'string'
+  && /^(?:我)?(?:批准|确认|同意)[^\r\n]*$/u.test(reply.trim()) && !/(?:[?？]|吗)[。！!]?$/u.test(reply.trim());
 
 function policyFor(root, reply) {
   if (skipsCorrections(reply)) return 'skip';
@@ -563,6 +569,257 @@ function requiredScope(matches) {
   return matches[0];
 }
 
+function originalOutcomes(root, scope) {
+  const planned = approvedPlan(root, scope);
+  const saved = planResult(root, scope, planned);
+  const prior = planned && previousResult(root, scope, planned.plan);
+  return { planned, saved, outcomes: saved?.outcomes?.length ? saved.outcomes : [...carriedOutcomes(prior).values()] };
+}
+
+// Match a prior lock-protected text correction only when its plan, backup and
+// write result independently bind the same published run and requested span.
+async function lockedReconciliationEvidence({ root, scope, proofs, context, issue }, target, evidence, current) {
+  const { plan_sha256: planHash } = evidence;
+  if (!DIGEST.test(planHash ?? '') || evidence.authorization_id !== scope.authorization.authorization_id
+    || target.kind !== 'body') fail('RF_MINOR_RECONCILE_LOCKED_APPROVAL_REQUIRED');
+  const planned = approvedPlan(root, scope);
+  const bytes = readRegular(root, planned?.plan_sha256 === planHash ? planPath(scope.folder) : archivedPlanPath(scope.folder, planHash));
+  const plan = JSON.parse(bytes);
+  if (sha(bytes) !== planHash || plan.scope_sha256 !== scope.scope_sha256 || !same(plan.members, proofs.members)) {
+    fail('RF_MINOR_RECONCILE_LOCKED_APPROVAL_REQUIRED');
+  }
+  const result = planResult(root, scope, { plan_sha256: planHash });
+  const write = plan.writes.find(row => row.path === target.path);
+  const planIssue = plan.rows.find(row => issueKey(row) === issueKey(issue));
+  const range = planIssue?.ranges?.find(row => row.path === target.path && row.anchor === target.anchor
+    && row.language === target.language && row.before === target.before && row.after === target.after);
+  const backupPath = scope.folder + '/backup/' + sha(target.path).slice(7) + '.bin';
+  if (!write || !range || !result || result.status === 'correcting' || result.verified_files[target.path] !== 'verified'
+    || write.preimage !== result.backup_hashes[target.path] || write.preimage !== range.preimage
+    || !write.edits.some(edit => same(edit, range))) fail('RF_MINOR_RECONCILE_LOCKED_WRITE_REQUIRED');
+  const backup = readRegular(root, backupPath);
+  if (sha(backup) !== write.preimage || backup.toString('utf8').slice(range.from, range.to) !== target.before) {
+    fail('RF_MINOR_RECONCILE_PREIMAGE_CHANGED', { path: target.path });
+  }
+  const postimage = Buffer.from(applyRanges(backup.toString('utf8'), write.edits));
+  if (sha(postimage) !== write.postimage) fail('RF_MINOR_RECONCILE_POSTIMAGE_CHANGED', { path: target.path });
+  if (context.paper.paths[target.language] !== target.path
+    && !supportsPaperAddition(targetNote(root, context.snapshot, target.path), context, target.anchor, target.language)) {
+    fail('RF_MINOR_RECONCILE_TARGET_UNRELATED', { path: target.path });
+  }
+  return { kind: 'minor-result', authorization_id: evidence.authorization_id, plan_sha256: planHash,
+    result_sha256: sha(readRegular(root, resultPath(scope.folder, planHash))), before_sha256: write.preimage,
+    after_sha256: write.postimage, before_target_sha256: sha(target.before), after_target_sha256: current.target_sha256 };
+}
+
+function verifyReconciledHeadingReferences(root, snapshot, context, targets) {
+  const headings = targets.filter(target => target.kind === 'heading');
+  if (!headings.length) return;
+  const paths = snapshot.generation.objects.map(row => row.path);
+  for (const heading of headings) {
+    const refs = (from, text, anchor) => localLinks(text).filter(link => {
+      const [, fragment] = link.target.split('#');
+      return fragment && decodeURIComponent(fragment) === anchor && linkPath(paths, from, link) === heading.path;
+    }).length;
+    const requireLinks = (path, text, candidates, card) => {
+      if (refs(path, text, heading.before)) fail('RF_MINOR_RECONCILE_OLD_ANCHOR_PRESENT', { path, anchor: heading.before, card });
+      if (refs(path, text, heading.after) !== candidates.reduce((total, target) => total + refs(path, target.after, heading.after), 0)) {
+        fail('RF_MINOR_RECONCILE_ANCHOR_TARGET_MISSING', { path, anchor: heading.after, card });
+      }
+    };
+    for (const path of Object.values(context.paper.paths)) {
+      const note = targetNote(root, snapshot, path);
+      requireLinks(path, note.text, targets.filter(target => target.kind === 'body' && target.path === path));
+    }
+    for (const { path } of context.manifest.presentation_assets ?? []) {
+      const map = parseRegisteredResearchMap(readRegular(root, path), path);
+      for (const node of map.nodes) {
+        const text = node.type === 'file' ? '[[' + node.file + (node.subpath ?? '') + ']]' : node.text;
+        if (text) requireLinks(path, text, targets.filter(target => target.kind === 'canvas'
+          && target.path === path && target.anchor === node.id), node.id);
+      }
+    }
+  }
+}
+
+function reconciliationTools(root, scope, snapshot, proofs, member, issue, transactionCache = new Map()) {
+  const context = { ...memberContext(root, snapshot, member), snapshot };
+  return { root, context, markdownStructure, evidenceMode: scope.evidence_mode, transactionCache,
+    readNote: path => targetNote(root, snapshot, path),
+    verifyLinks: (path, text) => checkLinks(root, snapshot, path, localLinks(text)),
+    verifyHeadingReferences: targets => verifyReconciledHeadingReferences(root, snapshot, context, targets),
+    lockedEvidence: (target, evidence, current) =>
+      lockedReconciliationEvidence({ root, scope, proofs, context, issue }, target, evidence, current) };
+}
+
+async function reconciliationRecords(root, scope) {
+  const names = await readdir(join(root, scope.folder));
+  return names.sort().flatMap(name => {
+    const match = reconciliationName.exec(name);
+    if (!match) return [];
+    try {
+      const file = scope.folder + '/' + name;
+      const bytes = readRegular(root, file);
+      if (sha(bytes) !== 'sha256:' + match[2]) fail('RF_MINOR_RECONCILE_RECORD_CHANGED');
+      const record = JSON.parse(bytes);
+      if (record.schema_version !== RECONCILIATION_PROFILE || record.plan_sha256 !== 'sha256:' + match[1]
+        || record.scope_sha256 !== scope.scope_sha256 || stamp(record.plan) !== record.plan_sha256
+        || !same(record.plan.authorization, scope.authorization) || record.plan.scope_sha256 !== scope.scope_sha256
+        || !Array.isArray(record.plan.issues)
+        || !same(record.authorization, scope.authorization)) fail('RF_MINOR_RECONCILE_RECORD_CHANGED');
+      const issues = record.plan.issues.filter(row => row.status === 'ready' || row.status === 'confirmation_required');
+      if (!issues.length) fail('RF_MINOR_RECONCILE_RECORD_CHANGED');
+      return [{ file, record: { ...record, issues } }];
+    } catch (error) {
+      return [{ file: scope.folder + '/' + name, error: diagnostic(error) }];
+    }
+  });
+}
+
+async function effectiveMinorStatus(root, scope, proofs, rawOutcomes) {
+  const records = await reconciliationRecords(root, scope);
+  const outcomes = new Map(rawOutcomes.map(row => [issueKey(row), row]));
+  const errors = records.filter(row => row.error);
+  const raw = memberStatus(scope, proofs, rawOutcomes);
+  const original = new Map(raw.members.map(member => [member.run, member.counts]));
+  if (records.some(row => row.record) && proofs.ready) {
+    const snapshot = await readRegisteredCommit({ vaultRoot: root });
+    const transactionCache = new Map();
+    for (const { file, record } of records) {
+      if (!record) continue;
+      for (const row of record.issues) {
+        const key = issueKey(row);
+        const member = proofs.members.find(({ run }) => run === row.run);
+        const disclosed = member?.issues.find(issue => issueKey(issue) === key);
+        if (!disclosed || member.skip || outcomes.has(key) && outcomes.get(key).status !== 'pending') continue;
+        try {
+          if (!snapshot.ok || snapshot.evidence_mode !== scope.evidence_mode || row.paper_id !== member.paper_id
+            || row.verification_sha256 !== member.verification_sha256 || row.transaction_id !== member.transaction_id
+            || !row.targets?.length || !['ready', 'confirmation_required'].includes(row.status)
+            || row.status === 'confirmation_required' && (!approvesContentConfirmation(record.confirmation?.user_reply)
+              || record.confirmation.plan_sha256 !== record.plan_sha256)) {
+            fail('RF_MINOR_RECONCILE_BASELINE_CHANGED');
+          }
+          const tools = reconciliationTools(root, scope, snapshot, proofs, member, disclosed, transactionCache);
+          for (const target of row.targets) {
+            const current = readReconciliationTarget(target, tools);
+            if (target.status !== 'matched' || current.target_sha256 !== target.target_sha256) {
+              fail('RF_MINOR_RECONCILE_TARGET_CHANGED', { path: target.path, anchor: target.anchor });
+            }
+            await verifyRetainedReconciliationProof(target, current, tools);
+          }
+          tools.verifyHeadingReferences(row.targets);
+          outcomes.set(key, { ...disclosed, status: 'already_resolved', reconciliation: {
+            record_path: file, method: row.status === 'ready' ? 'verified_history' : 'approved_current_content',
+            targets: row.targets.map(({ path, anchor, language, target_sha256 }) => ({ path, anchor, language, target_sha256 })),
+          } });
+        } catch (error) {
+          errors.push({ file, run: row.run, issue_id: row.issue_id, review_round: row.review_round, error: diagnostic(error) });
+        }
+      }
+    }
+  }
+  const effective = memberStatus(scope, proofs, [...outcomes.values()]);
+  for (const member of effective.members) {
+    member.raw_counts = original.get(member.run);
+    member.effective_counts = member.counts;
+  }
+  return { ...effective, ...(errors.length ? { reconciliation_diagnostics: errors } : {}) };
+}
+
+async function reconciliationPreview(root, scope, proposals, currentChecks) {
+  if (scope.policy !== 'authorized') fail('RF_MINOR_CORRECTION_NOT_AUTHORIZED');
+  if (!Array.isArray(proposals) || !proposals.length) fail('RF_MINOR_RECONCILE_PROPOSALS_REQUIRED');
+  const proofs = await publicationProofs(root, scope);
+  const { outcomes, saved } = originalOutcomes(root, scope);
+  if (!proofs.ready || proofs.applying || saved?.status === 'correcting') fail('RF_MINOR_PUBLICATION_PENDING', memberStatus(scope, proofs));
+  const snapshot = await readRegisteredCommit({ vaultRoot: root });
+  if (!snapshot.ok || snapshot.evidence_mode !== scope.evidence_mode) fail('RF_MINOR_REGISTRY_UNAVAILABLE', { errors: snapshot.errors });
+  const seen = new Set();
+  const transactionCache = new Map();
+  const rows = [];
+  for (const proposal of proposals) {
+    const key = issueKey(proposal ?? {});
+    if (seen.has(key)) fail('RF_MINOR_RECONCILE_DUPLICATE_ISSUE');
+    seen.add(key);
+    const member = proofs.members.find(({ run }) => run === proposal?.run);
+    const issue = member?.issues.find(row => issueKey(row) === key);
+    const base = { run: proposal?.run, issue_id: proposal?.issue_id, review_round: proposal?.review_round,
+      review_receipt_fingerprint: proposal?.review_receipt_fingerprint };
+    if (!issue || member.skip || pendingReason(issue).code === 'RF_MINOR_ISSUE_ORIGIN_AMBIGUOUS') {
+      rows.push({ ...base, status: 'pending', code: 'RF_MINOR_ISSUE_NOT_IN_SCOPE' });
+      continue;
+    }
+    const original = outcomes.find(row => issueKey(row) === key);
+    if (original && original.status !== 'pending') {
+      rows.push({ ...base, status: 'originally_resolved', original_status: original.status });
+      continue;
+    }
+    const binding = { ...base, detail: issue.detail, evidence_location: issue.evidence_location, paper_id: member.paper_id,
+      transaction_id: member.transaction_id, verification_sha256: member.verification_sha256 };
+    try {
+      const tools = reconciliationTools(root, scope, snapshot, proofs, member, issue, transactionCache);
+      const evaluation = await evaluateReconciliationIssue(proposal, issue, tools);
+      rows.push({ ...binding, ...evaluation });
+      if (currentChecks && ['ready', 'confirmation_required'].includes(evaluation.status)) currentChecks.push(() => {
+        for (const target of evaluation.targets) {
+          if (readReconciliationTarget(target, tools).target_sha256 !== target.target_sha256) {
+            fail('RF_MINOR_RECONCILE_TARGET_CHANGED', { path: target.path, anchor: target.anchor });
+          }
+        }
+        tools.verifyHeadingReferences(evaluation.targets);
+      });
+    } catch (error) { rows.push({ ...binding, status: 'pending', ...diagnostic(error) }); }
+  }
+  const plan = { schema_version: RECONCILIATION_PROFILE, scope_sha256: scope.scope_sha256,
+    authorization: scope.authorization, issues: rows };
+  return { plan, plan_sha256: stamp(plan), observed_generation: snapshot.generation_id };
+}
+
+/** Prepare an exact preview without creating a plan, lock, or result file. */
+export async function previewReadingMinorReconciliation({ vaultRoot, authorizationId, run, proposals } = {}) {
+  const root = await rootFor(vaultRoot);
+  const scope = requiredScope(await scopes(root, { authorizationId, run }));
+  return { ok: true, status: 'preview', ...await reconciliationPreview(root, scope, proposals) };
+}
+
+/** Record evidence under the publication lock. The callback never receives the text writer. */
+export async function applyReadingMinorReconciliation({ vaultRoot, authorizationId, run, proposals,
+  expectedPlanSha256, confirmation, onPersistentBoundary } = {}) {
+  if (!DIGEST.test(expectedPlanSha256 ?? '')) fail('RF_MINOR_PLAN_HASH_REQUIRED');
+  const root = await rootFor(vaultRoot);
+  const scope = requiredScope(await scopes(root, { authorizationId, run }));
+  await rootFor(root, scope.evidence_mode);
+  if (onPersistentBoundary && scope.evidence_mode !== 'synthetic') fail('RF_MINOR_SYNTHETIC_ONLY');
+  return withBilingualPublicationTextLock({ vaultRoot: root, scopeSha256: scope.scope_sha256, recover: true }, async () => {
+    const current = loadScope(root, scope.folder);
+    if (current?.scope_sha256 !== scope.scope_sha256) fail('RF_MINOR_RECONCILE_BASELINE_CHANGED');
+    const currentChecks = [];
+    const { plan, plan_sha256 } = await reconciliationPreview(root, scope, proposals, currentChecks);
+    if (plan_sha256 !== expectedPlanSha256) fail('RF_MINOR_RECONCILE_PREVIEW_CHANGED', { plan_sha256 });
+    const records = await reconciliationRecords(root, scope);
+    const saved = records.find(row => row.record?.plan_sha256 === plan_sha256);
+    if (saved) return { ok: true, status: 'recorded', already_recorded: true, record_path: saved.file, plan_sha256, writes: 0 };
+    const issues = plan.issues.filter(row => row.status === 'ready' || row.status === 'confirmation_required');
+    if (!issues.length) fail('RF_MINOR_RECONCILE_NO_MATCHED_ISSUE');
+    const needsConfirmation = issues.some(row => row.status === 'confirmation_required');
+    if (needsConfirmation && (!IDENTIFIER.test(confirmation?.authorization_id ?? '')
+      || confirmation.authorization_id === scope.authorization.authorization_id || !approvesContentConfirmation(confirmation.user_reply))) {
+      fail('RF_MINOR_RECONCILE_CONTENT_APPROVAL_REQUIRED', { plan_sha256 });
+    }
+    const record = { schema_version: RECONCILIATION_PROFILE, scope_sha256: scope.scope_sha256,
+      authorization: scope.authorization, plan_sha256, plan,
+      ...(needsConfirmation ? { confirmation: { authorization_id: confirmation.authorization_id,
+        user_reply: confirmation.user_reply, plan_sha256 } } : {}) };
+    const file = scope.folder + '/RECONCILIATION-' + plan_sha256.slice(7) + '-' + stamp(record).slice(7) + '.json';
+    await onPersistentBoundary?.({ operation: 'before_record', file });
+    for (const check of currentChecks) check();
+    await save(root, file, record);
+    await onPersistentBoundary?.({ operation: 'after_record', file });
+    return { ok: true, status: 'recorded', record_path: file, plan_sha256, written_records: 1, writes: 0 };
+  });
+}
+
 export async function readReadingMinorCorrectionStatus({ vaultRoot, authorizationId, run } = {}) {
   const root = await rootFor(vaultRoot);
   const selected = await scopes(root, { authorizationId, run });
@@ -571,10 +828,8 @@ export async function readReadingMinorCorrectionStatus({ vaultRoot, authorizatio
   const summaries = [];
   for (const scope of selected) {
     const proofs = await publicationProofs(root, scope, queueState);
-    const planned = approvedPlan(root, scope);
-    const saved = planResult(root, scope, planned);
-    const prior = planned && previousResult(root, scope, planned.plan);
-    const status = memberStatus(scope, proofs, saved?.outcomes?.length ? saved.outcomes : [...carriedOutcomes(prior).values()]);
+    const { planned, saved, outcomes } = originalOutcomes(root, scope);
+    const status = await effectiveMinorStatus(root, scope, proofs, outcomes);
     summaries.push({ authorization_id: scope.authorization.authorization_id, policy: scope.policy,
       ...status, ...(planned ? { plan_sha256: planned.plan_sha256 } : {}),
       ...(saved?.status === 'correcting' && proofs.ready ? { status: 'correcting' } : {}) });
@@ -602,9 +857,12 @@ export async function planReadingMinorCorrections({ vaultRoot, authorizationId, 
     }
     const lastCompleted = priorResult ?? (previous && previousResult(root, scope, previous.plan));
     const carried = carriedOutcomes(lastCompleted);
+    const effective = await effectiveMinorStatus(root, scope, proofs, [...carried.values()]);
+    const reconciled = new Map(effective.members.flatMap(row => row.issues).filter(row => row.reconciliation).map(row => [issueKey(row), row]));
     const issues = proofs.members.flatMap(row => row.issues);
     const byKey = new Map(proposals.map(row => [issueKey(row ?? {}), row]));
-    if (byKey.size !== proposals.length || [...byKey.keys()].some(key => carried.has(key) || !issues.some(issue => issueKey(issue) === key))) {
+    if (byKey.size !== proposals.length || [...byKey.keys()].some(key => carried.has(key) || reconciled.has(key)
+      || !issues.some(issue => issueKey(issue) === key))) {
       fail('RF_MINOR_ISSUE_NOT_IN_SCOPE');
     }
     const snapshot = await readRegisteredCommit({ vaultRoot: root });
@@ -614,6 +872,7 @@ export async function planReadingMinorCorrections({ vaultRoot, authorizationId, 
     for (const member of proofs.members) {
       for (const issue of member.issues) {
         if (carried.has(issueKey(issue))) { rows.push(carried.get(issueKey(issue))); continue; }
+        if (reconciled.has(issueKey(issue))) { rows.push({ ...issue, status: 'pending', ...pendingReason(issue) }); continue; }
         if (member.skip) { rows.push({ ...issue, status: 'skipped' }); continue; }
         const proposal = byKey.get(issueKey(issue));
         if (!proposal) { rows.push(pending.get(issueKey(issue)) ?? { ...issue, status: 'pending', ...pendingReason(issue) }); continue; }
@@ -649,7 +908,8 @@ export async function planReadingMinorCorrections({ vaultRoot, authorizationId, 
     await save(root, planPath(scope.folder), plan);
     return { ok: true, status: 'planned', authorization_id: scope.authorization.authorization_id,
       plan_sha256: stamp(plan), plan_path: join(root, planPath(scope.folder)), planned_files: writes.map(({ path, preimage, postimage }) => ({ path, preimage, postimage })),
-      members: memberStatus(scope, proofs, rows.map(row => row.intent === 'confirm' ? { ...row, status: 'pending' } : row)).members };
+      members: (await effectiveMinorStatus(root, scope, proofs,
+        rows.map(row => row.intent === 'confirm' ? { ...row, status: 'pending' } : row))).members };
   });
 }
 
@@ -700,9 +960,16 @@ export async function applyReadingMinorCorrections({ vaultRoot, authorizationId,
     const carried = carriedOutcomes(prior);
     verifyPlanRecords(plan, proofs, carried);
     const resultFile = resultPath(scope.folder, plan_sha256);
-    const result = planResult(root, scope, planned) ?? { schema_version: PROFILE, scope_sha256: scope.scope_sha256,
+    const saved = planResult(root, scope, planned);
+    const result = saved ?? { schema_version: PROFILE, scope_sha256: scope.scope_sha256,
       plan_sha256, status: 'correcting', verified_files: {}, backup_hashes: { ...prior?.backup_hashes }, conflicts: {}, outcomes: [...carried.values()] };
-    if (result.status === 'complete') return { ok: true, ...memberStatus(scope, proofs, result.outcomes), writes: 0 };
+    const before = await effectiveMinorStatus(root, scope, proofs, result.outcomes);
+    if (result.status === 'complete' || (saved?.status !== 'correcting' && before.status === 'complete')) {
+      return { ok: true, ...before, writes: 0 };
+    }
+    const reconciled = new Set(before.members.flatMap(row => row.issues).filter(row => row.reconciliation).map(issueKey));
+    if (plan.writes.some(row => plan.rows.some(issue => reconciled.has(issueKey(issue))
+      && issue.ranges?.some(range => range.path === row.path)))) fail('RF_MINOR_USE_UPDATED_PLAN');
     const snapshot = await readRegisteredCommit({ vaultRoot: root });
     if (!snapshot.ok || snapshot.evidence_mode !== scope.evidence_mode) fail('RF_MINOR_REGISTRY_UNAVAILABLE', { errors: snapshot.errors });
     const contexts = new Map(proofs.members.map(row => [row.run, memberContext(root, snapshot, row)]));
@@ -788,7 +1055,7 @@ export async function applyReadingMinorCorrections({ vaultRoot, authorizationId,
     result.outcomes = outcomes;
     result.status = summary.status;
     await save(root, resultFile, result);
-    return { ok: true, ...summary, writes, result_path: join(root, resultFile) };
+    return { ok: true, ...await effectiveMinorStatus(root, scope, proofs, outcomes), writes, result_path: join(root, resultFile) };
   });
   try {
     const { advanceEvalRetention } = await import('./reading-eval-retention.mjs');

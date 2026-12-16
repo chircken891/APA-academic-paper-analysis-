@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fixtureReviewDelivery } from './review-delivery.mjs';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -231,7 +232,7 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
       source_root: 'sources/' + key, revision: '1' };
   }
   const supplementPdf = options.clippingsRoot && options.supplementPdf ? {
-    id: 'supplement-pdf', path: join(options.clippingsRoot, '补充材料 (附录).pdf'), bytes: Buffer.from('%PDF-1.7 synthetic supplement'),
+    id: 'supplement-pdf', path: join(options.clippingsRoot, '补充材料 (附录).pdf'), bytes: options.supplementBytes ?? Buffer.from('%PDF-1.7 synthetic supplement'),
   } : undefined;
   if (supplementPdf) {
     await writeFile(supplementPdf.path, supplementPdf.bytes);
@@ -423,6 +424,10 @@ with zipfile.ZipFile(sys.argv[2],'w') as z:
       finding: 'The two validation-fold medians among participants without the outcome were averaged to fix the threshold of 6. The independent evaluation used this fixed threshold and counted positives among participants with the outcome.',
       step_ids: ['select-threshold', 'external-test'], section_ids: ['methods', 'held-out-test'], source_refs: [cutoffLocator] }] : []),
   ], issues: [], scope: 'Synthetic overall review of the exact complete bilingual candidate.' };
+  if (!options.review && ['reading-revision-1.3','reading-revision-1.4'].includes(binding.configured_setup?.revision_submission_profile)) {
+    const instruction=reviewRequest.instruction_file ? await readFile(reviewRequest.instruction_file.path,'utf8') : reviewRequest.emittedStep.arguments.message;
+    Object.assign(review,fixtureReviewDelivery(JSON.parse(instruction.split('\n\n').at(-1))));
+  }
   const acceptedReview = options.completeReview === false ? null : await complete(reviewRequest, review);
   const resources = adopted?.resources ?? [
     { path: presentation.source_pdf, source_path: source.path, sha256: source.sha256, byte_length: source.byte_length },

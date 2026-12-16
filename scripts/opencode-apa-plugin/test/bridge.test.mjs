@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createBridge, trustedBudget, readingBudget } from '../bridge.mjs';
 import { collectRuntimeEvidence } from '../bridge-preflight.mjs';
+import { hostApiApproval } from '../bridge-host-api.mjs';
 import { controlFile, createNodeRunner, digest } from '../bridge-runtime.mjs';
 
 async function temp(t) {
@@ -26,6 +27,19 @@ test('budget comes from a delivered user authorization and retains per-paper sco
   assert.match(trustedBudget(binding).authorizationId, /^opencode-[a-f0-9]{64}$/);
   binding.admittedMessages.push({ messageID: 'overflow', text: '授权本篇阅读 4 次任务，总调用 999999999999999999 次' });
   assert.throws(() => trustedBudget(binding), { code: 'APA_OPENCODE_BUDGET_INVALID' });
+});
+
+test('a delivered each-paper host approval can cover the verified role and source subset of a narrowed single reading', () => {
+  const binding = { sessionID: 'origin', admittedMessages: [
+    { messageID: 'admitted', text: '授权每篇宿主角色 evidence,english-writer 读取各篇已登记材料' },
+    { messageID: 'unrelated', text: '授权本篇宿主角色 chinese-writer 读取本篇已登记材料' },
+  ] };
+  const subset = hostApiApproval(binding, { evidence: {} }, ['paper.pdf', 'supp.pdf'], { batch: false, allowSubset: true });
+  assert.deepEqual(subset.roles, ['evidence']);
+  assert.deepEqual(subset.read_paths, ['paper.pdf', 'supp.pdf']);
+  assert.match(subset.authorization_id, /^opencode-[a-f0-9]{64}$/u);
+  assert.equal(hostApiApproval(binding, { methods: {} }, [], { batch: false, allowSubset: true }), undefined);
+  assert.equal(hostApiApproval(binding, { 'chinese-writer': {} }, [], { batch: true, allowSubset: true }), undefined);
 });
 
 test('Editor rejection restores the frozen validator location without changing the draft or decision', async t => {

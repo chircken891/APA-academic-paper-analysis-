@@ -13,6 +13,17 @@ import { captureReadingFirstPublicationSource, compactReadingFirstCheckpoint, fi
 import { commitOwnedArtifact, createOwnedArtifactBroker } from '../../scripts/v3/owned-artifact-store.mjs';
 import { prepareReadingFirstPublication } from '../../scripts/v3/reading-first-publication.mjs';
 async function configuredRepo(t, enabled = false) {
+  // This low-level recovery fixture bypasses preparse. Give the frozen interpreter
+  // countable PDF pages so physical locators can be verified.
+  const generated = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', `import fitz,sys,base64,json
+def sample(n):
+    with fitz.open() as d:
+        for i in range(n):
+            d.new_page().insert_text((60,80), 'Synthetic threshold 6. Held-out performance 8 of 10. Page %d' % (i+1))
+        return base64.b64encode(d.tobytes()).decode()
+print(json.dumps([sys.executable,sample(1),sample(2)]))`], {encoding:'utf8'});
+  assert.equal(generated.status,0,generated.stderr);
+  const [python,main,supplement] = JSON.parse(generated.stdout);
   const root = await mkdtemp(join(tmpdir(), 'apa-configured-reading-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, 'config'));
@@ -21,7 +32,7 @@ async function configuredRepo(t, enabled = false) {
   const choice = { mode: 'explicit', model: 'gpt-6.1-sol', reasoning_effort: 'low' };
   const config = { schema_version: 'apa-local-config-1.0', models: { science: choice, overrides: { results: { ...choice, reasoning_effort: 'high' } },
     roles: Object.fromEntries(['english-writer','chinese-writer','translation','reading-editor','independent-verifier'].map(role => [role, choice])) },
-    paths: { runs: '.tmp/runs', parse: '.tmp/parse', candidates: '.tmp/candidates' }, parser: { runtime_home: join(root, 'mineru') },
+    paths: { runs: '.tmp/runs', parse: '.tmp/parse', candidates: '.tmp/candidates' }, parser: { python, runtime_home: join(root, 'mineru') },
     reading: { source_language: 'zh-CN', presentation_mode: 'reading-editor' },
     writing_skills: Object.fromEntries(['nature-writing','nature-polishing','nature-shared','humanizer','humanizer-zh','stss'].map(key => [key, { enabled: enabled && key === 'humanizer', ...(enabled && key === 'humanizer' ? { path: guide } : {}) }])) };
   await writeFile(join(root, 'config/apa.local.json'), JSON.stringify(config));
@@ -29,12 +40,12 @@ async function configuredRepo(t, enabled = false) {
   await mkdir(bin, { recursive: true });
   await writeFile(join(bin, process.platform === 'win32' ? 'python.exe' : 'python'), 'synthetic executable presence only');
   await writeFile(join(root, 'mineru', 'config.yaml'), 'synthetic config presence only');
-  return { root, config };
+  return { root, config, sourceText:Buffer.from(main,'base64'), supplementBytes:Buffer.from(supplement,'base64') };
 }
 
 
 async function setup(t, { completeReview = true, publicationResources = false } = {}) {
- const {root} = await configuredRepo(t); const runId='run_'+ 'a'.repeat(32); let prepared;
+ const {root,sourceText,supplementBytes} = await configuredRepo(t); const runId='run_'+ 'a'.repeat(32); let prepared;
  const runRoot=join(root,'.tmp/runs',runId), clippingsRoot=join(root,'Clippings');
  const figurePath='Figures/' + runId + '/figure.png';
  const imagePath=join(runRoot,'resources/results/figure.png');
@@ -43,7 +54,7 @@ async function setup(t, { completeReview = true, publicationResources = false } 
  if (publicationResources) {
    const sha=bytes=>'sha256:'+createHash('sha256').update(bytes).digest('hex');
    const image=Buffer.from('Synthetic registered figure bytes.');
-   const pdf=Buffer.from('%PDF-1.7 synthetic supplement');
+   const pdf=supplementBytes;
    const source={id:'supplement-pdf',path:join(clippingsRoot,'补充材料 (附录).pdf'),sha256:sha(pdf),byte_length:pdf.length};
    await mkdir(join(runRoot,'resources/results'),{recursive:true});
    await writeFile(imagePath,image);
@@ -58,7 +69,7 @@ async function setup(t, { completeReview = true, publicationResources = false } 
    manifestRef={path:join(runRoot,artifactPath),resources_root:join(runRoot,'resources/results'),sha256:sha(bytes),byte_length:bytes.length};
  }
  const fixture = await reviewedReadingFirstFixture(t,{artifactRoot:runRoot,clippingsRoot,
-  supplementPdf:true,instructionProfile:'configured-reading-2.4',methodsFirst:true,runId,instructionFiles:true,completeReview,
+  sourceText,supplementBytes,supplementPdf:true,instructionProfile:'configured-reading-2.4',methodsFirst:true,runId,instructionFiles:true,completeReview,
   ...(manifestRef ? {figurePath,transformScience(role,value) {
     if (role==='results') value.resource_manifest=manifestRef;
     if (role==='integration') {
@@ -140,7 +151,9 @@ test('an authorized renderer revision keeps PDF dependencies outside its files',
   await fixture.complete(fixture.reviewRequest, { ...fixture.review, issues: [{
     severity: 'material', kind: 'layout', detail: 'Restore the personal notes heading layout.',
     repair_owner: 'renderer', affected_paths: [note.path],
-    repair_scope: { status: 'located', section_ids: ['findings'], knowledge_ids: [], visual_ids: [], editor_fields: [] },
+    evidence_location:note.path+'#Personal Notes', completion_condition:'Keep the original heading below the restored note.',
+    original_observation:'The heading replaced the note.', supported_meaning:'Both the reader note and its heading should remain.',
+    repair_scope: { status: 'located', section_ids: [], knowledge_ids: [], visual_ids: [], editor_fields: [] },
   }] });
   const existingTargets = [{ path: note.path, bytes: Buffer.from(note.content.replace('## Personal Notes', 'Reader note.\n\n## Personal Notes')), managedHash: note.managedHash }];
   const revised = await materializeConfiguredReadingCandidate({ ...args, candidateRevision: 2, existingTargets, targetRegistry: first.candidate.targetRegistry });

@@ -171,6 +171,25 @@ async function matchResources(data, basis, supplied, approvals, saved) {
   return rows;
 }
 
+// A completed run can be rebound after its immutable resource index was sealed.
+// Reconstruct the exact old digest with today's source bindings and the approved old tools.
+async function matchesReboundHandoff(data, basis, saved) {
+  const { execution_runtime: current, artifact_root: runRoot, binding } = data.recipe;
+  if (!current || data.origin !== 'live' || !saved?.dependencies
+    || !same(saved, { ...basis, dependencies:saved.dependencies })) return false;
+  const { readVerifiedReadingSessionRebindHistory } = await import('./reading-session.mjs');
+  const { snapshotPublicationTools } = await import('./reading-first-publish.mjs');
+  const location = { repoRoot:basis.vault_root, runId:basis.run_id, runRoot };
+  const history = await readVerifiedReadingSessionRebindHistory({ ...location, expectedBinding:binding });
+  if (!same(history.at(-1)?.current,current)
+    || !same(await snapshotPublicationTools(current,location,binding),data.tool_bindings)) return false;
+  for (const {previous} of history.reverse()) {
+    const tools = await snapshotPublicationTools(previous,location,binding);
+    if (sha(JSON.stringify([data.source_bindings,tools])) === saved.dependencies) return true;
+  }
+  return false;
+}
+
 export async function resolvePublicationResources({ source, vaultRoot, run, resources, presentationAssetRegistrations }) {
   const start = performance.now();
   const data = await inspectReadingFirstPublicationSource(source);
@@ -183,19 +202,21 @@ export async function resolvePublicationResources({ source, vaultRoot, run, reso
   const basis = basisFor(data,root);
   const path = data.recipe.artifact_root && handoffPath(data.recipe.artifact_root,basis);
   const saved = path && await savedHandoff(path);
-  if (saved && !same(saved.basis,JSON.parse(JSON.stringify(basis)))) fail('RF_PUBLICATION_HANDOFF_CHANGED', {path});
-  const cached = saved && !resources && verifiedIndex(data,saved);
+  const serializedBasis = JSON.parse(JSON.stringify(basis));
+  const rebound = saved && !same(saved.basis,serializedBasis);
+  if (rebound && !await matchesReboundHandoff(data,serializedBasis,saved.basis)) fail('RF_PUBLICATION_HANDOFF_CHANGED', {path});
+  const cached = saved && !rebound && !resources && verifiedIndex(data,saved);
   const rows = cached ? saved.resources : await matchResources(data,basis,resources,presentationAssetRegistrations,saved);
   return {resources:rows,identity:data.identity,profile:basis.profile,unresolved_minor_issues:basis.unresolved_minor_issues,
-    basis, path, metrics:{reviewed_content_reused:Number(Boolean(data.reviewed_content_reused)),verified_ms:verified-start, resources_ms:performance.now()-verified, reused:Number(Boolean(cached)), assembled:Number(!cached),
+    basis, path, ...(rebound ? {sealedBasis:saved.basis} : {}), metrics:{reviewed_content_reused:Number(Boolean(data.reviewed_content_reused)),verified_ms:verified-start, resources_ms:performance.now()-verified, reused:Number(Boolean(cached)), assembled:Number(!cached),
       peak_rss_kb:process.resourceUsage().maxRSS}};
 }
 
 // Only the completing session creates a handoff. Frozen older sessions remain read only.
 export async function persistReadingResourceHandoff({source,vaultRoot,run,runRoot}) {
-  const {path,basis,resources,metrics} = await resolvePublicationResources({source,vaultRoot,run});
+  const {path,basis,sealedBasis,resources,metrics} = await resolvePublicationResources({source,vaultRoot,run});
   if (!path || path !== handoffPath(resolve(runRoot),basis) || await realpath(runRoot) !== resolve(runRoot)) fail('RF_ONE_STEP_RUN_MISMATCH');
-  const bytes = Buffer.from(JSON.stringify({basis,resources}) + '\n');
+  const bytes = Buffer.from(JSON.stringify({basis:sealedBasis ?? basis,resources}) + '\n');
   if (!metrics.reused && !await savedHandoff(path)) {
     const temp = path + '.' + randomUUID();
     await writeFile(temp,bytes,{flag:'wx'});

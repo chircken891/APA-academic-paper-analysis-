@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import YAML from 'yaml';
 import { validateReadingFirstEditor } from './reading-first-editor.mjs';
 import { METHODS_READING_EDITOR_PROFILE } from './reading-first-editor-contract.mjs';
-import { isMethodsFirstReadingProfile } from '../lib/reading-profiles.mjs';
+import { supportsStrictRevision, isMethodsFirstReadingProfile } from '../lib/reading-profiles.mjs';
 import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 import { buildResearchMapCanvas, normalizeResearchMapStepLinks, serializeResearchMapCanvas, researchMapCanvasSection } from './research-map-canvas.mjs';
 import { fingerprintV3Json } from './semantic-package-validator.mjs';
@@ -85,8 +85,43 @@ export function normalizeReadingFirstMap(declaredMap = { steps: [], findings: []
   return map;
 }
 
+// Some accepted views group the method steps at the end of design. Only
+// change display grouping when the map and both indexes identify those steps.
+function groupMethodSteps(views, editor, map) {
+  if (views.some(view => !Array.isArray(view.sections) || view.sections.some(row => row.module_id === 'methods'))) return views;
+  const design = views[0].sections.filter(row => row.module_id === 'design');
+  const methods = new Set();
+  for (let i = design.length - 1; i > 0; i--) {
+    const { id } = design[i];
+    if (editor.argument.question.section_id === id || map.findings.some(row => row.section_id === id)
+      || !map.steps.some(row => row.section_id === id)
+      || !languages.every(lang => editor.languages[lang].methods.some(row => row.section_ids.includes(id)))) break;
+    methods.add(id);
+  }
+  if (!methods.size) return views;
+  return views.map(view => ({ ...view, sections: view.sections.map(section =>
+    section.module_id === 'design' && methods.has(section.id) ? { ...section, module_id: 'methods' } : section) }));
+}
+
+// A staged map can retain an Integrator label after the Editor corrected the
+// matching claim. Only reuse the title for an unambiguous reviewed finding.
+export function repairFindingLabels(presentation, editor, issues) {
+  if (!editor?.argument?.stage_map || !presentation?.map?.findings?.length) return presentation;
+  const sections = new Set(issues.flatMap(issue => issue.severity === 'material' && issue.repair_owner === 'renderer'
+    && issue.repair_scope?.status === 'located' && issue.repair_scope.editor_fields?.includes('map')
+    ? issue.repair_scope.section_ids : []));
+  if (!sections.size) return presentation;
+  const findings = presentation.map.findings.map(node => {
+    if (!sections.has(node.section_id)) return node;
+    const claims = editor.argument.claims.filter(claim => claim.finding_ids.includes(node.id));
+    if (claims.length !== 1 || claims[0].finding_ids.length !== 1 || claims[0].section_id !== node.section_id) return node;
+    return { ...node, label: claims[0].title };
+  });
+  return { ...presentation, map: { ...presentation.map, findings } };
+}
+
 /** Pure candidate rendering. Paths are vault relative; assets are copied by the caller. */
-export function renderReadingFirstObsidian({ identity, views, presentation, targetRegistry, existingTargets = [], knowledgeRegistry = [], readingEditor, expandedMethodIndex = false, stagedResearchMap = false, noteLayout, sourceLanguage, instructionProfile } = {}) {
+export function renderReadingFirstObsidian({ identity, views, presentation, targetRegistry, existingTargets = [], knowledgeRegistry = [], readingEditor, expandedMethodIndex = false, stagedResearchMap = false, noteLayout, sourceLanguage, instructionProfile, knowledgeIdentityProfile } = {}) {
   if (!presentation || presentation.schema_version !== 'reading-first-obsidian-1.0' || !Array.isArray(views) || views.length !== 2 || languages.some(language => views.filter(view => view.language === language).length !== 1)) fail('RF_OBSIDIAN_INPUT_INVALID');
   const p = applyReadingFirstKnowledgeContent({ presentation, views });
   const sharedKnowledge = p.knowledge_layout === 'shared-bilingual-1.0';
@@ -109,6 +144,7 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
     const required = ['abstract', 'design', 'methods', 'findings', 'discussion', 'limitations', 'conclusion'];
     if (modules.length !== required.length || modules.some((item, index) => item.id !== required[index])) fail('RF_OBSIDIAN_MODULE_INVALID');
     modules.forEach(item => localized(item.label));
+    if (expandedMethods && instructionProfile === 'configured-reading-2.4') views = groupMethodSteps(views, editor, p.map);
     const structure = views.map(view => {
       if (!Array.isArray(view.sections)) fail('RF_OBSIDIAN_SECTION_INVALID');
       const order = view.sections.map(section => modules.findIndex(item => item.id === section.module_id));
@@ -215,7 +251,8 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
   const visualSourceHref = (target, visual) => href(target, visualSources.get(visual.id)) + (visual.locator?.kind === 'docx-figure' ? '' : '#page=' + visualPage(visual));
   const map = normalizeReadingFirstMap(p.map ?? undefined, new Set(byId.keys()), { methodsFirst });
   const nodes = [...map.steps, ...map.findings];
-  const supportNotes = [], knowledgeProposals = [], knowledgeMergeCandidates = [], destinations = new Map(), identityMatches = new Map();
+  const supportNotes = [], knowledgeProposals = [], knowledgeMergeCandidates = [], knowledgeIdentityDecisions = [], destinations = new Map(), identityMatches = new Map();
+  const catalogIdentity = supportsStrictRevision(knowledgeIdentityProfile);
   const applicationSectionsById = new Map();
   const definitionIndexes = new Map();
   for (const item of knowledge) {
@@ -225,16 +262,25 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
     if (!writerLayout) item.placements.forEach(item => checkPlacement(item));
     if (sharedKnowledge) {
       for (const language of languages) if (!Array.isArray(item.paragraphs?.[language]) || !item.paragraphs[language].length || item.paragraphs[language].some(text => typeof text !== 'string' || !text.trim())) fail('RF_OBSIDIAN_KNOWLEDGE_INVALID');
-      if (item.source_kind === 'paper-fact') continue;
-      const identityMatch = matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, vaultPath });
+      if (item.source_kind === 'paper-fact') {
+        if (catalogIdentity) knowledgeIdentityDecisions.push({ knowledge_id:item.id, mode:'paper-specific', candidate_paths:[] });
+        continue;
+      }
+      const identityMatch = matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, vaultPath, knowledgeIdentityProfile });
       identityMatches.set(item.id, identityMatch);
       const applicationSections = methodsFirst ? collectSharedKnowledgeApplications({ item, views, presentation: p, editor, expandedMethodIndex }) : undefined;
       applicationSectionsById.set(item.id, applicationSections);
       const result = renderSharedKnowledge({ item, knowledgeRegistry, identityMatch, paperTargets: registry.paper_targets,
-        paperId: identity.paper_id, paperTitle: p.bibliography.title, vaultPath, href, applicationSections });
+        paperId: identity.paper_id, paperTitle: p.bibliography.title, vaultPath, href, applicationSections, knowledgeIdentityProfile });
       supportNotes.push(result.note);
       if (result.proposal) knowledgeProposals.push(result.proposal);
-      knowledgeMergeCandidates.push(...draftReadingFirstKnowledgeComparisons({ item, knowledgeRegistry, match: identityMatch, target: result.note.path, indexes: definitionIndexes }));
+      const comparisons = draftReadingFirstKnowledgeComparisons({ item, knowledgeRegistry, match: identityMatch, target: result.note.path,
+        indexes: definitionIndexes, knowledgeIdentityProfile });
+      knowledgeMergeCandidates.push(...comparisons);
+      if (catalogIdentity) knowledgeIdentityDecisions.push({ knowledge_id:item.id, mode:result.proposal ? 'reused' : 'created',
+        candidate_path:result.note.path, ...(result.proposal ? { registered_path:result.note.path, match_tier:identityMatch.tier,
+          ...(identityMatch.matches[0]?.content_sha256 ? { registered_sha256:identityMatch.matches[0].content_sha256 } : {}) } : {}),
+        candidate_paths:comparisons.map(row => row.registered_path) });
       for (const language of languages) destinations.set(`${item.id}:${language}`, result.note.path);
       continue;
     }
@@ -266,7 +312,7 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
     });
     supportNotes[index] = renderSharedKnowledge({ item, knowledgeRegistry, identityMatch: identityMatches.get(item.id),
       paperTargets: registry.paper_targets, paperId: identity.paper_id, paperTitle: p.bibliography.title,
-      vaultPath, href, resolveReferences, applicationSections: applicationSectionsById.get(item.id) }).note;
+      vaultPath, href, resolveReferences, applicationSections: applicationSectionsById.get(item.id), knowledgeIdentityProfile }).note;
   }
   for (const note of sharedKnowledge ? [] : supportNotes) {
     const otherLanguage = languages.find(language => language !== note.language);
@@ -492,6 +538,7 @@ export function renderReadingFirstObsidian({ identity, views, presentation, targ
     return { language, path: target, content: merged.bytes.toString('utf8'), bytes: merged.bytes, managedHash: merged.managedHash };
   });
   return { notes, supportNotes, knowledgeProposals, ...(knowledgeMergeCandidates.length ? { knowledgeMergeCandidates } : {}),
+    ...(catalogIdentity ? { knowledgeIdentityDecisions } : {}),
     ...(sharedKnowledge ? { visual_resources: structuredClone(visuals) } : {}), ...(generatedAssets.length ? { generated_assets: generatedAssets } : {}),
     assetPaths: [...new Set([p.source_pdf, ...sources.values(), ...visuals.map(visual => visual.path), ...generatedAssets.map(asset => asset.path)])], targetRegistry: registry, review: { status: 'pending', reason: 'Rendered reading experience requires overall review and native Obsidian acceptance.' } };
 }

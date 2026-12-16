@@ -43,7 +43,7 @@ test('2.3 freezes its own science, reading and Editor prompt bytes', async () =>
   assert.match(pack.sections['Common data contract'], /include `application_section_ids` for every shared `method-background` entry even when Editor is disabled/);
   assert.match(pack.sections.Translation, /Copy `knowledge_content\[\]\.application_section_ids` unchanged/);
   assert.match(pack.sections['Overall Verifier'], /verify that 3\.1 shows the expanded numbered Methods and concepts index/);
-  assert.match(pack.sections['Reading Editor'], /methods: \[\{id, title, explanation, application,/);
+  assert.match(pack.sections['Reading Editor'], /methods: \[\{id: '[a-z][a-z0-9-]*', title, explanation, application,/);
   assert.match(pack.sections['Reading Editor'], /first substantive use across the paper body/);
 });
 

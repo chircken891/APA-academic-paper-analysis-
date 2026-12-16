@@ -326,7 +326,7 @@ function comparePlans(original, derived, record, originalRecord, data, prepared)
 const sourceStamp = data => ({ recipe_fingerprint: data.recipe.recipe_fingerprint,
   candidate_fingerprint: data.candidate.presentation_fingerprint, reading_review_fingerprint: data.reading_review_fingerprint });
 
-async function snapshotPublicationTools(manifest, { repoRoot, runRoot }, binding) {
+export async function snapshotPublicationTools(manifest, { repoRoot, runRoot }, binding) {
   const path = join(manifest.code_root, 'scripts', 'v3', 'reading-first-runtime.mjs');
   try { verifyReadingRuntimeSnapshot({ manifest, repoRoot, runRoot }); }
   catch (error) { fail(error.code ?? 'RF_ONE_STEP_QUEUE_RUNTIME_SNAPSHOT_INVALID', { path: error.path ?? manifest.code_root, reason: error.message }); }

@@ -50,11 +50,12 @@ async function loadMember({ batch, project }, index) {
     verifyReadingRuntimeSnapshot({ manifest: reference.manifest, repoRoot: root, runRoot: member.run_root });
   }
   return {
-    status: 'prepared', run_id: member.run_id, run_root: member.run_root, sources: marker.sources, options: marker.options, source_grouping: marker.source_grouping,
+    status: 'prepared', run_id: member.run_id, run_root: member.run_root, sources: marker.sources, options: marker.options,
+    source_grouping: marker.identity_evidence ? { ...marker.source_grouping, basis: marker.identity_evidence.basis } : marker.source_grouping,
     paper_id: marker.paper_id, code_root: reference.manifest.code_root, batch_run_sha256: reference.batch_run_sha256,
-    configuration_fingerprint: marker.configuration_fingerprint, started,
+    configuration_fingerprint: marker.configuration_fingerprint, started, intake_profile: marker.intake_profile,
     preparation_started: started || await exists(join(member.run_root, 'reading-batch-checkpoint.json')) ||
-      await exists(join(root, '.tmp', 'opencode-apa-prepare', member.run_id, 'request.json')),
+      marker.intake_profile === undefined && await exists(join(root, '.tmp', 'opencode-apa-prepare', member.run_id, 'request.json')),
   };
 }
 
@@ -64,7 +65,7 @@ async function unstartedMembers(root, batchId, count) {
   const members = [];
   for (const [index] of context.batch.papers.entries()) {
     const member = await loadMember(context, index + 1);
-    if (member.status !== 'prepared' || member.started ||
+    if (member.status !== 'prepared' || member.started || member.intake_profile ||
       await exists(join(member.run_root, 'reading-batch-checkpoint.json')) ||
       await exists(join(root, '.tmp', 'opencode-apa-prepare', member.run_id, 'request.json'))) {
       fail('APA_OPENCODE_BATCH_REGROUPING_MEMBER_ACTIVE');

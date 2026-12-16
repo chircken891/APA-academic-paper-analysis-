@@ -116,7 +116,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
         delta = {"role": "assistant", "content": "隔离测试回环服务回执。"}
         finish = "stop"
         with server.lock:
-            server.requests.append({"case": tag, "route": self.path, "body": body})
+            server.requests.append({"case": tag, "route": self.path, "body": body, "observed_ms": time.time_ns() // 1_000_000})
             if tag in server.plans and tag not in server.replied:
                 server.replied.add(tag)
                 tool, arguments = server.plans[tag]
@@ -744,7 +744,7 @@ def main():
     parser.add_argument("--host", type=Path, action="append", required=True, help="installed host executable, repeat to compare")
     parser.add_argument("--node", default=shutil.which("node"), type=Path, help="installed Node 24 executable")
     parser.add_argument("--report", type=Path, required=True, help="destination for JSON receipts")
-    parser.add_argument("--temp-dir", type=Path, help="optional existing temporary directory outside the project")
+    parser.add_argument("--temp-dir", type=Path, help="optional existing temporary directory outside the plugin package")
     args = parser.parse_args()
     if not args.node or not args.node.is_file():
         parser.error("supply the path to Node 24")
@@ -754,8 +754,8 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="apa-opencode-compat-", dir=args.temp_dir, ignore_cleanup_errors=True) as temp:
         root = Path(temp).resolve()
-        if root == PACKAGE or any(ancestor in PACKAGE.parents for ancestor in root.parents if (ancestor / ".git").exists()):
-            parser.error(f"choose a temporary directory outside the source checkout: {root}")
+        if root.is_relative_to(PACKAGE):
+            parser.error(f"choose a temporary directory outside the plugin package: {root}")
         frozen = root / "frozen-package"
         for original in package_files(PACKAGE):
             target = frozen / original.relative_to(PACKAGE)

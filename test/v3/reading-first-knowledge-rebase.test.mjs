@@ -22,6 +22,27 @@ test('created and reused contributions compare in both successful mode combinati
   }
 });
 
+test('reused contributions retain legacy localized aliases stored as plain strings', () => {
+  const incoming = { ...item, aliases: [{ en: 'Cox model' }, { en: 'proportional hazards model' }] };
+  const node = { ...reused(), aliases: ['Cox model', 'proportional hazards model'] };
+  const original = extractOwnKnowledge({ content: content(node), paperId: 'paper-b', item: incoming, mode: 'reused' });
+  assert.deepEqual(compareOwnKnowledge({ original, rebased: extract(node, 'reused') }), { dropped_paragraphs: [] });
+});
+
+test('rebasing verifies every localized alias in either representation', () => {
+  const aliases = { en: 'Cox model', 'zh-CN': 'Cox 模型' };
+  const original = extract({ ...item, aliases: [aliases] }, 'created');
+  const compare = nodeAliases => compareOwnKnowledge({
+    original, rebased: extract({ ...reused(), aliases: nodeAliases }, 'reused'),
+  });
+  assert.deepEqual(compare(['Cox 模型', { en: 'Cox model' }]), { dropped_paragraphs: [] });
+  assert.deepEqual(compare({ en: ['Cox model'], 'zh-CN': ['Cox 模型'] }), { dropped_paragraphs: [] });
+  assert.throws(() => compare(['Cox model']), {
+    code: 'RF_REBASE_OWN_KNOWLEDGE_CHANGED',
+    details: { mode_before: 'created', mode_after: 'reused', path: undefined, missing: [{ kind: 'alias', alias: 'Cox 模型' }] },
+  });
+});
+
 test('deduplicated paragraphs are recorded from existing node content', () => {
   const node = reused();
   node.paper_additions[0].paragraphs = { en: [], 'zh-CN': ['本篇'] };

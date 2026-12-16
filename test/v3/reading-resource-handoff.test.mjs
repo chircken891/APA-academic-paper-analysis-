@@ -8,8 +8,8 @@ import { supportsRevisionSubmission } from '../../scripts/lib/reading-profiles.m
 
 test('only explicit supported revision profiles enable versioned submissions', () => {
   assert.equal(supportsRevisionSubmission(undefined), false);
-  for (const version of ['1.1', '1.2']) assert.ok(supportsRevisionSubmission('reading-revision-' + version));
-  for (const value of [null, '', 'reading-revision-1.3']) {
+  for (const version of ['1.1', '1.2', '1.3']) assert.ok(supportsRevisionSubmission('reading-revision-' + version));
+  for (const value of [null, '', 'reading-revision-1.4']) {
     assert.throws(() => supportsRevisionSubmission(value), {code: 'READING_REVISION_PROFILE_UNSUPPORTED'});
   }
 });

@@ -20,7 +20,13 @@ export async function resolveReadingSessionContinuation({ options, inspection, r
     options = { ...options, ...migration };
   } else if (options.scientificInput?.science_migration !== undefined) fail('SCIENCE_MIGRATION_INPUT_INVALID');
 
-  const batchRun = runRoot && readBatchRun(runRoot, options.runId, reference?.batch_run_sha256);
+  let batchRun = runRoot && readBatchRun(runRoot, options.runId, reference?.batch_run_sha256);
+  if (!migration && (reference?.intake_sha256 || batchRun?.intake_profile)) {
+    const { readIntakeMarker, validateIntakeCreation } = await import('./reading-intake.mjs');
+    batchRun = await validateIntakeCreation(await readIntakeMarker(options.repoRoot, runRoot, reference), options);
+  } else if (!migration && (!reference || reference.manifest?.files.some(row => row.path === 'scripts/v3/reading-intake.mjs'))) {
+    fail('READING_INTAKE_REQUIRED');
+  }
   if (!batchRun && !migration) return null;
   const instructionProfile = batchRun
     ? assertBatchRunOptions(batchRun, options, { manifest, configurationFingerprint: inspection.fingerprint })
@@ -39,6 +45,11 @@ export async function resolveReadingSessionContinuation({ options, inspection, r
   verifiedContinuations.set(context, { runId: options.runId, repoRoot: options.repoRoot, instructionProfile, batchRun, revisionSubmissionProfile,
     languageHandoff: batchRun?.language_handoff ?? languageHandoff });
   return { options: { ...options, instructionProfile }, batchRun, context };
+}
+
+export function readingSessionIntake(context) {
+  const marker = verifiedContinuations.get(context)?.batchRun;
+  if (marker?.intake_profile) return { profile: marker.intake_profile, parseRoot: marker.parse_root };
 }
 
 export function readingSessionFrozenLanguageHandoff(context) {

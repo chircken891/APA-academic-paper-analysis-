@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
-import { COMPACTION_BOUNDARIES, COMPACTION_POLICY } from './reading-compaction.mjs';
+import { compactionBoundaries, COMPACTION_POLICY, FOUR_BOUNDARY_COMPACTION_POLICY } from './reading-compaction.mjs';
 
 const shortText = value => typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 512;
 const date = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
@@ -24,7 +24,8 @@ const verifiedHost = 'host-record-verified';
 const relayed = 'controller-relayed-identity-unverified';
 const mismatch = () => ({ error: 'READING_SESSION_COMPACTION_REPLY_MISMATCH' });
 
-export const durableCompaction = binding => binding?.compaction_policy?.profile === COMPACTION_POLICY;
+export const durableCompaction = binding =>
+  [FOUR_BOUNDARY_COMPACTION_POLICY, COMPACTION_POLICY].includes(binding?.compaction_policy?.profile);
 export const currentCompactionPause = (pauses = []) => {
   const last = pauses.at(-1);
   return last && !last.reply ? last : null;
@@ -51,13 +52,14 @@ function validSavedReply(reply, pause) {
     && [reply.reminder_sha256, reply.reply_sha256].every(value => /^sha256:[a-f0-9]{64}$/.test(value ?? ''));
 }
 
-export function validCompactionHistory(previous = [], next = [], runId) {
+export function validCompactionHistory(previous = [], next = [], runId, binding) {
+  const boundaries = durableCompaction(binding) ? compactionBoundaries(binding) : [];
   if (!Array.isArray(next) || next.length < previous.length || next.length > previous.length + 1
-    || next.length > COMPACTION_BOUNDARIES.length) return false;
+    || next.length > boundaries.length) return false;
   if (new Set(next.map(pause => pause?.pause_id)).size !== next.length) return false;
   let lastBoundary = -1;
   for (const [index, pause] of next.entries()) {
-    const boundary = COMPACTION_BOUNDARIES.indexOf(pause?.boundary_id);
+    const boundary = boundaries.indexOf(pause?.boundary_id);
     if (!keysAllowed(pause, pauseKeys) || pause.run_id !== runId || boundary <= lastBoundary
       || !/^[a-f\d-]{36}$/.test(pause.pause_id ?? '') || !date(pause.created_at)
       || !optionalText(pause.host_session_id) || !optionalText(pause.action_id) || !optionalText(pause.candidate_fingerprint)

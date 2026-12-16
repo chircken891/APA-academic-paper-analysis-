@@ -17,24 +17,55 @@ const roleNames = {
 };
 
 async function messageHistory(binding, host) {
+  if (host.sessionID !== undefined && host.sessionID !== binding.sessionID) fail('APA_OPENCODE_CONTINUATION_SESSION_MISMATCH');
   const history = (await host.getMessages?.(binding.sessionID) ?? []).filter(row => typeof row.id === 'string' && row.id);
-  return { history, admitted: binding.admittedMessages ?? [] };
+  return { history, admitted: binding.admittedMessages ?? [], admissions: binding.admissions ?? [] };
 }
 
 function boundary({ history, admitted }) {
-  return history.length ? { history_id: history.at(-1).id } : { admitted_ids: admitted.map(row => row.messageID) };
+  const opened_at = Date.now();
+  return history.length ? { opened_at, history_id: history.at(-1).id }
+    : { opened_at, admitted_ids: admitted.map(row => row.messageID) };
 }
 
-const hasBoundary = (messages, saved) => saved?.history_id ? messages.history.some(row => row.id === saved.history_id) : Boolean(saved?.admitted_ids);
+const historyHas = (messages, id) => id && messages.history.some(row => row.id === id);
+const hasBoundary = (messages, saved) => Number.isSafeInteger(saved?.notice_sequence)
+  || historyHas(messages, saved?.history_id) || Boolean(saved?.admitted_ids);
 
-function repliesAfter({ history, admitted }, savedBoundary) {
-  if (savedBoundary?.history_id) {
-    const index = history.findIndex(row => row.id === savedBoundary.history_id);
-    if (index < 0) return [];
-    return history.slice(index + 1).flatMap(row => row.type === 'user' && !row.files?.length
-      ? [{ messageID: row.id, text: row.text?.trim() ?? '' }] : []);
+function repliesAfter({ history, admitted, admissions }, savedBoundary) {
+  if (!savedBoundary) return [];
+  const { history_id, admitted_ids, opened_at, notice_sequence, notice_message_id } = savedBoundary;
+  const anchor = history.findIndex(row => row.id === (notice_message_id ?? history_id));
+  const sequenced = Number.isSafeInteger(notice_sequence);
+  const delivered = new Map(admissions.filter(row => row.delivered && Number.isSafeInteger(row.sequence))
+    .map(row => [row.messageID, row]));
+  const byId = new Map();
+  if (sequenced) {
+    for (const row of [...delivered.values()].sort((a, b) => a.sequence - b.sequence)) {
+      if (!row.messageID || row.sequence <= notice_sequence || typeof row.text !== 'string') continue;
+      byId.set(row.messageID, { messageID: row.messageID, text: row.text, sequence: row.sequence });
+    }
+  } else if (admitted_ids) {
+    for (const row of admitted.filter(row => row.messageID && !admitted_ids.includes(row.messageID))) byId.set(row.messageID, row);
   }
-  return savedBoundary?.admitted_ids ? admitted.filter(row => row.messageID && !savedBoundary.admitted_ids.includes(row.messageID)) : [];
+  for (const [index, row] of history.entries()) {
+    if (row.type !== 'user' || row.files?.length) {
+      byId.delete(row.id);
+      continue;
+    }
+    const sequence = delivered.get(row.id)?.sequence ?? row.seq;
+    const after = sequenced && Number.isSafeInteger(sequence) ? sequence > notice_sequence
+      : anchor >= 0 ? index > anchor && (sequenced || !Number.isSafeInteger(opened_at)
+        || !Number.isSafeInteger(row.time?.created) || row.time.created >= opened_at)
+        : !sequenced && Number.isSafeInteger(opened_at) && Number.isSafeInteger(row.time?.created) && row.time.created > opened_at;
+    if (!after) continue;
+    // The context response orders visible messages; reposition them after any older admitted replies.
+    byId.delete(row.id);
+    byId.set(row.id, { messageID: row.id, text: row.text?.trim() ?? '',
+      ...(Number.isSafeInteger(sequence) ? { sequence }
+        : Number.isSafeInteger(row.time?.created) ? { created_at: row.time.created } : {}) });
+  }
+  return [...byId.values()];
 }
 
 function previewReport(report) {
@@ -79,19 +110,24 @@ export function createContinuationBridge({ inspectReport, recordEvent, runtimeRe
     const { required_additional_calls: deficit, max_additional_review_rounds: rounds, required_additional_task_calls: tasks } = preview;
     const from = preview.budget?.total_limit;
     const messages = await messageHistory(binding, host);
+    const scope = fingerprint(binding, { report, originalVerifierAction });
     let selection;
     if (deficit > 0) {
-      const scope = fingerprint(binding, { report, originalVerifierAction });
       const request = binding.continuationLimitRequest;
-      const waiting = request?.scope === scope && hasBoundary(messages, request.boundary);
+      const existingProposal = binding.continuationProposal;
+      const existingSelection = request?.scope === scope && existingProposal
+        ? (await readResponseValue(binding, existingProposal.response_id)).selection : undefined;
+      const waiting = request?.scope === scope && (hasBoundary(messages, request.boundary) || existingSelection
+        || repliesAfter(messages, request.boundary).some(row => continuationLimitReply.test(row.text)));
       if (args.total_limit !== undefined && !waiting) fail('APA_OPENCODE_CONTINUATION_LIMIT_MESSAGE_REQUIRED');
       if (!waiting) binding.continuationLimitRequest = { scope, boundary: boundary(messages) };
-      const reply = repliesAfter(messages, binding.continuationLimitRequest.boundary).findLast(row => continuationLimitReply.test(row.text));
+      const replies = repliesAfter(messages, binding.continuationLimitRequest.boundary);
+      const reply = replies.findLast(row => continuationLimitReply.test(row.text)) ?? existingSelection;
       const selected = reply && Number(continuationLimitReply.exec(reply.text)[1]);
       if (args.total_limit !== undefined && !reply) fail('APA_OPENCODE_CONTINUATION_LIMIT_MESSAGE_REQUIRED');
       if (args.total_limit !== undefined && args.total_limit !== selected) fail('APA_OPENCODE_CONTINUATION_LIMIT_MISMATCH');
       if (Number.isSafeInteger(selected) && selected >= preview.minimum_total_limit) {
-        selection = { ...reply, total_limit: selected };
+        selection = { messageID: reply.messageID, text: reply.text, total_limit: selected };
       } else {
         binding.continuationProposal = null;
         return { ...preview, action: 'await-user', kind: 'select-continuation-limit', next_operation: 'inspect-continuation',
@@ -111,7 +147,7 @@ export function createContinuationBridge({ inspectReport, recordEvent, runtimeRe
     const cost = { scheduled_calls: preview.remaining_task_keys.length, extra_total_calls: authorization.max_additional_calls,
       extra_role_tasks: tasks ?? 0, local_reviews: Number(preview.includes_local_review === true), extra_local_reviews: rounds };
     const response = await saveResponse(binding, { proposal, approval_reply, cost, report, authorization, selection, originalVerifierAction });
-    if (binding.continuationProposal?.proposal !== proposal || !hasBoundary(messages, binding.continuationProposal.boundary)) {
+    if (binding.continuationProposal?.proposal !== proposal) {
       binding.continuationProposal = { proposal, response_id: response.response_id, boundary: boundary(messages) };
     }
     return { ...preview, action: 'await-user', kind: 'authorize-continuation', next_operation: 'authorize-continuation',
@@ -166,17 +202,26 @@ export function createContinuationBridge({ inspectReport, recordEvent, runtimeRe
     const boundaryForReply = saved?.boundary ?? prior?.boundary;
     const replies = repliesAfter(messages, boundaryForReply);
     const reply = replies.findLast(row => approvalReply.test(row.text));
-    if (!saved && prior?.runId === binding.runId && reply?.text === approvalText(prior.proposal)) {
+    if (!saved && prior?.runId === binding.runId && prior.sessionID === binding.sessionID
+      && (!reply || reply.text === approvalText(prior.proposal))) {
       return prior.result;
     }
-    if (!saved || reply?.text !== approvalText(saved.proposal)) fail('APA_OPENCODE_CONTINUATION_APPROVAL_REQUIRED');
+    if (!saved && prior?.runId === binding.runId && reply?.text === approvalText(prior.proposal)) return prior.result;
+    if (reply && saved?.approval_candidate && reply.text !== saved.approval_candidate.text) fail('APA_OPENCODE_CONTINUATION_APPROVAL_REQUIRED');
+    const verifiedReply = saved?.approval_candidate ?? reply;
+    if (!saved || verifiedReply?.text !== approvalText(saved.proposal)) fail('APA_OPENCODE_CONTINUATION_APPROVAL_REQUIRED');
     const proposal = await readResponseValue(binding, saved.response_id);
     const { report, authorization, selection, originalVerifierAction } = proposal;
     if (proposal.proposal !== saved.proposal || fingerprint(binding, { report, authorization, selection, originalVerifierAction }) !== saved.proposal
       || selection && replies.some(row => continuationLimitReply.test(row.text))) fail('APA_OPENCODE_CONTINUATION_APPROVAL_REQUIRED');
-    const authorization_id = 'opencode-' + digest(JSON.stringify([binding.sessionID, reply.messageID]));
+    const authorization_id = 'opencode-' + digest(JSON.stringify([binding.sessionID, verifiedReply.messageID]));
+    if (!saved.approval_candidate) {
+      // Persist the reply identity before the core ledger write so a lost response can retry the same event.
+      saved.approval_candidate = verifiedReply;
+      await save(binding, host);
+    }
     const result = await recordEvent(binding, { kind: 'authorize-continuation', authorization: {
-      ...authorization, authorization_id, reason: reply.text,
+      ...authorization, authorization_id, reason: verifiedReply.text,
     } }, { host });
     if (result.status !== 'authorized') return bounded(result);
     const original_action_id = authorization.retry_action_id ?? originalVerifierAction;
@@ -184,7 +229,8 @@ export function createContinuationBridge({ inspectReport, recordEvent, runtimeRe
       ...(original_action_id ? { next_operation: 'resume-role', original_action_id,
         message: '续接批准已登记。调用 apa_reading_role 的 resume-role 续接原动作，再用 next 获取派发参数。' }
         : { message: nextText }) };
-    binding.continuationApproval = { runId: binding.runId, proposal: saved.proposal, boundary: saved.boundary, messageID: reply.messageID, result: response };
+    binding.continuationApproval = { runId: binding.runId, sessionID: binding.sessionID, proposal: saved.proposal,
+      boundary: saved.boundary, messageID: verifiedReply.messageID, ...fields(verifiedReply, ['sequence', 'created_at']), result: response };
     binding.continuationProposal = null;
     binding.continuationLimitRequest = null;
     binding.pendingAction = null;

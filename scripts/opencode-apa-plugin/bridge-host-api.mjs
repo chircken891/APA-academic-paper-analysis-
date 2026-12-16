@@ -11,18 +11,21 @@ export function selectedHostRoles(config, language) {
 }
 
 export const hostScopeReply = /^授权(每篇)?宿主角色 ([a-z-]+(?:,[a-z-]+)*) 读取(本篇|各篇)已登记材料$/u;
-export function hostApiApproval(binding, choices, paths) {
+export function hostApiApproval(binding, choices, paths, { batch = Boolean(binding.batchId || binding.batchMember
+  || binding.sourcePaths?.length > 1 && binding.sourceMode !== 'supplements'), allowSubset = false } = {}) {
   const required = Object.keys(choices);
   if (!required.length) return undefined;
-  const message = binding.admittedMessages?.findLast(row => row.messageID && hostScopeReply.test(row.text));
-  if (!message) return undefined;
-  const [, each, selected, scope] = hostScopeReply.exec(message.text);
-  const batch = Boolean(binding.batchId || binding.batchMember || binding.sourcePaths?.length > 1 && binding.sourceMode !== 'supplements');
-  if (Boolean(each) !== batch || (scope === '各篇') !== batch) return undefined;
-  const roles = selected.split(',');
-  if (roles.length !== required.length || !required.every(role => roles.includes(role))) return undefined;
-  return { authorization_id: 'opencode-' + createHash('sha256').update(JSON.stringify([binding.sessionID,message.messageID])).digest('hex'),
-    roles, read_paths: [...new Set(paths)] };
+  for (const message of [...(binding.admittedMessages ?? [])].reverse()) {
+    const match = message.messageID && hostScopeReply.exec(message.text);
+    if (!match) continue;
+    const [, each, selected, scope] = match;
+    if (Boolean(each) !== (scope === '各篇') || batch && !each || !batch && !allowSubset && each) continue;
+    const roles = selected.split(',');
+    if (new Set(roles).size !== roles.length || !required.every(role => roles.includes(role)) ||
+      !allowSubset && roles.length !== required.length) continue;
+    return { authorization_id: 'opencode-' + createHash('sha256').update(JSON.stringify([binding.sessionID, message.messageID])).digest('hex'),
+      roles: allowSubset ? required : roles, read_paths: [...new Set(paths)] };
+  }
 }
 
 // A choice is frozen only when it matches the current public host inventories.

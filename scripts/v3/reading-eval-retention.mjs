@@ -29,7 +29,7 @@ export async function readEvalPublicationGate({ repoRoot, runId }) {
     const member = scope.members.find(row => row.run === runId);
     if (member?.publication_status !== 'verified' || member.transaction_id !== entry.result.transaction_id
       || member.generation !== entry.result.generation) return { status: 'pending', code: 'READING_EVAL_PROOF_REQUIRED' };
-    if (scope.status === 'correcting' || member.counts.pending > 0) {
+    if (scope.status === 'correcting' || (member.effective_counts ?? member.counts).pending > 0) {
       return { status: 'pending', code: 'READING_EVAL_CORRECTION_PENDING' };
     }
   }

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { link, lstat, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, readdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readCandidateRendering } from './reading-candidate-rendering.mjs';
 import { fingerprintV3Json } from './semantic-package-validator.mjs';
@@ -133,7 +133,12 @@ function parserInventory(ctx, packet, observed, sourceId) {
 /** Bind the MinerU output receipt directly at either configured parser entry. */
 export async function registerEvalParserOutput({ setup, packet, observed, sourceId = null, ...options }) {
   const ctx = boundContext({ ...options, setup });
-  if (!ctx || setup.paths.parseRoot !== ctx.parse || !(sourceId === null || identifier(sourceId))) return { status: 'excluded' };
+  if (!ctx) return { status: 'excluded', reason: 'eval-retention-not-bound' };
+  if (setup.paths.parseRoot !== ctx.parse) return { status: 'excluded', reason: 'parse-root-outside-eval-retention' };
+  if (!(sourceId === null || identifier(sourceId)) || setup.intake_profile === 'reading-preparse-1.0'
+    && (sourceId === null || packet?.source_id !== sourceId)) {
+    return { status: 'retained', reason: 'parser-source-scope-unverified' };
+  }
   if (!parserInventory(ctx, packet, observed, sourceId) || !await physical(packet.allowed_output_root, 'directory')) {
     return { status: 'retained', reason: 'parser-inventory-unverified' };
   }
@@ -162,6 +167,54 @@ async function exactBytes(row, returnBytes = false) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+/** Verify a complete producer inventory before consuming any of its files. */
+export async function verifyMineruOutputInventory(outputRoot, inventory) {
+  const invalid = path => {
+    throw Object.assign(new Error('READING_PREPARSE_OUTPUT_INVALID'), { code: 'READING_PREPARSE_OUTPUT_INVALID', details: { path } });
+  };
+  const files = normalizedInventory(outputRoot, inventory, 'parse');
+  if (!files || !await physical(outputRoot, 'directory')) invalid(outputRoot);
+  const listed = new Map(files.map(row => [row.path, row]));
+  const actual = new Set();
+  async function visit(directory) {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory() && await physical(path, 'directory')) await visit(path);
+      else if (entry.isFile() && listed.has(path)) actual.add(path);
+      else invalid(path);
+    }
+  }
+  await visit(outputRoot);
+  const projections = new Map();
+  for (const row of files) {
+    const projection = row.local === contentList || row.local === middleJson;
+    const bytes = actual.has(row.path) && await exactBytes(row, projection);
+    if (!bytes) invalid(row.path);
+    if (projection) {
+      try { projections.set(row.local, JSON.parse(bytes)); } catch { invalid(row.path); }
+    }
+  }
+  const content = projections.get(contentList);
+  const middle = projections.get(middleJson);
+  if (!Array.isArray(content)) invalid(join(outputRoot, contentList));
+  if (!middle || typeof middle !== 'object' || Array.isArray(middle)) invalid(join(outputRoot, middleJson));
+  for (const projection of [content, middle]) {
+    const values = [projection];
+    while (values.length) {
+      const value = values.pop();
+      if (!value || typeof value !== 'object') continue;
+      for (const [key, child] of Object.entries(value)) {
+        if (['image_path', 'img_path'].includes(key) && typeof child === 'string' && child
+          && (!relativeOutputPath(child) || !parseImage.test(child) || !listed.has(join(outputRoot, child)))) {
+          invalid(join(outputRoot, child));
+        }
+        values.push(child);
+      }
+    }
+  }
+  return { content };
 }
 
 function imageReferences(data, references) {

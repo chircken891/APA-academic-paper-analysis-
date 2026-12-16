@@ -54,7 +54,7 @@ export async function locateReadingFirstPublicationRuns({ root, runs, batchId, a
       fail('READING_BATCH_RECORD_INVALID', { batch_id: batchId, path });
     }
     return { selection: { type: 'batch', batch_id: batchId }, locations: record.papers.map(row => ({
-      run: row.run_id, paths: [row.run_root], batch_state: row.status, batch_error: row.error,
+      run: row.run_id, paths: [row.run_root], batch_state: row.status, batch_error: row.error, intake_profile: record.intake_profile,
     })) };
   }
   if (runs !== undefined && (!Array.isArray(runs) || !runs.length || runs.some(id => !identifier(id))
@@ -188,6 +188,14 @@ export async function inspectReadingFirstPublicationRun({ root, location, queue,
     if (testCapture) return result('candidate', { run_root: runRoot });
     const checkpoint = await readBatchCheckpoint(runRoot, run);
     const control = await readBatchJson(join(runRoot, 'control', 'science-state.json'));
+    if (!control && location.intake_profile === 'reading-preparse-1.0') {
+      const { readIntakeMarker } = await import('./reading-intake.mjs');
+      const { readPreparse } = await import('./reading-preparse.mjs');
+      const marker = await readIntakeMarker(root, runRoot);
+      const parse = await readPreparse(marker);
+      return result('not_ready', { run_root: runRoot, batch_status: batch_state, parse_status: parse.status,
+        ...(parse.reason ? { error: { code: parse.reason, source_id: parse.source_id, result_path: parse.result_path } } : {}) });
+    }
     if (!control) return result('excluded', { run_root: runRoot, error: { code: 'RF_QUEUE_DISCOVERY_READING_CONTROL_MISSING' } });
     const prepared = control.data?.prepared;
     const runControl = prepared?.runControl;

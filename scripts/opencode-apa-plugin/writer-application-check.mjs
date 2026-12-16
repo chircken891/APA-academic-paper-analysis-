@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { frozenPayload } from './roles-materials.mjs';
+import { projectedRolePayload } from './roles-materials.mjs';
+import { supportsEvidenceRevision, supportsRevisionSubmission, supportsStrictRevision } from './revision-contracts.mjs';
 
 // Use the run's own validator. Return only identifiers to the controller.
 const [modulePath, draftPath] = process.argv.slice(2);
@@ -11,10 +13,15 @@ const sectionsFor = (view, id) => {
   return Array.isArray(sections) ? sections.filter(shortId).slice(0, 8) : [];
 };
 let result;
+let payloadEvidenceBaseline;
 if (modulePath === '--verify-revision' || modulePath === '--verify-output') {
   const { runRoot, instruction, view } = input;
-  let { payload } = await frozenPayload({ runRoot, request: { instruction_file: instruction } });
-  const { validateReadingFirstWriterRevision, validateReadingRoleDraft, repairDeclarationChanges } = await import(pathToFileURL(draftPath));
+  let { payload } = await projectedRolePayload({
+    runRoot,request:{instruction_file:instruction},codeRoot:resolve(dirname(draftPath),'..','..'),
+    action:{action_id:input.actionId},repairScopeAmendments:input.repairScopeAmendments,
+  });
+  if (supportsEvidenceRevision(payload.revision_submission_profile)) payloadEvidenceBaseline = payload.evidence_baseline;
+  const { validateReadingFirstWriterRevision, validateReadingRoleDraft, repairDeclarationChanges, inferRepairDeclarations } = await import(pathToFileURL(draftPath));
   let assembled = view;
   try {
     if (modulePath === '--verify-output' && input.role === 'translation') {
@@ -31,10 +38,10 @@ if (modulePath === '--verify-revision' || modulePath === '--verify-output') {
       payload = {...context,...payload,source_view:sourceView,
         enrichment_context:context.enrichment_context ?? {resolutions}};
     }
-    if (payload.views && payload.views_fingerprint && ['reading-revision-1.1','reading-revision-1.2'].includes(payload.revision_submission_profile)) {
+    if (payload.views && payload.views_fingerprint && supportsRevisionSubmission(payload.revision_submission_profile)) {
       const { assertEditorRepairScope } = await import(new URL('./reading-first-repair-scope.mjs',pathToFileURL(draftPath)));
       const { validateReadingFirstEditor, inspectReadingFirstEditorDiagnostics } = await import(new URL('./reading-first-editor.mjs',pathToFileURL(draftPath)));
-      if (payload.prior_editor) assertEditorRepairScope(payload.prior_editor,view,{issues:payload.issues},payload.presentation);
+      if (payload.prior_editor) assertEditorRepairScope(payload.prior_editor,view,{issues:payload.issues},payload.presentation,{strictRequirements:supportsStrictRevision(payload.revision_submission_profile)});
       const options = {editor:view,views:payload.views,presentation:payload.presentation,expandedMethodIndex:payload.expanded_method_index,stagedResearchMap:payload.staged_research_map};
       if (modulePath === '--verify-output') {
         const diagnostics = inspectReadingFirstEditorDiagnostics(options);
@@ -43,7 +50,13 @@ if (modulePath === '--verify-revision' || modulePath === '--verify-output') {
       validateReadingFirstEditor(options);
       result = {changed_fields:[]};
     } else if (modulePath === '--verify-output') {
-      const changed_fields = validateReadingRoleDraft({payload,view:assembled,role:input.role});
+      const changed_fields = validateReadingRoleDraft({payload,view:assembled,role:input.role,artifactRoot:runRoot});
+      if (input.role==='integration' && payload.knowledge_catalog) {
+        const {readReadingKnowledgeCatalog}=await import(new URL('./reading-first-knowledge-registry.mjs',pathToFileURL(draftPath)));
+        const {validateReadingScienceKnowledgeHandoff}=await import(new URL('./reading-first-knowledge.mjs',pathToFileURL(draftPath)));
+        const catalog=await readReadingKnowledgeCatalog({runRoot,runId:input.runId,descriptor:payload.knowledge_catalog});
+        validateReadingScienceKnowledgeHandoff({handoff:view.knowledge_handoff,presentation:view.presentation,catalog});
+      }
       const sources = payload.sources ?? payload.results_resources?.sources;
       if (payload.source_language && ['evidence','methods','results','interpretation','scientific-reading','integration'].includes(input.role)) {
         const { assertSourceOnlyContent, readingPresentationSourceText } = await import(new URL('./reading-language-handoff.mjs',pathToFileURL(draftPath)));
@@ -75,8 +88,13 @@ if (modulePath === '--verify-revision' || modulePath === '--verify-output') {
   }
   if (modulePath === '--verify-output' && !result.code && payload.repair_requirements?.length) {
     const { validateRepairDeclarations } = await import(new URL('./reading-review-lineage.mjs',pathToFileURL(draftPath)));
-    try { validateRepairDeclarations({requirements:payload.repair_requirements,declarations:input.declarations ?? [],
-      changed:repairDeclarationChanges?.(undefined,payload,assembled)}); }
+    try {
+      const declarations = input.infer_declarations && inferRepairDeclarations
+        ? inferRepairDeclarations(payload,assembled,input.declarations) : input.declarations ?? [];
+      validateRepairDeclarations({requirements:payload.repair_requirements,declarations,
+      changed:repairDeclarationChanges?.(undefined,payload,assembled)});
+      if (input.infer_declarations) result.declarations=declarations;
+    }
     catch (error) { result = { code:error.code ?? 'APA_ROLE_REPAIR_DECLARATIONS_INVALID',...error.details }; }
   }
 } else {
@@ -89,4 +107,5 @@ if (modulePath === '--verify-revision' || modulePath === '--verify-output') {
     result = { knowledge_id: error.knowledge_id, section_ids: sectionsFor(view, error.knowledge_id) };
   }
 }
+if (typeof payloadEvidenceBaseline === 'string') result.baseline_fingerprint = payloadEvidenceBaseline;
 process.stdout.write(JSON.stringify(result));

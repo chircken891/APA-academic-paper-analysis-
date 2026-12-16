@@ -1,5 +1,5 @@
-import { readCurrentVaultContent, readCurrentRegisteredBytes, getCurrentNote } from './current-vault-content.mjs';
-import { prepareTopicSave, prepareTopicUpdate, executeTopicUpdate } from './topic-library.mjs';
+import { assertCurrentVaultContent, readCurrentVaultContent, readCurrentRegisteredBytes, getCurrentNote } from './current-vault-content.mjs';
+import { prepareTopicSave } from './topic-library.mjs';
 import { inspectManagedNote } from './phase22-managed-markdown.mjs';
 import { createHash } from 'node:crypto';
 import { verifyReadingFirstPresentation } from './reading-first-index.mjs';
@@ -116,7 +116,7 @@ export async function readWritingProject({ repoRoot, projectId, generationId, cu
   }
   // Saved citations may predate human edits to the cited notes; report them so an update can rebind.
   const { diagnostics } = await validateWritingProjectData({ repoRoot, generationId: snapshot.generation_id, projectData: Object.fromEntries(fields.map(field => [field, project[field]])),
-    adoptedSources: project.dependencies, citationChanges: 'report', currentSnapshot });
+    adoptedSources: project.dependencies, citationChanges: 'report', currentSnapshot: snapshot });
   const changes = sectionChanges(project);
   diagnostics.push(...changes.diagnostics);
   return { ok: true, project, diagnostics, section_changes: changes.section_changes, generation_id: snapshot.generation_id, content_sha256: sha(bytes),
@@ -188,8 +188,16 @@ export function renderWritingProjectData(data, language) {
     + '\n\n' + tableStart + '\n' + evidence + '\n' + tableEnd + rest;
 }
 
-export async function exportWritingProjectReferences({ repoRoot, projectId, generationId, format = 'bibtex' } = {}) {
+export async function exportWritingProjectReferences({ format = 'bibtex', ...inputs } = {}) {
   if (!['bibtex', 'ris'].includes(format)) fail('WQ_REFERENCE_FORMAT_INVALID');
+  return exportReferences(inputs, format);
+}
+
+export async function exportWritingProjectReferencePair(inputs) {
+  return exportReferences(inputs, 'both');
+}
+
+async function exportReferences({ repoRoot, projectId, generationId }, format) {
   const { project, snapshot, content_sha256, diagnostics: projectDiagnostics } = await readWritingProject({ repoRoot, projectId, generationId });
   const evidenceIds = new Set(project.citation_plan.flatMap(row => row.evidence_ids));
   const paperIds = new Set(project.evidence_records.filter(row => evidenceIds.has(row.evidence_id)).flatMap(row => row.citations.map(c => c.paper_id)));
@@ -199,9 +207,17 @@ export async function exportWritingProjectReferences({ repoRoot, projectId, gene
       readCurrentRegisteredBytes(snapshot, paper.reader_presentation.path).bytes, snapshot.generation).citation?.bibliography : undefined;
     return { paper_id: paperId, bibliography };
   });
-  const { content, diagnostics } = exportBibliographyRecords({ papers, language: project.language, format });
-  return { ok: true, format, content, generation_id: snapshot.generation_id, project_id: projectId, project_content_sha256: content_sha256, content_sha256: sha(Buffer.from(content)),
-    diagnostics: [...projectDiagnostics, ...diagnostics], model_calls: 0 };
+  function render(format) {
+    const { content, diagnostics } = exportBibliographyRecords({ papers, language: project.language, format });
+    return { ok: true, format, content, generation_id: snapshot.generation_id, project_id: projectId, project_content_sha256: content_sha256, content_sha256: sha(Buffer.from(content)),
+      diagnostics: [...projectDiagnostics, ...diagnostics], model_calls: 0 };
+  }
+  const result = format === 'both'
+    ? { ok: true, generation_id: snapshot.generation_id, bibtex: render('bibtex'), ris: render('ris') }
+    : render(format);
+  const paths = new Set([project.path, ...project.evidence_records.flatMap(row => row.citations.map(c => c.path))]);
+  assertCurrentVaultContent(snapshot, { paths });
+  return result;
 }
 
 export function exportBibliographyRecords({ papers, language, format = 'bibtex' } = {}) {
@@ -233,13 +249,4 @@ export async function prepareWritingProjectSave({ projectId, projectData, ...inp
   return { ...saved, project: saved.topic };
 }
 
-export async function prepareWritingProjectUpdate({ projectId, ...inputs } = {}) {
-  await readWritingProject({ repoRoot: inputs.repoRoot, projectId, generationId: inputs.generationId });
-  return prepareTopicUpdate({ ...inputs, topicId: projectId });
-}
-
-export async function executeWritingProjectUpdate({ projectId, ...inputs } = {}) {
-  await readWritingProject({ repoRoot: inputs.repoRoot, projectId, generationId: inputs.generationId });
-  return executeTopicUpdate({ ...inputs, topicId: projectId });
-}
-
+export { prepareWritingProjectUpdate, executeWritingProjectUpdate } from './topic-library.mjs';

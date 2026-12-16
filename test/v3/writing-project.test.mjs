@@ -192,3 +192,193 @@ test('section baselines detect one-sided edits and require synchronization or a 
   assert.equal(sectionChanges(both).section_changes[0].status, 'both_manually_modified');
   assert.deepEqual(sectionChanges({ sections: original.sections }).diagnostics, []);
 });
+
+import { writingProjectFixture } from './helpers/topic-fixtures.mjs';
+
+// Load consumers after mocking, in a fresh process so other suites keep the original module.
+function probeProject(fixture, check) {
+  const reader = new URL('../../scripts/v3/current-vault-content.mjs', import.meta.url).href;
+  const writing = new URL('../../scripts/v3/writing-project.mjs', import.meta.url).href;
+  const code = `
+    import { mock } from 'node:test';
+    import assert from 'node:assert/strict';
+    import { join } from 'node:path';
+    import { readFileSync, appendFileSync, writeFileSync } from 'node:fs';
+    const fixture = JSON.parse(readFileSync(0, 'utf8'));
+    const current = await import(${JSON.stringify(reader)});
+    const probe = { reads: 0 };
+    mock.module(${JSON.stringify(reader)}, { exports: { ...current,
+      readCurrentVaultContent(...args) { probe.reads++; return current.readCurrentVaultContent(...args); },
+      readCurrentRegisteredBytes(snapshot, path, options) {
+        const result = current.readCurrentRegisteredBytes(snapshot, path, options);
+        probe.afterRead?.(path);
+        return result;
+      },
+      assertCurrentVaultContent(...args) {
+        probe.beforeCheck?.();
+        return current.assertCurrentVaultContent(...args);
+      }
+    } });
+    const api = await import(${JSON.stringify(writing)});
+    await (${check})(fixture, api, probe);`;
+  execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', code],
+    { input: JSON.stringify(fixture), windowsHide: true });
+}
+
+test('single reference export reads once and checks project and citations after bibliography access', async t => {
+  const fixture = await writingProjectFixture(t);
+  for (const format of ['both', 'invalid']) {
+    await assert.rejects(exportWritingProjectReferences({ ...fixture.inputs, format }), { code: 'WQ_REFERENCE_FORMAT_INVALID' });
+  }
+  assert.deepEqual(exportBibliographyRecords({ papers: [{ paper_id: 'missing' }] }).diagnostics,
+    [{ paper_id: 'missing', code: 'bibliography_unavailable' }]);
+  probeProject(fixture, async ({ inputs, projectPath, paper, base, output }, api, probe) => {
+    const run = () => api.exportWritingProjectReferences(inputs);
+    const value = await run();
+    assert.equal(value.format, 'bibtex');
+    const reads = probe.reads;
+    const marker = '.apa-v3/phase22/COMMITTED.json';
+    for (const [phase, path] of [['citation', projectPath], ['presentation', paper.paths.en], ['presentation', projectPath],
+      ['final', marker], ['final', paper.paths.en], ['presentation', paper.paths['zh-CN']]]) {
+      const file = join(inputs.repoRoot, path), original = readFileSync(file);
+      let edited = false;
+      const edit = () => {
+        if (!edited) appendFileSync(file, '\\nConcurrent edit.\\n');
+        edited = true;
+      };
+      probe.afterRead = p => {
+        if (p === (phase === 'citation' ? paper.paths.en : paper.reader_presentation.path)) {
+          if (phase === 'final') probe.beforeCheck = edit;
+          else edit();
+        }
+      };
+      try {
+        if (path === paper.paths['zh-CN']) assert.deepEqual(await run(), value);
+        else await assert.rejects(run(), { code: path === marker ? 'P22_GENERATION_CHANGED' : 'P23_CURRENT_CHANGED' });
+        assert.ok(edited);
+      } finally {
+        probe.afterRead = probe.beforeCheck = undefined;
+        writeFileSync(file, original);
+      }
+    }
+    assert.equal(reads, 1);
+    const r = await api.executeWritingProjectUpdate({ ...inputs, executeHost: async () => output });
+    probe.reads = 0;
+    await api.prepareWritingProjectSave({ ...base, projectId: inputs.projectId, operationId: 'observe-save', saveIntent: 'update',
+      baseRevision: 1, expectedGenerationId: inputs.generationId, execution: r.execution_record,
+      answer: r.answer, adoptedSources: r.adopted_sources, projectData: r.project_data });
+    assert.equal(probe.reads, 3);
+  });
+});
+
+import { prepareWritingProjectUpdate } from '../../scripts/v3/writing-project.mjs';
+import { prepareTopicUpdate, executeTopicUpdate } from '../../scripts/v3/topic-library.mjs';
+
+test('project and topic update entry points keep distinct validation order before host calls', async t => {
+  const { inputs, projectPath, topicId } = await writingProjectFixture(t);
+  let calls = 0;
+  const executeHost = () => { calls++; };
+  async function reject(changes, projectCode, topicCode = projectCode) {
+    const request = { ...inputs, ...changes };
+    const { projectId, ...rest } = request;
+    const generic = { ...rest, topicId: projectId };
+    await assert.rejects(prepareWritingProjectUpdate(request), { code: projectCode });
+    await assert.rejects(executeWritingProjectUpdate({ ...request, executeHost }), { code: projectCode });
+    if (topicCode) {
+      await assert.rejects(prepareTopicUpdate(generic), { code: topicCode });
+      await assert.rejects(executeTopicUpdate({ ...generic, executeHost }), { code: topicCode });
+    }
+  }
+  await reject({ repoRoot: join(inputs.repoRoot, 'missing') }, 'WQ_PROJECT_COMMITTED_REQUIRED', 'P24_COMMITTED_REQUIRED');
+  await reject({ generationId: 'old' }, 'P24_GENERATION_CHANGED', 'P23_QUERY_GENERATION_CHANGED');
+  await reject({ projectId: 'missing' }, 'WQ_PROJECT_UNAVAILABLE', 'P24_TOPIC_BASE_CHANGED');
+  await reject({ projectId: topicId }, 'WQ_PROJECT_UNAVAILABLE', null);
+  const { projectId, ...rest } = inputs;
+  assert.equal((await prepareTopicUpdate({ ...rest, topicId })).topic_id, topicId);
+  await reject({ baseRevision: 2 }, 'P24_TOPIC_BASE_CHANGED');
+  await reject({ selectedSources: [] }, 'P24_SELECTED_SOURCES_REQUIRED');
+  await reject({ selectedSources: [{ ...inputs.selectedSources[0], source_id: 'outside' }] }, 'P24_ADOPTED_SOURCE_MISMATCH');
+  for (const key of ['currentSnapshot', 'projectRead', 'snapshot', 'requested_identity']) {
+    await reject({ [key]: {} }, 'P24_UPDATE_INPUT_INVALID');
+  }
+  const path = join(inputs.repoRoot, projectPath), before = await readFile(path, 'utf8');
+  await writeFile(path, before.replace('APA_WRITING_PROJECT', 'MISSING'));
+  await reject({ selectedSources: [] }, 'WQ_PROJECT_CURRENT_DATA_INVALID', 'P24_SELECTED_SOURCES_REQUIRED');
+  await writeFile(path, before);
+  assert.equal(calls, 0);
+  await reject({ topicId }, 'P24_UPDATE_INPUT_INVALID', null);
+  assert.equal(calls, 0);
+});
+
+test('writing update checks model identity, project baseline, citations and section sync after the host', async t => {
+  const { inputs, output, projectPath, paper } = await writingProjectFixture(t);
+  const run = executeHost => executeWritingProjectUpdate({ ...inputs, executeHost });
+  await assert.rejects(run(() => { throw new Error('host failed'); }), /host failed/);
+  assert.equal((await run(() => ({ ...output, observable_identity: { model: 'other' } }))).status, 'identity_mismatch');
+  await assert.rejects(run(() => ({ ...output, adopted_sources: [{ ...inputs.selectedSources[0], source_id: 'outside' }] })),
+    { code: 'P24_TOPIC_DEPENDENCY_INVALID' });
+  for (const [path, code] of [[projectPath, 'P24_TOPIC_BASE_CHANGED'], [paper.paths.en, 'WQ_PROJECT_CITATION_INVALID'],
+    ['.apa-v3/phase22/COMMITTED.json', 'P23_QUERY_GENERATION_CHANGED']]) {
+    const file = join(inputs.repoRoot, path), before = await readFile(file, 'utf8');
+    try {
+      await assert.rejects(run(async () => {
+        await writeFile(file, path === projectPath ? before.replace('Design', 'Revised design') : before + '\nChanged.\n');
+        return output;
+      }), { code });
+    } finally { await writeFile(file, before); }
+  }
+  const path = join(inputs.repoRoot, projectPath);
+  await writeFile(path, (await readFile(path, 'utf8')).replace('Design', 'Revised design'));
+  assert.equal((await prepareWritingProjectUpdate(inputs)).task.evidence.section_diagnostics[0].pending_side, 'body');
+  await assert.rejects(run(() => output), { code: 'WQ_SECTION_SYNC_REQUIRED' });
+  const revised = structuredClone(output);
+  revised.project_data.sections[0].sync_reason = 'No change in observations.';
+  assert.equal((await run(() => revised)).status, 'answered');
+});
+
+test('writing update reads one snapshot per stage and rechecks only current dependencies at handoff', async t => {
+  const fixture = await writingProjectFixture(t);
+  probeProject(fixture, async ({ inputs, output, projectPath, paper, topicId }, api, probe) => {
+    const prepared = await api.prepareWritingProjectUpdate(inputs);
+    const prepareReads = probe.reads;
+    probe.reads = 0;
+    let calls = 0;
+    const result = await api.executeWritingProjectUpdate({ ...inputs, executeHost: task => {
+      calls++;
+      assert.deepEqual(task, prepared.task);
+      return output;
+    } });
+    const executeReads = probe.reads;
+    assert.equal(calls, 1);
+    assert.equal(result.execution_record.input_hash, prepared.input_hash);
+    const snapshot = await current.readCurrentVaultContent({ vaultRoot: inputs.repoRoot });
+    const unrelated = snapshot.generation.topics.find(row => row.topic_id === topicId).path;
+    for (const stage of ['prepare', 'return']) {
+      for (const path of [projectPath, paper.paths.en, paper.paths['zh-CN'], unrelated]) {
+        const file = join(inputs.repoRoot, path), before = readFileSync(file);
+        let armed = stage === 'prepare', edited = false, hostCalls = 0;
+        probe.afterRead = p => {
+          if (armed && p === paper.reader_presentation.path && !edited) {
+            appendFileSync(file, '\nConcurrent edit.\n');
+            edited = true;
+          }
+        };
+        try {
+          const run = api.executeWritingProjectUpdate({ ...inputs, executeHost: () => {
+            hostCalls++;
+            armed = true;
+            return output;
+          } });
+          if (path === unrelated) assert.equal((await run).status, 'answered');
+          else await assert.rejects(run, { code: 'P23_CURRENT_CHANGED', details: { path } });
+          assert.ok(edited);
+          assert.equal(hostCalls, stage === 'prepare' && path !== unrelated ? 0 : 1);
+        } finally {
+          probe.afterRead = undefined;
+          writeFileSync(file, before);
+        }
+      }
+    }
+    assert.deepEqual([prepareReads, executeReads], [1, 2]);
+  });
+});

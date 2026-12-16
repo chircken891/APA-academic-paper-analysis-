@@ -5,7 +5,7 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import MarkdownIt from 'markdown-it';
-import { supportsRevisionSubmission, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
+import { supportsScopedRevision, supportsRevisionSubmission, isContentCompleteReadingProfile } from '../lib/reading-profiles.mjs';
 import { assertPresentationTranslationText } from './reading-language-handoff.mjs';
 
 const legacyProfile = 'translation-progress-1.0';
@@ -458,7 +458,7 @@ export function prepareTranslationInputs({artifactRoot,task,runId,payload,instru
   const nativePath = pathFor(artifactRoot,task.native_path);
   const nativeOutput = existsSync(nativePath) ? readJson(nativePath) : undefined;
   const progress = checkTranslationProgress({artifactRoot,task,runId,sourceView:source_view,nativeOutput,instructionProfile});
-  return {instructionPayload:{language,...((reuse || payload.revision_submission_profile === 'reading-revision-1.2') && payload.revision_submission_profile ? { revision_submission_profile:payload.revision_submission_profile } : {}),source_view_ref,translation_context_ref,progress_path:progressPath,progress_checkpoint:{artifact_root:resolve(artifactRoot),run_id:runId,task_id:task.task_id,source_path:task.source_view_path,native_path:task.native_path,progress_path:task.progress_path,
+  return {instructionPayload:{language,...((reuse || supportsScopedRevision(payload.revision_submission_profile)) && payload.revision_submission_profile ? { revision_submission_profile:payload.revision_submission_profile } : {}),source_view_ref,translation_context_ref,progress_path:progressPath,progress_checkpoint:{artifact_root:resolve(artifactRoot),run_id:runId,task_id:task.task_id,source_path:task.source_view_path,native_path:task.native_path,progress_path:task.progress_path,
     ...(localizedCatalogue ? { context_path: task.translation_context_path } : {})},remaining_sections:progress.remaining_sections,remaining_knowledge:progress.remaining_knowledge,
     ...(localizedCatalogue ? { remaining_presentation_text: progress.remaining_presentation_text } : {}),
     ...(reuse ? { reuse_fingerprint: fingerprint(reuse) } : {})},progress};

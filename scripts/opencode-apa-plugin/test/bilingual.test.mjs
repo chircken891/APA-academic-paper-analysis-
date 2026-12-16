@@ -12,6 +12,7 @@ import { createRoles } from '../roles.mjs';
 
 const checkout = fileURLToPath(new URL('../../../', import.meta.url));
 const helper = join(checkout, 'test', 'v3', 'helpers', 'reading-first-publication-source-fixtures.mjs');
+const reviewHelper = join(checkout,'test','v3','helpers','review-delivery.mjs');
 const sha = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const fixtureAgent = 'general';
 const parentID = 'ses_bilingualparent';
@@ -106,9 +107,22 @@ async function prepareBatch(fixture,report) {
     sourcePaths:[papers[1].supplements[0],papers[0].pdf,papers[0].supplements[0],papers[1].pdf],papers,
     runtimeEvent:runtimeEvent(parentID),
     admittedMessages:[{messageID:'budget',text:'授权每篇阅读 8 次任务，总调用 14 次'}]};
-  const batch = await bridge.invoke({operation:'batch-prepare',binding:origin,host:batchHost(parentID)});
+  const { prepareReadingBatch } = await import(pathToFileURL(join(directory, 'scripts/v3/reading-batch.mjs')).href);
+  const { simulatePreparse } = await import(pathToFileURL(join(checkout, 'test/v3/helpers/preparse-fixture.mjs')).href);
+  const { markBatchOrigin } = await import('../bridge-batch.mjs');
+  const prepared = await prepareReadingBatch({ vaultRoot: directory, batchId: 'bilingual-batch', papers,
+    origin: {sessionID: parentID, activationMessageID: origin.activationMessageID},
+    defaults: { authorizationId: 'bilingual-fixture-approved', maxCalls: 8, maxTotalCalls: 14, includeRepairs: true,
+      enrichmentPolicy: { sources: [], allow_targeted_methods: false }, sessionContext: {model: 'fixture/local'}, hostProfile } });
+  assert.ok(prepared.papers.every(row => row.status === 'prepared' && !row.startup_prompt), JSON.stringify(prepared));
+  Object.assign(origin, { batchId: prepared.batch_id, runId: prepared.batch_id, batchPrepared: true, intakeProfile: prepared.intake_profile });
+  await markBatchOrigin(directory, prepared.batch_id, parentID);
+  const parserCalls = [];
+  const markers = await Promise.all(prepared.papers.map(async row => JSON.parse(await readFile(join(row.run_root, 'reading-batch-run.json'), 'utf8'))));
+  for (const marker of markers) await simulatePreparse(marker, {calls: parserCalls});
+  const batch = await bridge.invoke({operation:'resume',binding:origin,host:batchHost(parentID)});
   assert.equal(batch.paper_count,2,JSON.stringify(batch));
-  assert.ok(batch.papers.every(row=>row.status==='prepared'),JSON.stringify(batch));
+  assert.ok(batch.papers.every(row=>row.status==='verified'),JSON.stringify(batch));
   report.batch = {id:batch.batch_id,order:batch.papers.map(row=>row.run_id)};
   const members = await Promise.all(batch.papers.map(async(row,index)=>{
     const sessionID = 'ses_bilingual' + (index+1);
@@ -116,40 +130,26 @@ async function prepareBatch(fixture,report) {
     const main = {kind:'main',sessionID,activationConfirmed:true,activationMessageID:'batch-member-'+(index+1),
       batchMember:{batchId:batch.batch_id,memberIndex:index+1},runtimeEvent:runtimeEvent(sessionID)};
     const invoke = operation => bridge.invoke({operation,binding:main,host});
-    const admitted = await invoke('resume');
-    assert.equal(admitted.run_id,row.run_id,JSON.stringify(admitted));
-    assert.equal(admitted.status,'prepared',JSON.stringify(admitted));
+    const created = await invoke('resume');
+    assert.equal(created.run_id,row.run_id,JSON.stringify(created));
     const confirmed = await invoke('inspect-sources');
     assert.equal(confirmed.status,'sources-confirmed',JSON.stringify(confirmed));
     assert.equal(confirmed.first_page_extractions,0,JSON.stringify(confirmed));
     assert.deepEqual(main.sourcePaths,[papers[index].pdf,...papers[index].supplements]);
-    const marker = JSON.parse(await readFile(join(main.runRoot,'reading-batch-run.json'),'utf8'));
-    const parseRoot = join(directory,'parse',main.runId);
-    const jobRoot = join(directory,'.tmp','opencode-apa-prepare',main.runId);
-    await mkdir(parseRoot,{recursive:true});
-    await mkdir(jobRoot,{recursive:true});
-    const parsed = Buffer.from('[]');
-    await writeFile(join(parseRoot,'content.json'),parsed);
-    await writeFile(join(jobRoot,'request.json'),JSON.stringify({
-      activation:JSON.stringify([main.sessionID,main.activationMessageID,main.sourcePaths]),
-      authorizationId:marker.options.authorizationId,sources:marker.sources,parseRoot,runRoot:main.runRoot,
-    }));
-    await writeFile(join(jobRoot,'result.json'),JSON.stringify({
-      status:'complete',language:'en',artifacts:[{path:'content.json',sha256:sha(parsed)}],
-    }));
-    const created = await invoke('create');
+    const marker = markers[index];
     const action = created.action==='dispatch' ? created : await invoke('next');
     assert.equal(action.action,'dispatch',JSON.stringify({created,action}));
     return {directory,main,action,runRoot:main.runRoot,runId:main.runId,sources:marker.sources,
       placement:confirmed.basis,firstPageExtractions:confirmed.first_page_extractions};
   }));
+  assert.deepEqual(parserCalls, papers.flatMap(row => [row.pdf, ...row.supplements]));
   assert.equal(new Set(members.map(row=>row.main.sessionID)).size,2);
   return members;
 }
 
 const fixturePng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aX8AAAAASUVORK5CYII=', 'base64');
 
-test('bilingual APA CLI: independent batch members finish reading and hand off to fresh publication preparation', async t => {
+test('bilingual APA CLI: current two-member batch repairs, rechecks and prepares publication', async t => {
   try {
     await access(helper);
   } catch (error) {
@@ -161,6 +161,7 @@ test('bilingual APA CLI: independent batch members finish reading and hand off t
     members:[] };
   try {
     const { reviewedReadingFirstFixture, originalLanguageFixture, originalLanguageFixtureViews } = await import(pathToFileURL(helper).href);
+    const {fixtureKnowledgeHandoff,fixtureReviewDelivery,fixtureRelatedOutcomes} = await import(pathToFileURL(reviewHelper).href);
     const { readingFirstViewsFingerprint } = await import(pathToFileURL(join(checkout, 'scripts/v3/reading-first-editor.mjs')).href);
     const project = await createProject(t);
     const members = await prepareBatch(project,report);
@@ -168,7 +169,8 @@ test('bilingual APA CLI: independent batch members finish reading and hand off t
       const member = {run_id:f.runId,session_id:f.main.sessionID,source_sha256:f.sources.map(source=>source.sha256),
         placement:f.placement,first_page_extractions:f.firstPageExtractions,roles:[],pauses:[],checks:[]};
       report.members.push(member);
-      return runBilingual(t, f, member,{reviewedReadingFirstFixture,originalLanguageFixture,originalLanguageFixtureViews,readingFirstViewsFingerprint});
+      return runBilingual(t, f, member,{reviewedReadingFirstFixture,originalLanguageFixture,originalLanguageFixtureViews,readingFirstViewsFingerprint,
+        fixtureKnowledgeHandoff,fixtureReviewDelivery,fixtureRelatedOutcomes});
     }));
     const failures = results.filter(row=>row.status==='rejected');
     if (failures.length) throw new AggregateError(failures.map(row=>row.reason),failures.map(row=>String(row.reason)).join('; '));
@@ -212,7 +214,8 @@ test('bilingual APA CLI: independent batch members finish reading and hand off t
   }
 });
 
-async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLanguageFixture,originalLanguageFixtureViews,readingFirstViewsFingerprint}) {
+async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLanguageFixture,originalLanguageFixtureViews,readingFirstViewsFingerprint,
+  fixtureKnowledgeHandoff,fixtureReviewDelivery,fixtureRelatedOutcomes}) {
     const h = adaptHost(f.directory,f.main);
     const {directory,runRoot,runId,sources} = f;
     const source = sources[0];
@@ -221,6 +224,11 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
     const template = await reviewedReadingFirstFixture(t, { instructionProfile: 'configured-reading-2.4', figurePath });
     const views = originalLanguageFixtureViews(template.views, template.presentationCatalog, 'en');
     template.editor.views_fingerprint = readingFirstViewsFingerprint(views);
+    const editorFixed = structuredClone(template.editor);
+    editorFixed.languages.en.overview[0].text = 'Use the first comparison group for the held-out analysis.';
+    editorFixed.languages['zh-CN'].overview[0].text = '留出分析采用第一比较组。';
+    template.editor.languages.en.overview[0].text = 'Use the second comparison group for the held-out analysis.';
+    template.editor.languages['zh-CN'].overview[0].text = '留出分析采用第二比较组。';
     const presentation = originalLanguageFixture(template.presentationCatalog, 'en');
     presentation.source_pdf = 'Clippings/' + basename(source.path);
     presentation.sources = sources.map((row,index)=>({id:row.id,path:'Clippings/'+basename(row.path),kind:index?'supplement':'main'}));
@@ -238,13 +246,16 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
       sha256: sha(manifest), byte_length: Buffer.byteLength(manifest) };
     const controlOutside = join(directory, 'isolated sibling '+runId+'.json');
     await writeFile(controlOutside, '{"protected":true}');
-    let action = f.action;
+    let action = f.action, reviewedCandidateRoot;
     let turn = 0;
     for (;turn < 24;turn++) {
       if (action.action === 'complete') break;
       if (action.action === 'await-user') {
         const { pause } = await h.bridge.inspectPause(h.controller());
         assert.equal(pause.run_id, runId);
+        await assert.rejects(h.bridge.consumePause(h.controller(), {messageID:'wrong-'+turn, sessionID:parentID+'other',
+          text:'继续',pauseID:pause.pause_id},h.host),{code:'APA_OPENCODE_PAUSE_REPLY_INVALID'});
+        assert.equal((await h.bridge.inspectPause(h.controller())).pause.pause_id,pause.pause_id);
         action = await h.bridge.consumePause(h.controller(), { messageID: 'reply-' + turn, sessionID: parentID,
           text: '继续', pauseID: pause.pause_id }, h.host);
         report.pauses.push({ boundary: pause.boundary_id, next: action.action });
@@ -260,6 +271,8 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
       const role = descriptor.assignment.role;
       if (action.role !== undefined) assert.equal(action.role, role);
       const instruction = action.arguments.prompt;
+      const blocks = (await readFile(instruction,'utf8')).trimEnd().split(/\r?\n\r?\n/);
+      const packet = JSON.parse(blocks.at(-1).startsWith('Write only the assigned complete JSON to: ') ? blocks.at(-2) : blocks.at(-1));
       const toolEvent = { sessionID: parentID, agent: 'build', id: 'call-' + turn, messageID: 'msg-' + turn,
         tool: 'subagent', input: action.arguments };
       const row = { role, task: descriptor.assignment.task_id, action_id: action.action_id, reads: [] };
@@ -286,7 +299,7 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
       const denied = async call => {
         const receipt = JSON.parse((await call).content);
         assert.equal(receipt.status, 'rejected', JSON.stringify(receipt));
-        assert.equal(receipt.code, 'APA_ROLE_PATH_DENIED');
+        assert.ok(['APA_ROLE_PATH_DENIED','APA_ROLE_STRUCTURED_REVISION_REQUIRED'].includes(receipt.code),JSON.stringify(receipt));
       };
       await denied(tool('read-assignment', { path: controlOutside }));
       await denied(tool('write-output', { path: controlOutside, content: '{}' }));
@@ -302,7 +315,8 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
           await tool('write-output', { path: join(runRoot, 'native', 'results-resources.json'), content: manifest });
           output.resource_manifest = ref;
         }
-        if (role === 'integration') Object.assign(output, { presentation, visual_handoff: { resource_manifest: ref } });
+        if (role === 'integration') Object.assign(output, { presentation, visual_handoff: { resource_manifest: ref },
+          knowledge_handoff:fixtureKnowledgeHandoff(presentation) });
       } else if (role === 'english-writer') {
         for (const science of ['results', 'interpretation']) {
           await read(join(runRoot,'science',science+'.json'), result => assert.match(result.content,/result_modules/));
@@ -314,21 +328,58 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
         await denied(tool('write-output', { path: join(runRoot, descriptor.assignment.progress_path), content: '{}' }));
         output = views.find(view => view.language === 'zh-CN');
       } else if (role === 'reading-editor') {
+        assert.equal(packet.revision_submission_profile,'reading-revision-1.4');
         for (const language of ['en','zh-CN']) {
           await read(join(runRoot,'reading',language+'.json'), result => assert.match(result.content, /sections/));
         }
         await read(image, result => assert.match(result.content[0].uri, /^data:image\/png;base64,/));
         output = template.editor;
       } else if (role === 'independent-verifier') {
-        for (const science of ['results', 'interpretation']) {
-          await read(join(runRoot,'science',science+'.json'), result => assert.match(result.content,/result_modules/));
+        assert.equal(packet.revision_submission_profile,'reading-revision-1.4');
+        reviewedCandidateRoot=descriptor.candidateRoot;
+        const readObject = async (args, ref) => {
+          const first = JSON.parse((await tool('read-assignment',{...args,reason:'Check the rendered comparison against the synthetic source.',limit:3})).content);
+          assert.equal(first.content_fingerprint,ref.sha256,JSON.stringify(first));
+          assert.ok(first.text);
+          return first;
+        };
+        const overall = packet.review_scope==='overall';
+        const notes = packet.review_materials.filter(item=>item.kind==='note');
+        for (const item of notes) await readObject({material_id:item.id},item.content_ref);
+        row.note_count = notes.length;
+        assert.equal(notes.length,2);
+        if (overall) {
+          assert.ok(packet.review_materials.some(row=>row.kind==='knowledge'));
+          const issue = {severity:'material',kind:'editor-overview',repair_owner:'editor',
+            detail:'The overview gives the wrong comparison group.',original_observation:'Group B',supported_meaning:'Group A',
+            affected_languages:['en','zh-CN'],evidence_location:'Figure 1',completion_condition:'Name the first comparison group.',
+            repair_scope:{status:'located',section_ids:['findings'],knowledge_ids:[],visual_ids:[],editor_fields:[]},
+            repair_requirements:['en','zh-CN'].map(language=>({requirement_id:'overview-'+language,repair_owner:'editor',
+              target:{kind:'section',id:'findings',language},completion_condition:'Name the first comparison group in the '+language+' overview.'})),
+          };
+          output={...template.review,...fixtureReviewDelivery(packet,[issue]),issues:[issue]};
+        } else {
+          assert.equal(packet.review_scope,'local');
+          assert.ok(packet.review_read_targets.length);
+          h.restartRoles();
+          for (const {review_receipt_fingerprint,issue_id,target_id,content_ref} of packet.review_read_targets) {
+            await readObject({review_receipt_fingerprint,issue_id,target_id},content_ref);
+          }
+          row.changed_targets_read=packet.review_read_targets.length;
+          output={...template.review,...fixtureReviewDelivery(packet),issue_outcomes:packet.review_issue_refs.map(ref=>({
+            review_receipt_fingerprint:ref.review_receipt_fingerprint,issue_id:ref.issue_id,
+            evidence_location:ref.evidence_location,finding:ref.completion_condition,status:'resolved',issue_ids:[],
+            ...fixtureRelatedOutcomes(packet,ref),
+            requirement_outcomes:ref.requirements.map(requirement=>{
+              const target=packet.review_read_targets.find(row=>row.issue_id===ref.issue_id &&
+                row.review_receipt_fingerprint===ref.review_receipt_fingerprint &&
+                row.requirement_ids.includes(requirement.requirement_id));
+              return {requirement_id:requirement.requirement_id, target_id:target.target_id,
+                content_fingerprint:target.content_ref.sha256,
+                status:'resolved',finding:requirement.completion_condition,evidence_location:ref.evidence_location};
+            }),
+          }))};
         }
-        await read(image, result => assert.match(result.content[0].uri, /^data:image\/png;base64,/));
-        const allowedNotes = binding.scope.reads.filter(path => path.endsWith('.md'));
-        for (const path of allowedNotes) await read(path);
-        row.note_count = allowedNotes.length;
-        assert.ok(row.note_count >= 3, JSON.stringify(row));
-        output = template.review;
       }
       assert.ok(output, role);
       const native = join(runRoot, descriptor.assignment.native_path);
@@ -338,7 +389,12 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
         row.injected_error = invalid.code;
         await assert.rejects(access(binding.scope.draftPath),{code:'ENOENT'});
       }
-      const saved = JSON.parse((await tool('write-output', { path: binding.scope.draftPath, content: JSON.stringify(output) })).content);
+      const revision = role==='reading-editor' && binding.scope.structuredRevision;
+      const saved = revision ? JSON.parse((await tool('submit-output',{
+        base_fingerprint:JSON.parse((await tool('describe-assignment')).content).revision_base,
+        field_updates:['en','zh-CN'].map(language=>({path:['languages',language,'overview',0,'text'],
+          value:editorFixed.languages[language].overview[0].text})),
+      })).content) : JSON.parse((await tool('write-output', { path: binding.scope.draftPath, content: JSON.stringify(output) })).content);
       assert.notEqual(saved.status, 'rejected', JSON.stringify(saved));
       if (role==='english-writer') {
         const stale = JSON.parse((await tool('check-output',{base_fingerprint:'sha256:'+'0'.repeat(64)})).content);
@@ -349,6 +405,7 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
       }
       const checked = JSON.parse((await tool('check-output')).content);
       assert.equal(checked.status, 'ready-for-collection', JSON.stringify(checked));
+      if (revision) assert.equal(checked.declarations,2);
       row.checked = checked.status;
       row.native = relative(runRoot, native).replaceAll('\\','/');
       if (role === 'translation') {
@@ -375,8 +432,10 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
       action = await h.invoke('next');
     }
     assert.equal(action.status, 'reading_complete', JSON.stringify(action));
-    assert.deepEqual(report.roles.map(row => row.role), rolesOrder);
-    const candidate = join(directory, 'candidates', runId);
+    assert.deepEqual(report.roles.map(row => row.role), [...rolesOrder,'reading-editor','independent-verifier']);
+    assert.deepEqual(report.pauses.map(row=>row.boundary),['methods-results-accepted','before-review']);
+    assert.ok(reviewedCandidateRoot);
+    const candidate = reviewedCandidateRoot;
     const files = await readdir(candidate, { recursive: true });
     const notes = files.filter(path => /Wiki[\\/](?:sources|translations)[\\/].*\.md$/u.test(path));
     assert.equal(notes.length, 2);
@@ -386,6 +445,10 @@ async function runBilingual(t,f,report,{reviewedReadingFirstFixture,originalLang
     ]);
     assert.match(en, /8 of 10/);
     assert.match(zh, /10 名参与者中，有 8 人/);
+    assert.match(en,/Use the first comparison group for the held-out analysis/);
+    assert.match(zh,/留出分析采用第一比较组/u);
+    assert.doesNotMatch(en,/Use the second comparison group for the held-out analysis/);
+    assert.doesNotMatch(zh,/留出分析采用第二比较组/u);
     assert.match(en, /figure\.png/);
     assert.match(zh, /figure\.png/);
     assert.equal(await readFile(controlOutside,'utf8'), '{"protected":true}');

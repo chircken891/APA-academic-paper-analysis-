@@ -9,7 +9,9 @@ import * as sessionApi from '../../scripts/v3/reading-session.mjs';
 import { auditControllerLog } from '../../scripts/v3/reading-controller-audit.mjs';
 import { readingFirstViewsFingerprint } from '../../scripts/v3/reading-first-editor.mjs';
 import { originalLanguageFixture, originalLanguageFixtureViews, reviewedReadingFirstFixture } from './helpers/reading-first-publication-source-fixtures.mjs';
-import { freezeLegacyCompaction } from './helpers/frozen-configured-reading.mjs';
+import { freezeLegacyCompaction, freezeReadingRevision } from './helpers/frozen-configured-reading.mjs';
+import { claimFixtureReading } from './helpers/preparse-fixture.mjs';
+import { fixtureKnowledgeHandoff } from './helpers/review-delivery.mjs';
 
 const digest = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 test('action export is stable and preserves full identity', async () => {
@@ -53,7 +55,7 @@ test('audit scopes calls to thread and reports damaged coverage', async () => {
  assert.notEqual((await auditControllerLog({logPath:join(dir,'missing'),threadId:'thread-a'})).coverage,'complete');
 });
 
-async function cliFixture(t, { verifiedReply = false } = {}) {
+async function cliFixture(t, { verifiedReply = false, presentationMode = 'reading-editor' } = {}) {
  const { rm, symlink } = await import('node:fs/promises');
  const { execFile } = await import('node:child_process');
  const { promisify } = await import('node:util');
@@ -70,6 +72,7 @@ async function cliFixture(t, { verifiedReply = false } = {}) {
  const profile={schema_version:'apa-host-profile-1.0',host:verifiedReply?'codex':'test-host',detected_at:'2026-10-30T10:00:00Z',session:{model:'m',reasoning_effort:'high'},models:[{model:'m',reasoning_efforts:['high']}],dispatch,sources:{session:'system-context',models:'tool-schema',dispatch:'tool-schema'}};
  const choice={mode:'explicit',model:'m',reasoning_effort:'high'};
  const config={schema_version:'apa-local-config-1.0',models:{science:choice,overrides:{},roles:Object.fromEntries(['english-writer','chinese-writer','translation','reading-editor','independent-verifier'].map(role=>[role,choice]))},paths:{runs:'runs',parse:'parse',candidates:'candidates'},parser:{runtime_home:parser},reading:{source_language:'en',presentation_mode:'reading-editor'},writing_skills:Object.fromEntries(['nature-writing','nature-polishing','nature-shared','humanizer','humanizer-zh','stss'].map(key=>[key,{enabled:false}])),host:{name:profile.host,dispatch}};
+ config.reading.presentation_mode = presentationMode;
  await writeFile(join(root,'config','apa.local.json'),JSON.stringify(config));
  await mkdir(join(root,'Clippings'),{recursive:true});
  const bytes=Buffer.from('synthetic source'), source=join(root,'Clippings','paper.pdf'); await writeFile(source,bytes);
@@ -78,14 +81,20 @@ async function cliFixture(t, { verifiedReply = false } = {}) {
  if (verifiedReply) evidence.fresh_context = { source: 'tool-schema', reference: 'test schema', ...dispatch.fresh_context };
  const capability={status:'pass',source:'observed',reference:'synthetic fixture',method:'synthetic probe',observation:'available'};
  evidence.results_tools={python:{...capability,path:join(bin,process.platform==='win32'?'python.exe':'python')},libraries:{...capability,names:['fitz']},file_read:{...capability},visual_read:{...capability}};
- const options={repoRoot:root,runId:'run',scientificInput,sourceLanguage:'en',authorizationId:'test',deadline:'2099-01-01T00:00:00Z',maxCalls:8,maxTotalCalls:14,sessionContext:{model:'m',effort:'high'},hostProfile:profile,evidence,includeRepairs:true};
+ const options={repoRoot:root,runId:'run',scientificInput,sourceLanguage:'en',authorizationId:'test',deadline:'2099-01-01T00:00:00Z',maxCalls:presentationMode==='writer'?6:8,maxTotalCalls:14,sessionContext:{model:'m',effort:'high'},hostProfile:profile,evidence,includeRepairs:true};
  const optionsPath=join(root,'options.json'); await writeFile(optionsPath,JSON.stringify(options));
  const cli=join(process.cwd(),'scripts/v3/reading-session-cli.mjs');
- return { root, run, cli, optionsPath, profile, evidence };
+ const prepare = async (target = cli) => {
+  const checkout = dirname(dirname(dirname(target)));
+  const pending = JSON.parse(await readFile(optionsPath, 'utf8'));
+  await writeFile(optionsPath, JSON.stringify(await claimFixtureReading(pending, { checkout })));
+ };
+ return { root, run, cli, optionsPath, profile, evidence, prepare };
 }
 
 test('CLI export failure leaves the issued intent for cross-process reconciliation', async t => {
- const { root, run, cli, optionsPath, profile, evidence } = await cliFixture(t);
+ const { root, run, cli, optionsPath, profile, evidence, prepare } = await cliFixture(t);
+ await prepare();
  const blocked=join(root,'blocked'); await writeFile(blocked,'file');
  const runRoot=join(root,'runs','run');
  await assert.rejects(run(process.execPath,[cli,'create','--input',optionsPath,'--export-dir',blocked]), error => {
@@ -103,9 +112,10 @@ test('CLI export failure leaves the issued intent for cross-process reconciliati
 
 test('CLI rejects a missing export directory before recording any intent', async t => {
  const { lstat } = await import('node:fs/promises');
- const { root, run, cli, optionsPath } = await cliFixture(t);
+ const { root, run, cli, optionsPath, prepare } = await cliFixture(t);
  await assert.rejects(run(process.execPath,[cli,'create','--input',optionsPath]), error => { assert.match(error.stderr, /READING_CLI_EXPORT_DIRECTORY_REQUIRED/); return true; });
  await assert.rejects(lstat(join(root,'runs','run')), { code: 'ENOENT' });
+ await prepare();
  const created=JSON.parse((await run(process.execPath,[cli,'create','--input',optionsPath,'--export-dir',join(root,'export')])).stdout);
  assert.equal(created.action,'dispatch');
 });
@@ -154,8 +164,17 @@ async function boundaryFixture(t, transport = 'cli', options) {
    return event({ kind: 'result', action_id, observation }, ...raw);
   };
  };
- const accept = async (action, name, value) => (await observe(action, name))(value);
- const create = async (cli = f.cli) => {
+ const accept = async (action, name, value) => {
+  if (name === 'evidence') {
+   const locator = { source_id: 'paper', locator: { kind: 'pdf-page', page: 1 } };
+   value = { source_abstract: { status: 'reported', text: 'Synthetic evidence.', source: locator },
+    result_modules: [{ id: 'synthetic-result', sources: [locator] }], ...value };
+  }
+  return (await observe(action, name))(value);
+ };
+ const create = async cli => {
+  cli ??= options?.newPolicy ? f.cli : join(await copiedRuntime(f), 'scripts/v3/reading-session-cli.mjs');
+  await f.prepare(cli);
   if (transport === 'cli') return JSON.parse((await f.run(process.execPath, [cli, 'create', '--input', f.optionsPath, '--export-dir', exportDir])).stdout);
   session = await sessionApi.createReadingSession(JSON.parse(await readFile(f.optionsPath, 'utf8')));
   return next();
@@ -170,7 +189,8 @@ async function copiedRuntime(f, { legacy = false } = {}) {
   await mkdir(dirname(dest), { recursive: true });
   await cp(join(process.cwd(), path), dest, { recursive: true });
  }
- if (legacy) await freezeLegacyCompaction(runtime);
+ await freezeLegacyCompaction(runtime, legacy ? 'boundary-reminders-2.0' : 'boundary-reminders-3.0');
+ await freezeReadingRevision(runtime, 'reading-revision-1.2');
  return runtime;
 }
 
@@ -217,9 +237,13 @@ async function pauseCheckpoints(f) {
  return Promise.all(names.map(async name => JSON.parse(await readFile(join(directory, name), 'utf8'))));
 }
 
-for (const mode of ['api', 'cli', 'legacy CLI']) test(`${mode} resumes all four workflow boundaries and preserves pending actions`, async t => {
+for (const mode of ['api', 'cli', 'legacy CLI', 'new API', 'new CLI']) test(`${mode} resumes the frozen workflow boundaries and preserves pending actions`, async t => {
  const legacy = mode === 'legacy CLI';
- const f = await boundaryFixture(t, mode === 'api' ? 'api' : 'cli', { verifiedReply: !legacy });
+ const newPolicy = mode.startsWith('new');
+ const editorEnabled = mode !== 'new API';
+ const api = ['api', 'new API'].includes(mode);
+ const f = await boundaryFixture(t, api ? 'api' : 'cli', { verifiedReply: !legacy, newPolicy,
+  presentationMode: editorEnabled ? 'reading-editor' : 'writer' });
  if (!legacy) {
   const existing = process.env.CODEX_HOME;
   process.env.CODEX_HOME = join(f.root, 'codex-home');
@@ -270,6 +294,11 @@ for (const mode of ['api', 'cli', 'legacy CLI']) test(`${mode} resumes all four 
    if (mode === 'cli' && boundary === 'methods-results-accepted') {
     await assert.rejects(f.next('next', '--ack-compaction-boundary', boundary), { stderr: /READING_.*(?:ACK|REPLY)/ });
    }
+   if (newPolicy) {
+    for (const patch of [{run_id:'other-batch-member'}, {pause_id:'stale'}, {host_session_id:'other-session'}]) {
+     assert.equal((await f.reply({...reply,...patch})).reply_error, 'READING_SESSION_COMPACTION_REPLY_MISMATCH');
+    }
+   }
    assert.deepEqual(await ownedBytes(f), before);
    result = await f.reply(reply, command);
    assert.equal((await f.inspect()).pause, null);
@@ -316,7 +345,8 @@ for (const mode of ['api', 'cli', 'legacy CLI']) test(`${mode} resumes all four 
   const { content } = template.handoff.science.find(row => row.receipt.role === role);
   return originalLanguageFixture({ ...content,
    ...(role === 'results' ? { resource_manifest: resourceRef } : {}),
-   ...(role === 'integration' ? { presentation: catalog, visual_handoff: { resource_manifest: resourceRef } } : {}),
+   ...(role === 'integration' ? { presentation: catalog, visual_handoff: { resource_manifest: resourceRef },
+    ...(newPolicy ? { knowledge_handoff: fixtureKnowledgeHandoff(catalog) } : {}) } : {}),
   }, 'en');
  };
  const acceptScience = (action, role) => {
@@ -326,10 +356,16 @@ for (const mode of ['api', 'cli', 'legacy CLI']) test(`${mode} resumes all four 
 
  const evidence = await f.create(legacy ? join(await copiedRuntime(f, { legacy: true }), 'scripts/v3/reading-session-cli.mjs') : undefined);
  await acceptScience(evidence, 'evidence');
- assert.equal((await f.next('resume')).boundary_id, 'evidence-accepted');
- await checkLegacyRejection('methods-results-accepted');
- const method = await confirm('evidence-accepted', 1, 'resume');
- await checkLegacyRejection('evidence-accepted');
+ let method;
+ if (newPolicy) {
+  method = await f.next('resume');
+  assert.equal(method.boundary_id, undefined);
+ } else {
+  assert.equal((await f.next('resume')).boundary_id, 'evidence-accepted');
+  await checkLegacyRejection('methods-results-accepted');
+  method = await confirm('evidence-accepted', 1, 'resume');
+  await checkLegacyRejection('evidence-accepted');
+ }
  const pending = await f.next();
  assert.equal(pending.action, 'reconcile');
  assert.equal(pending.action_id, method.action_id);
@@ -345,20 +381,23 @@ for (const mode of ['api', 'cli', 'legacy CLI']) test(`${mode} resumes all four 
  await acceptScience(await f.next(), 'integration');
 
  await checkLegacyRejection('before-review', 'resume');
- const writer = await confirm('before-writer', 6);
+ const writer = newPolicy ? await f.next() : await confirm('before-writer', 6);
  assert.equal(writer.summary.task.id, 'en');
+ if (newPolicy) assert.equal(writer.boundary_id, undefined);
  await f.accept(writer, 'en', views[0]);
  const translation = await f.next();
  assert.equal(translation.action, 'dispatch');
  assert.equal(translation.summary.budget.total_used, 8);
  await f.accept(translation, 'zh-CN', views[1]);
- const presentation = await f.next();
- assert.equal(presentation.action, 'dispatch');
- assert.equal(presentation.summary.budget.total_used, 9);
- await f.accept(presentation, 'presentation', editor);
+ if (editorEnabled) {
+  const presentation = await f.next();
+  assert.equal(presentation.action, 'dispatch');
+  assert.equal(presentation.summary.budget.total_used, 9);
+  await f.accept(presentation, 'presentation', editor);
+ }
  await f.event({ kind: 'render-assets', renderOptions: {} });
  await checkLegacyRejection('before-writer');
- const review = await confirm('before-review', 9, 'resume');
+ const review = await confirm('before-review', editorEnabled ? 9 : 8, 'resume');
  assert.equal(review.summary.task.id, 'review');
  await checkLegacyRejection('before-review');
  const pendingReview = await f.next();
@@ -370,6 +409,8 @@ for (const mode of ['api', 'cli', 'legacy CLI']) test(`${mode} resumes all four 
  assert.equal(waiting.action, 'wait');
  assert.equal(waiting.action_id, review.action_id);
  assert.deepEqual(waiting.summary.budget, review.summary.budget);
+ if (newPolicy) assert.deepEqual((await pauseCheckpoints(f)).at(-1).compaction_pauses.map(row=>row.boundary_id),
+  ['methods-results-accepted','before-review']);
 });
 
 test('concurrent CLI replies issue one action, then recover the same unknown execution', async t => {

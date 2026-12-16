@@ -284,7 +284,7 @@ export function inspectApaConfig({ repoRoot = process.cwd(), capability = 'readi
   return withIssues({ ...inspection, reading_preflight: evaluateReadingPreflight({ inspection, hostProfile }) });
 }
 
-export function resolveApaConfig({ config, repoRoot = process.cwd(), mainSession, supportedModelPairs, hostProfile, sourceLanguage, frozenRoleModels, capability = 'reading' } = {}) {
+export function resolveApaConfig({ config, repoRoot = process.cwd(), mainSession, supportedModelPairs, hostProfile, sourceLanguage, frozenRoleModels, preparingIntake = false, capability = 'reading' } = {}) {
   const validation = validateApaConfig(config, { repoRoot, complete: true, capability });
   if (!validation.valid) throw error('APA_CONFIG_INCOMPLETE', [...validation.errors, ...validation.missing, ...validation.conflicts].join('; '));
   const resolveChoice = (choice, role) => {
@@ -294,7 +294,7 @@ export function resolveApaConfig({ config, repoRoot = process.cwd(), mainSession
       const { provider, model, reasoning_effort } = choice;
       const requested = { model, ...(reasoning_effort === undefined ? {} : { reasoning_effort }) };
       if (result.status === 'conditional') return { ...requested, host_api: result.route };
-      if (!isActiveReadingRole(role, sourceLanguage, config.reading.presentation_mode)) return { ...requested, inactive_host_api: { provider } };
+      if (preparingIntake && !sourceLanguage && role.endsWith('-writer') || !isActiveReadingRole(role, sourceLanguage, config.reading.presentation_mode)) return { ...requested, inactive_host_api: { provider } };
       throw error(result.code, `${role}: ${result.reason}`);
     }
     const pair = choice.mode === 'follow-main' ? mainSession : choice;
@@ -315,14 +315,20 @@ export function resolveApaConfig({ config, repoRoot = process.cwd(), mainSession
     ...APA_SCIENCE_ROLES.map(role => [role, resolveChoice(config.models.overrides?.[role] ?? config.models.science, role)]),
     ...APA_CONFIG_ROLES.map(role => [role, resolveChoice(config.models.roles[role], role)])
   ]) : clone(frozenRoleModels);
-  const inactive = Object.entries(roles).find(([role, model]) => model.inactive_host_api && isActiveReadingRole(role, sourceLanguage, config.reading.presentation_mode));
+  const inactive = Object.entries(roles).find(([role, model]) => model.inactive_host_api && !(preparingIntake && !sourceLanguage && role.endsWith('-writer')) && isActiveReadingRole(role, sourceLanguage, config.reading.presentation_mode));
   if (inactive) throw error('APA_FROZEN_HOST_ROLE_MODEL_INACTIVE', inactive[0]);
   const writingSkills = {};
   for (const key of APA_READING_WRITING_SKILLS) {
     const skill = config.writing_skills[key];
     if (!skill?.enabled) continue;
     const skillPath = absolute(repoRoot, skill.path);
-    try { writingSkills[key] = { path: skillPath, content: fs.readFileSync(skillPath, 'utf8') }; } catch { throw error('APA_SKILL_UNAVAILABLE', key); }
+    try { writingSkills[key] = { path: skillPath, content: fs.readFileSync(skillPath, 'utf8') }; }
+    catch (cause) {
+      throw Object.assign(error('APA_SKILL_UNAVAILABLE', key), { details: {
+        key: 'writing_skills.' + key, path: skillPath, reason: cause.code,
+        message: `无法读取写作指导 ${key}。请在 apa-setup 核对 writing_skills.${key}.path，修复后在原会话重试准备。`,
+      } });
+    }
   }
   const { max_concurrent, ...parserPaths } = config.parser;
   const parser = Object.fromEntries(Object.entries(parserPaths).map(([key, value]) => [key, absolute(repoRoot, value)]));

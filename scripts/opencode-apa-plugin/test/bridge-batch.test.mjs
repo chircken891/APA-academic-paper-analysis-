@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { access, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { createBridge } from '../bridge.mjs';
 import { readingIntent } from '../session.mjs';
@@ -131,74 +131,95 @@ test('the bridge starts a prepared member through the APA CLI with its frozen in
     admittedMessages: [{ messageID: 'budget', text: '授权每篇阅读 12 次任务，总调用 96 次' }],
   };
   const bridge = createBridge({ directory: root, options: { nodePath: process.execPath } });
-  const list = await bridge.invoke({ operation: 'batch-prepare', binding: origin, host: host(origin.sessionID) });
-  assert.equal(list.paper_count, 2);
-  assert.deepEqual(list.papers.map(row => row.status), ['prepared', 'prepared']);
-  assert.deepEqual(list.papers.map(row => row.budget.max_calls), [6, 6]);
-  assert.ok(list.papers.every(row => row.dispatch.status === 'manual' && row.resume_input));
-  const choice = { batchId: list.batch_id, memberIndex: 1 };
-  const member = { kind: 'main', sessionID: 'paper-one', activationConfirmed: true, activationMessageID: 'member-input', batchMember: choice };
-  const attached = await bridge.invoke({ operation: 'resume', binding: member, host: host(member.sessionID) });
-  assert.equal(attached.run_id, list.papers[0].run_id);
-  assert.equal(attached.status, 'prepared');
-  const confirmed = await bridge.invoke({operation:'inspect-sources', binding:member, host:host(member.sessionID)});
-  assert.equal(confirmed.basis, 'explicit');
-  assert.equal(confirmed.first_page_extractions, 0);
-  origin.supplementGrouping = { messageID: 'clarification', sourcePaths: sourcePaths.toReversed() };
-  await assert.rejects(bridge.invoke({ operation: 'prepare', binding: origin, host: host(origin.sessionID) }),
-    { code: 'APA_OPENCODE_BATCH_REGROUPING_MEMBER_ACTIVE' });
-  assert.equal(origin.batchId, list.batch_id);
-  assert.equal(origin.sourceMode, undefined);
-  delete origin.supplementGrouping;
-  for (const operation of ['resume', 'next', 'preflight']) {
-    const preparing = await createBridge({ directory: root }).invoke({
-      operation, binding: structuredClone(member), host: host(member.sessionID),
-    });
-    assert.equal(preparing.status, 'prepared');
-    assert.equal(preparing.next_operation, 'create');
+  const { prepareReadingBatch } = await import(pathToFileURL(join(root, 'scripts/v3/reading-batch.mjs')).href);
+  const { simulatePreparse } = await import(pathToFileURL(join(checkout, 'test/v3/helpers/preparse-fixture.mjs')).href);
+  async function stage(binding, id) {
+    const result = await prepareReadingBatch({ vaultRoot: root, batchId: id, papers: binding.papers,
+      origin: { sessionID: binding.sessionID, activationMessageID: binding.activationMessageID },
+      defaults: { authorizationId: 'isolated-budget', maxTotalCalls: 96,
+        sessionContext: { model: 'test-provider/local-fixture' }, includeRepairs: true, enrichmentPolicy: sourcePolicy } });
+    Object.assign(binding, { batchId: id, runId: id, batchPrepared: true, intakeProfile: result.intake_profile });
+    await markBatchOrigin(root, id, binding.sessionID);
+    assert.ok(result.papers.every(row => row.status === 'prepared' && !row.startup_prompt), JSON.stringify(result));
+    return Promise.all(result.papers.map(async row => JSON.parse(await readFile(join(row.run_root, 'reading-batch-run.json'), 'utf8'))));
   }
-  const marker = JSON.parse(await readFile(join(member.runRoot, 'reading-batch-run.json'), 'utf8'));
+  const markers = await stage(origin, 'bridge-integration');
+  const choice = { batchId: origin.batchId, memberIndex: 1 };
+  const member = { kind: 'main', sessionID: 'paper-one', activationConfirmed: true, activationMessageID: 'member-input', batchMember: choice };
+  const invoke = (binding, operation, args) => bridge.invoke({ operation, binding, args, host: host(binding.sessionID) });
+  assert.equal((await invoke(member, 'resume')).status, 'await-batch-preparse');
+  assert.equal(member.runRoot, undefined);
+  const parserCalls = [];
+  await simulatePreparse(markers[0], { calls: parserCalls });
+  const pending = await invoke(origin, 'batch-status');
+  assert.equal(pending.papers[0].status, 'result-pending-verification');
+  assert.equal(pending.papers[0].resume_input, undefined);
+  assert.equal((await invoke(member, 'resume')).status, 'result-pending-verification');
+  assert.equal(member.runRoot, undefined);
+  await simulatePreparse(markers[1], { calls: parserCalls });
+  const list = await invoke(origin, 'resume');
+  assert.equal(list.paper_count, 2);
+  assert.ok(list.papers.every(row => row.status === 'verified' && row.dispatch.status === 'manual' && row.resume_input));
+  const attached = await invoke(member, 'resume');
+  assert.equal(member.runId, list.papers[0].run_id);
+  assert.equal(attached.kind, 'runtime-evidence', JSON.stringify(attached));
+  assert.equal(await invoke(member, 'inspect-sources').then(value => value.first_page_extractions), 0);
+  await assert.rejects(invoke(origin, 'group-sources', {source_groups: []}), { code: 'APA_OPENCODE_SOURCE_GROUPING_FROZEN' });
+  const marker = markers[0];
   assert.equal(marker.options.maxCalls, 6);
   assert.equal(marker.options.maxTotalCalls, 96);
   assert.equal(marker.options.includeRepairs, true);
   assert.deepEqual(marker.options.enrichmentPolicy, sourcePolicy);
-  const parseRoot = join(root, 'parse', member.runId);
-  const jobRoot = join(root, '.tmp', 'opencode-apa-prepare', member.runId);
-  await mkdir(parseRoot, { recursive: true });
-  await mkdir(jobRoot, { recursive: true });
-  const artifact = Buffer.from('[]');
-  await writeFile(join(parseRoot, 'content.json'), artifact);
-  await writeFile(join(jobRoot, 'request.json'), JSON.stringify({
-    activation: JSON.stringify([member.sessionID, member.activationMessageID, member.sourcePaths]),
-    authorizationId: marker.options.authorizationId, sources: marker.sources, parseRoot, runRoot: member.runRoot,
-  }));
-  await writeFile(join(jobRoot, 'result.json'), JSON.stringify({
-    status: 'complete', language: 'en', artifacts: [{ path: 'content.json', sha256: 'sha256:' + digest(artifact) }],
-  }));
-  assert.equal((await bridge.invoke({ operation: 'prepare', binding: member, host: host(member.sessionID) })).status, 'ready');
-  const ready = await bridge.invoke({ operation: 'preflight', binding: member, host: host(member.sessionID) });
-  assert.equal(ready.status, 'ready');
-  assert.equal(ready.next_operation, 'create');
+  assert.deepEqual(parserCalls, sourcePaths);
   member.admittedMessages = [{ messageID: 'new-budget', text: '授权阅读 6 次任务，总调用 12 次' }];
-  const started = await bridge.invoke({ operation: 'create', binding: member, host: host(member.sessionID) });
-  assert.equal(started.action, 'provide-input');
-  assert.equal(started.kind, 'runtime-evidence');
+  assert.equal((await invoke(member, 'create')).kind, 'runtime-evidence');
   const persisted = JSON.parse(await readFile(join(member.runRoot, 'control', 'science-state.json'), 'utf8'));
   const frozen = persisted.data.prepared.runControl.reading_first_binding;
   assert.deepEqual(frozen.configured_setup.runtime_binding.snapshot_hash, marker.snapshot_hash);
   assertRegisteredSourceRepairs(frozen, false);
-  const reduced = await bridge.invoke({ operation: 'batch-status', binding: origin, args: { member_index: 1 }, host: host(origin.sessionID) });
+  const reduced = await invoke(origin, 'batch-status', { member_index: 1 });
   assert.equal(reduced.paper.budget.total_limit, 96);
   assert.equal(reduced.paper.pending_decision.kind, 'runtime-evidence');
   const original = structuredClone(member);
   const resumed = await createBridge({ directory: root }).invoke({ operation: 'resume', binding: original, host: host(original.sessionID) });
   assert.equal(resumed.kind, 'runtime-evidence');
   const other = { ...member, sessionID: 'other-parent', runId: undefined, runRoot: undefined, batchMemberAttachment: undefined };
-  const rejected = await bridge.invoke({ operation: 'resume', binding: other, host: host(other.sessionID) });
+  const rejected = await invoke(other, 'resume');
   assert.equal(rejected.status, 'reconcile');
   assert.equal(other.runRoot, undefined);
 
-  // Reopen an original single-paper session with completed parser artifacts and its previously delivered budget.
+  await t.test('the origin bridge receives a cancelled batch receipt from the CLI', async () => {
+    const cancelledBinding = { ...origin, sessionID: 'cancel-origin', activationMessageID: 'cancel-activation' };
+    const cancelledMembers = await stage(cancelledBinding, 'cancel-intake');
+    for (const marker of cancelledMembers) await simulatePreparse(marker);
+    const ready = await bridge.intakeEvent('next', cancelledBinding, {});
+    assert.equal(ready.ready, true);
+    const pending = await bridge.intakeEvent('start', cancelledBinding, {});
+    const event_id = pending.event_id;
+    const wake = await bridge.intakeEvent('wake', cancelledBinding, { event_id });
+    const cancelled = await bridge.intakeEvent('ack', cancelledBinding, { event_id, delivery: 'cancelled' });
+    assert.equal(wake.deliver, true);
+    assert.equal(wake.delivery.delivery, 'delivering');
+    assert.deepEqual(wake.delivery, wake.wake);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.ready, false);
+    assert.deepEqual(cancelled.delivery, cancelled.wake);
+    assert.equal(cancelled.wake.delivery, 'cancelled');
+    const reopened = createBridge({ directory: root, options: { nodePath: process.execPath } });
+    assert.deepEqual(await reopened.intakeStatus(cancelledBinding), cancelled);
+    const late = await reopened.intakeEvent('wake', cancelledBinding, { event_id });
+    assert.equal(late.deliver, false);
+    assert.deepEqual(late.delivery, cancelled.delivery);
+    assert.deepEqual(late.wake, cancelled.wake);
+  });
+
+  const parseRoot = join(root, 'parse', 'legacy');
+  await mkdir(parseRoot, { recursive: true });
+  await writeFile(join(parseRoot, 'content.json'), '[]');
+  const legacyResult = { status: 'complete', language: 'en',
+    artifacts: [{ path: 'content.json', sha256: 'sha256:' + digest('[]') }] };
+
+  // An old parser receipt without a frozen run reference cannot establish a new science session.
   config.reading.presentation_mode = 'reading-editor';
   await writeFile(join(root, 'config', 'apa.local.json'), JSON.stringify(config));
   const single = { kind: 'main', sessionID: 'single', activationConfirmed: true, activationMessageID: 'input',
@@ -211,90 +232,14 @@ test('the bridge starts a prepared member through the APA CLI with its frozen in
     activation: JSON.stringify([single.sessionID, single.activationMessageID, single.sourcePaths]),
     sources: marker.sources, parseRoot, runRoot: single.runRoot,
   }));
-  await cp(join(jobRoot, 'result.json'), join(savedJob, 'result.json'));
+  await writeFile(join(savedJob, 'result.json'), JSON.stringify(legacyResult));
   for (const operation of ['next', 'preflight', 'resume']) {
     assert.equal((await bridge.invoke({ operation, binding: single, host: host(single.sessionID) })).next_operation, 'create');
   }
-  const created = await bridge.invoke({ operation: 'create', binding: single, host: host(single.sessionID) });
-  assert.equal(created.kind, 'runtime-evidence');
+  await assert.rejects(bridge.invoke({ operation: 'create', binding: single, host: host(single.sessionID) }),
+    { code: 'READING_INTAKE_REQUIRED' });
   assert.deepEqual(single.preparationStatus.budget, { requested_tasks: 12, max_calls: 8, max_total_calls: 96 });
-  const saved = JSON.parse(await readFile(join(single.runRoot, 'control', 'science-state.json'), 'utf8'));
-  const control = saved.data.prepared.runControl.reading_first_binding;
-  assert.equal(control.max_calls, 8);
-  assert.equal(control.max_total_calls, 96);
-  assertRegisteredSourceRepairs(control, true);
-
-  const mistaken = { kind: 'main', sessionID: 'original-with-supplement', activationConfirmed: true,
-    activationMessageID: 'request-with-supplement', sourcePaths, papers: origin.papers, admittedMessages: origin.admittedMessages };
-  const mistakenHost = host(mistaken.sessionID);
-  const mistakenBatch = await bridge.invoke({ operation: 'batch-prepare', binding: mistaken, host: mistakenHost });
-  assert.deepEqual(mistakenBatch.papers.map(row => row.status), ['prepared', 'prepared']);
-  const oldBatchPath = join(root, '.runtime', 'apa-reading-batches', mistaken.batchId + '.json');
-  const oldBatch = await readFile(oldBatchPath);
-  const regroupedPaths = sourcePaths.toReversed();
-  mistaken.supplementGrouping = { messageID: 'clarification', sourcePaths: regroupedPaths };
-  assert.equal((await bridge.invoke({ operation: 'batch-prepare', binding: mistaken, host: mistakenHost })).status, 'single-reading');
-  assert.equal((await bridge.invoke({ operation: 'next', binding: mistaken, host: mistakenHost })).next_operation, 'prepare');
-
-  const regroupedId = 'apa-oc-' + digest(JSON.stringify([mistaken.sessionID, mistaken.activationMessageID])).slice(0, 24);
-  const regroupedRoot = join(root, 'runs', regroupedId);
-  const recoveredJob = join(root, '.tmp', 'opencode-apa-prepare', regroupedId);
-  await mkdir(recoveredJob, { recursive: true });
-  const sourceRecords = await Promise.all(mistakenBatch.papers.toReversed().map(async row => {
-    const record = JSON.parse(await readFile(join(root, 'runs', row.run_id, 'reading-batch-run.json'), 'utf8'));
-    return record.sources[0];
-  }));
-  await writeFile(join(recoveredJob, 'request.json'), JSON.stringify({
-    activation: JSON.stringify([mistaken.sessionID, mistaken.activationMessageID, regroupedPaths]),
-    sources: [sourceRecords[0], { ...sourceRecords[1], id: 'supplement-1' }], parseRoot, runRoot: regroupedRoot,
-  }));
-  await cp(join(jobRoot, 'result.json'), join(recoveredJob, 'result.json'));
-  const beforeSave = structuredClone(mistaken);
-  await assert.rejects(bridge.invoke({ operation: 'prepare', binding: mistaken, host: { ...mistakenHost,
-    saveBinding: async () => { throw new Error('synthetic interrupted save'); } } }), /synthetic interrupted save/);
-  const recovered = beforeSave;
-  const regrouped = await createBridge({ directory: root }).invoke({ operation: 'create', binding: recovered, host: mistakenHost });
-  assert.equal(regrouped.kind, 'runtime-evidence');
-  assert.equal(recovered.runId, regroupedId);
-  assert.equal(recovered.batchId, undefined);
-  assert.equal(recovered.sourceMode, 'supplements');
-  assert.deepEqual(recovered.sourcePaths, regroupedPaths);
-  assert.deepEqual(recovered.admittedMessages, origin.admittedMessages);
-  assert.deepEqual(await readFile(oldBatchPath), oldBatch);
-  assert.equal((await bridge.invoke({ operation: 'batch-status', binding: recovered, host: mistakenHost })).status, 'superseded');
-  const rejectedMember = { kind: 'main', sessionID: 'stale-batch-member', activationConfirmed: true,
-    activationMessageID: 'stale-member', batchMember: { batchId: mistakenBatch.batch_id, memberIndex: 1 } };
-  await assert.rejects(bridge.invoke({ operation: 'create', binding: rejectedMember, host: host(rejectedMember.sessionID) }),
-    { code: 'APA_OPENCODE_BATCH_SUPERSEDED' });
-  const recoveredState = JSON.parse(await readFile(join(regroupedRoot, 'control', 'science-state.json'), 'utf8'));
-  assert.equal(recoveredState.data.prepared.runControl.reading_first_binding.max_total_calls, 96);
-  assert.deepEqual(recoveredState.data.prepared.scientificInput.sources.map(({ id, path }) => [id, path]),
-    [['paper', regroupedPaths[0]], ['supplement-1', regroupedPaths[1]]]);
-  const extra = join(root, 'Clippings', 'supplement.pdf');
-  await writeFile(extra, 'Supplement for member two');
-  const multi = {kind: 'main', sessionID: 'multi-regroup', activationConfirmed: true, activationMessageID: 'flat',
-    sourcePaths: [...sourcePaths, extra], papers: [...origin.papers, {pdf: extra, supplements: []}], admittedMessages: origin.admittedMessages};
-  const multiHost = host(multi.sessionID);
-  const flat = await bridge.invoke({operation: 'batch-prepare', binding: multi, host: multiHost});
-  const stable = {kind: 'main', sessionID: 'already-attached', activationConfirmed: true, activationMessageID: 'first',
-    batchMember: {batchId: flat.batch_id, memberIndex: 1}};
-  await bridge.invoke({operation: 'resume', binding: stable, host: host(stable.sessionID)});
-  multi.regroupRequest = {messageID: 'explicit-groups', papers: [
-    {pdf: sourcePaths[0], supplements: []}, {pdf: sourcePaths[1], supplements: [extra]},
-  ]};
-  const grouped = await bridge.invoke({operation: 'batch-prepare', binding: multi, host: multiHost});
-  assert.equal(grouped.paper_count, 2);
-  assert.equal(grouped.papers[0].run_id, stable.runId);
-  assert.equal(grouped.papers[0].association.session_id, stable.sessionID);
-  assert.equal(grouped.papers[0].resume_input, undefined);
-  const corrected = grouped.papers[1];
-  assert.equal(corrected.status, 'prepared', JSON.stringify(corrected));
-  assert.notEqual(corrected.selection.batchId, flat.batch_id);
-  const correctedMarker = JSON.parse(await readFile(join(root, 'runs', corrected.run_id, 'reading-batch-run.json')));
-  assert.deepEqual(correctedMarker.sources.map(row => row.path), [sourcePaths[1], extra]);
-  assert.equal(correctedMarker.source_message_id, 'explicit-groups');
-  const afterRestart = await createBridge({directory: root}).invoke({operation: 'batch-status', binding: structuredClone(multi), host: multiHost});
-  assert.deepEqual(afterRestart.papers.map(row => row.run_id), grouped.papers.map(row => row.run_id));
+  await assert.rejects(readFile(join(single.runRoot, 'control', 'science-state.json')), { code: 'ENOENT' });
 
   await t.test('misnamed PDFs are grouped from their first pages before creating two independent sessions', async t => {
     let interpreter;
@@ -339,10 +284,27 @@ for path,header in zip(sys.argv[1:],["Article First study of rivers","Supplement
     assert.match(preview.sources[1].header, /Supplementary Information/);
     assert.equal((await submit([{...groups[0], supplements:[2]}, {...groups[1], supplements:[3]}])).status, 'await-source-grouping');
     assert.equal((await submit([{...groups[0], main:3, supplements:[1]}, groups[1]])).status, 'await-source-grouping');
-    await assert.rejects(submit([groups[0]]), {code: 'APA_OPENCODE_SOURCE_GROUPS_INVALID'});
+    const partial = await submit([groups[0]]);
+    assert.equal(partial.status, 'await-source-resolution');
+    assert.equal(partial.mode, 'pending');
+    assert.deepEqual(partial.pending_indices, [2, 4]);
+    for (const op of ['status', 'batch-status', 'prepare', 'batch-prepare', 'create', 'preflight', 'next', 'resume']) {
+      const result = await run(op);
+      assert.equal(result.mode, 'pending', op);
+      assert.equal(result.next_operation, 'inspect-sources', op);
+      assert.equal(binding.runId, undefined);
+    }
     assert.equal(created.length, 0);
     assert.equal((await submit(groups)).paper_count, 2);
-    const result = await run('batch-prepare');
+    assert.equal((await run('status')).next_operation, 'batch-prepare');
+    assert.equal((await run('prepare')).next_operation, 'batch-prepare');
+    assert.equal(binding.runId, undefined);
+    const grouped = await stage(binding, 'bridge-grouped');
+    await simulatePreparse(grouped[0]);
+    assert.equal((await run('batch-status')).papers[0].resume_input, undefined);
+    assert.equal(created.length, 0);
+    await simulatePreparse(grouped[1]);
+    const result = await run('resume');
     assert.equal(result.paper_count, 2, JSON.stringify(result));
     assert.deepEqual(claimed, [[files[0], files[2]], [files[3], files[1]]]);
     assert.equal(preview.first_page_extractions, 4);
@@ -352,7 +314,7 @@ for path,header in zip(sys.argv[1:],["Article First study of rivers","Supplement
         const status = await createBridge({directory: root}).invoke({operation: 'inspect-sources', binding: restored, host: host(child.sessionID)});
         assert.equal(status.status, 'sources-confirmed');
         assert.equal(status.first_page_extractions, 0);
-        assert.equal(status.basis, 'first-page');
+        assert.equal(status.basis, 'source-pages');
         assert.deepEqual(status.sources.map(row => row.path), child.sourcePaths);
         assert.deepEqual(status.sources.map(row => row.id), ['paper', 'supplement-1']);
       }

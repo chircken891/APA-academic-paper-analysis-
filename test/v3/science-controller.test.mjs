@@ -11,9 +11,11 @@ import { createApaRoleModelPolicy } from '../../scripts/apa-model-policy.mjs';
 import { buildConfiguredReadingInstructions, prepareConfiguredReading, getConfiguredReadingDispatchArguments } from '../../scripts/v3/configured-reading.mjs';
 import * as scienceApi from '../../scripts/v3/science-controller.mjs';
 import * as readingApi from '../../scripts/v3/reading-first-runtime.mjs';
-import { COMPACTION_POLICY } from '../../scripts/v3/reading-compaction.mjs';
+import { COMPACTION_POLICY, FOUR_BOUNDARY_COMPACTION_POLICY } from '../../scripts/v3/reading-compaction.mjs';
 import { createScienceController, restoreScienceController, getScienceState, prepareScienceRequests, prepareScienceCorrection, recordScienceDispatchIntent, recordScienceHostObservation, acceptScienceResult, getScienceRequest, createScienceHandoff } from '../../scripts/v3/science-controller.mjs';
 import { ingestObservedRunStep } from '../../scripts/v3/phase21-runner.mjs';
+import { readReadingKnowledgeCatalog, readSavedReadingKnowledgeCatalogDescriptor } from '../../scripts/v3/reading-first-knowledge-registry.mjs';
+import { readingFirstIndexFixture } from './helpers/reading-first-index-fixtures.mjs';
 const roles = ['evidence','methods','results','interpretation','scientific-reading','integration'];
 const sha = b => 'sha256:' + createHash('sha256').update(b).digest('hex');
 
@@ -26,19 +28,21 @@ async function configuredFixtureSource(scientificInput, vaultRoot) {
   return { ...scientificInput, sources: [{ ...source, path }] };
 }
 
-async function acceptBatch(f, controller) {
-  for (const { role, request } of await prepareScienceRequests({ controller })) {
+async function acceptBatch(f, controller, reverse = false, afterAccept = () => {}) {
+  const requests = await prepareScienceRequests({ controller });
+  for (const { role, request } of reverse ? requests.reverse() : requests) {
     const args = getConfiguredReadingDispatchArguments({ prepared: f.options.prepared, request });
     const intent = await recordScienceDispatchIntent({ controller, role });
     assert.deepEqual(intent.arguments, args);
     await recordScienceHostObservation({ controller, role, observation: await observed(f.root, request.emittedStep, JSON.stringify({ agent_id: 'host-' + role }), args) });
     await writeNative(f, role, { role, text: 'accepted source' });
     await acceptScienceResult({ controller, role });
+    afterAccept(role);
   }
 }
 
 test('science stage boundaries build a reminder from saved state without locking dispatch', async t => {
-  const f = await fixture(t, { compactionPolicy: COMPACTION_POLICY });
+  const f = await fixture(t, { compactionPolicy: FOUR_BOUNDARY_COMPACTION_POLICY });
   const controller = await createScienceController(f.options);
   assert.equal(scienceApi.getScienceCompactionReminder({ controller }), null);
   await acceptBatch(f, controller);
@@ -51,6 +55,23 @@ test('science stage boundaries build a reminder from saved state without locking
   assert.deepEqual((await prepareScienceRequests({ controller })).map(row => row.role), ['interpretation']);
   const saved = JSON.parse(await readFile(f.options.statePath, 'utf8'));
   assert.equal(saved.data.compaction_reminders, undefined);
+});
+
+test('4.0 waits until both Methods and Results are accepted, in either order', async t => {
+  for (const reverse of [false, true]) {
+    const f = await fixture(t, { compactionPolicy: COMPACTION_POLICY });
+    const controller = await createScienceController(f.options);
+    const reminder = () => scienceApi.getScienceCompactionReminder({ controller });
+    await acceptBatch(f, controller);
+    assert.equal(reminder(), null);
+    const seen = [];
+    await acceptBatch(f, controller, reverse, role => seen.push([role, reminder()?.boundary_id ?? null]));
+    assert.deepEqual(seen, reverse ? [['results', null], ['methods', 'methods-results-accepted']]
+      : [['methods', null], ['results', 'methods-results-accepted']]);
+    const paused = reminder();
+    assert.match(paused.compaction_prompt, /研究设计.*证据定位.*数值及单位/);
+    assert.deepEqual(reminder(), paused);
+  }
 });
 
 async function hostEvidence(root, raw) {
@@ -76,8 +97,8 @@ async function writeNative(f, role, content = { role, text: 'synthetic' }) {
   await writeFile(join(f.root, f.tasks[role].native_path), JSON.stringify(content));
 }
 
-async function fixture(t, { context = 'synthetic', compactionPolicy, promptFiles, presentationMode } = {}) {
-  const root = await mkdtemp(join(tmpdir(),'science-controller-')); t.after(() => rm(root,{recursive:true,force:true}));
+async function fixture(t, { context = 'synthetic', compactionPolicy, promptFiles, presentationMode, vaultRoot } = {}) {
+  const root = await mkdtemp(join(vaultRoot ?? tmpdir(),'science-controller-')); t.after(() => rm(root,{recursive:true,force:true}));
   const source = Buffer.from('synthetic source'); await writeFile(join(root,'paper.pdf'),source);
   const tasks = Object.fromEntries(roles.map(role=>[role,{task_id:role,task_name:role.replace('-','_'),owner_actor_id:role,role,artifact_id:role,artifact_path:'science/'+role+'.json',native_path:'native/'+role+'.json',...(role==='evidence'?{instruction_path:'instructions/evidence.txt'}:{}),revision:'1'}]));
   const downstream = Object.fromEntries(['en','zh-CN','review'].map(key=>[key,{task_id:key,task_name:'writer_'+key.replace('-','_').toLowerCase(),owner_actor_id:key,role:key==='en'?'english-writer':key==='zh-CN'?'chinese-writer':'independent-verifier',artifact_id:key,artifact_path:'writer/'+key+'.json',native_path:'native/'+key+'.json',...(key==='en'?{instruction_path:'instructions/en.txt'}:{}),revision:'1'}]));
@@ -197,6 +218,59 @@ test('a role naming the committed registry input is not emitted or dispatched be
   await recordScienceDispatchIntent({ controller, role: 'results' });
   await writeFile(join(f.root, registry), '[]');
   await recordScienceDispatchIntent({ controller, role: 'methods' });
+});
+
+test('1.3 production science requests pin the same lookup index for Methods, Results and Integration after recovery', async t => {
+  const registered = await readingFirstIndexFixture(t);
+  await registered.save(await registered.build());
+  const f = await fixture(t, { vaultRoot:registered.vaultRoot });
+  f.options.statePath = join(f.root, 'control', 'science-state.json');
+  const prepared = structuredClone(f.options.prepared);
+  const setup = prepared.runControl.reading_first_binding.configured_setup;
+  setup.revision_submission_profile = 'reading-revision-1.3';
+  setup.knowledge_registry = { policy:'current-shared-nodes-1.0', vault_root:registered.vaultRoot };
+  f.options.prepared = prepared;
+  f.options.brokerConfig.run_controls = [prepared.runControl];
+  for (const role of ['methods', 'results', 'integration']) {
+    f.tasks[role].instruction_path = 'instructions/' + role + '.txt';
+  }
+  const source = { source_id:'paper', locator:{kind:'pdf-page',page:1} };
+  const resultModules = [{ id:'main', sources:[source] }];
+  const references = [];
+  let controller = await createScienceController(f.options);
+  for (let index = 0; index < 5; index++) {
+    for (const { role, request } of await prepareScienceRequests({ controller })) {
+      if (['methods', 'results', 'integration'].includes(role)) {
+        const frozen = await readFile(request.instruction_file.path, 'utf8');
+        const payload = JSON.parse(frozen.split('\n\n').at(-2));
+        assert.equal(payload.committed_knowledge_registry, 'control/knowledge/committed.json');
+        references.push(payload.knowledge_catalog);
+        const catalog = await readReadingKnowledgeCatalog({ runRoot:f.root, runId:'run', descriptor:payload.knowledge_catalog });
+        assert.equal(catalog.run_id, 'run');
+        assert.equal(catalog.status, 'available');
+        assert.equal(catalog.rows.length, 1);
+        assert.equal(catalog.rows[0].path, registered.manifest.targets.support[0].path);
+        assert.match(catalog.rows[0].definitions_by_language.en, /sharedknowledgeneedle/);
+        assert.match(frozen, /catalogue is empty, partial or unavailable/);
+        assert.ok(!Object.hasOwn(payload.knowledge_catalog, 'rows'));
+      }
+      await recordScienceDispatchIntent({ controller, role });
+      const step = request.emittedStep;
+      await recordScienceHostObservation({ controller, role, observation:await observed(f.root,step,JSON.stringify({ agent_id:'knowledge-test-' + role })) });
+      if (role === 'evidence') await writeNative(f, role, { source_abstract:{status:'not_separate', source, reason:'Synthetic continuous report.'}, result_modules:resultModules });
+      else await writeNative(f, role);
+      await acceptScienceResult({ controller, role });
+    }
+    controller = await restoreScienceController(f.options);
+  }
+  assert.equal(references.length, 3);
+  assert.deepEqual(references, references.map(() => references[0]));
+  assert.deepEqual(readSavedReadingKnowledgeCatalogDescriptor({ runRoot:f.root, runId:'run' }), references[0]);
+  assert.equal(getScienceState(controller).accepted_results, 6);
+  assert.equal(getScienceState(controller).reserved_calls, 6);
+  const path = join(f.root, references[0].reference.path);
+  await writeFile(path, (await readFile(path, 'utf8')) + '\n');
+  assert.throws(()=>readSavedReadingKnowledgeCatalogDescriptor({ runRoot:f.root, runId:'run' }), /RF_KNOWLEDGE_CATALOG_CHANGED/);
 });
 
 test('authorized correction retains a rejected original, counts both calls, and survives restore', async t => {

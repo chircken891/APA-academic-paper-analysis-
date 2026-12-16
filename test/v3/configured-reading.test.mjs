@@ -88,7 +88,7 @@ for (const { instructionProfile, expectedVersion, handoffProfile } of [
   const prepared = prepareCurrentConfiguredReading({ ...options, authorizationId: 'synthetic' });
   const binding = prepared.runControl.reading_first_binding, setup = binding.configured_setup;
   assert.equal(setup.instruction_profile, 'configured-reading-' + expectedVersion);
-  assert.deepEqual(binding.compaction_policy, { profile: 'boundary-reminders-3.0' });
+  assert.deepEqual(binding.compaction_policy, { profile: 'boundary-reminders-4.0' });
   assert.equal(binding.handoff_profile, handoffProfile);
   assert.equal(setup.frozen_support.science_index.metadata.profile, handoffProfile);
   assert.equal(binding.presentation_profile, 'reading-editor-1.5');

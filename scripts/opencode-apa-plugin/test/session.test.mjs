@@ -1,18 +1,104 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { EventEmitter, on } from "node:events"
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { setTimeout as wait } from "node:timers/promises"
 import { createRoles } from "../roles.mjs"
 import { hostFixture } from "./host-fixture.mjs"
 import { pauseReplyAfterNotice, readingIntent, readingPaths, setupReadingPermissions } from "../session.mjs"
 
-const source = String.raw`D:\文献知识库\Clippings\含 空格.pdf`
+const source = String.raw`X:\合成测试库\Clippings\含 空格.pdf`
 const secondSource = String.raw`E:\原文\另一篇.pdf`
 const budget = "授权本篇阅读 10 次任务，总调用 14 次"
 const intent = `用 APA 阅读 "${source}"`
 const skillName = "academic-paper-analysis"
+
+async function sourceCoreFixture(t, directory) {
+  const cli = new URL("../../../scripts/v3/reading-intake-sources-cli.mjs", import.meta.url)
+  try { await access(cli) } catch (error) {
+    if (error.code === "ENOENT") {
+      t.skip("Requires the APA checkout source CLI")
+      return false
+    }
+    throw error
+  }
+  const code = path.join(directory, "scripts", "v3")
+  await mkdir(code, { recursive: true })
+  await writeFile(path.join(code, "reading-intake-sources-cli.mjs"), "await import(" + JSON.stringify(cli.href) + ")")
+  await writeFile(path.join(code, "reading-intake-cli.mjs"), "throw new Error('This fixture may only inspect sources')")
+  await mkdir(path.join(directory, "Clippings"))
+  return true
+}
+
+test("续接通知投递序号经过插件重载后仍能核验被压缩的原会话回复", async t => {
+  const host = await hostFixture(t)
+  const sessionID = "ses_continuation_durable"
+  const directory = host.context.location.directory
+  const cli = path.join(directory,"scripts","v3")
+  const runId = "run-durable"
+  const runRoot = path.join(directory,"runs",runId)
+  const events = new EventEmitter()
+  host.context.event.subscribe = async function* ({signal}) {
+    try { for await (const [message] of on(events,"handled",{signal})) yield message }
+    catch (error) { if (error.name !== "AbortError") throw error }
+  }
+  await host.restart()
+  host.addSession(sessionID)
+  await host.prompt(sessionID,"msg_read",{text:`用 APA 阅读 "${path.join(directory,"Clippings","paper.pdf")}"`})
+  const [storageKey] = host.storage.keys()
+  host.storage.set(storageKey,{...host.storage.get(storageKey),state:"restricted",activationConfirmed:true,
+    activationSequence:1,runId,runRoot})
+  await mkdir(cli,{recursive:true})
+  await mkdir(runRoot,{recursive:true})
+  await mkdir(path.join(directory,"config"),{recursive:true})
+  await writeFile(path.join(directory,"config","apa.local.json"),"{}")
+  const report = {status:"completed_with_limits",can_continue:true,checkpoint_fingerprint:"sha256:"+"a".repeat(64),
+    issue_ids:["issue-1"],remaining_task_keys:["review"],required_additional_calls:0,includes_local_review:true,
+    max_additional_review_rounds:1}
+  const ledger = path.join(cli,"approvals.jsonl")
+  await writeFile(path.join(cli,"reading-session-cli.mjs"),`
+    import { appendFile } from 'node:fs/promises';
+    import { readFileSync } from 'node:fs';
+    if (process.argv[2] === 'inspect-continuation') console.log(JSON.stringify(${JSON.stringify(report)}));
+    else {
+      const {authorization} = JSON.parse(readFileSync(0,'utf8'));
+      await appendFile(${JSON.stringify(ledger)},JSON.stringify(authorization)+'\\n');
+      console.log(JSON.stringify({status:'authorized',authorization_id:authorization.authorization_id}));
+    }`)
+  const current = () => host.storage.get(storageKey)
+  const record = (type, seq, data) => events.emit("handled",{type,durable:{aggregateID:sessionID,seq},data:{sessionID,...data}})
+  const until = async matches => {
+    for (let i=0;i<100;i++) {
+      if (matches(current())) return
+      await wait(5)
+    }
+    assert.fail("Durable host event was not recorded in the fixture binding")
+  }
+  const step = (operation,id) => host.toolDefinitions.get("apa_step").execute({operation},{sessionID,id})
+  host.histories.set(sessionID,[{type:"user",id:"msg_read",text:"Activate fixture"}])
+  const first = await step("inspect-continuation","tool-proposal")
+  const proposal = JSON.parse(first.content)
+  assert.equal(first.metadata.apaContinuationNotice.reference,proposal.proposal)
+  record("session.inbox.enqueued",4,{inboxID:"old",item:{type:"user",payload:{text:proposal.approval_reply}}})
+  record("session.inbox.delivered",5,{inboxID:"old"})
+  record("session.tool.success",6,{id:"tool-proposal",assistantMessageID:"notice-message",executed:true,metadata:first.metadata})
+  await until(binding => binding.continuationProposal.boundary.notice_sequence === 6)
+  host.histories.set(sessionID,[{id:"summary",type:"synthetic",text:proposal.approval_reply}])
+  await assert.rejects(step("authorize-continuation","too-old"),/CONTINUATION_APPROVAL_REQUIRED/)
+  record("session.inbox.enqueued",7,{inboxID:"approval",item:{type:"user",payload:{text:proposal.approval_reply}}})
+  record("session.inbox.delivered",8,{inboxID:"approval"})
+  await until(binding => binding.admissions?.some(row => row.delivered && row.messageID === "approval"))
+  await host.restart()
+  assert.equal(JSON.parse((await step("inspect-continuation","reread")).content).proposal,proposal.proposal)
+  assert.equal(current().continuationProposal.boundary.notice_sequence,6)
+  const result = JSON.parse((await step("authorize-continuation","authorize")).content)
+  assert.equal(result.status,"authorized")
+  assert.deepEqual(JSON.parse((await step("authorize-continuation","again")).content),result)
+  assert.equal((await readFile(ledger,"utf8")).trim().split("\n").length,1)
+})
 
 test("单篇批准属于原主会话的真实用户消息", async (t) => {
   const host = await hostFixture(t)
@@ -54,8 +140,14 @@ test("带标签的多篇输入保留先行附件、DOCX 和跨篇共享归属", 
 
 test("未分组的原始路径须先看首页，跨重载后仅接受与首页一致的归属", async t => {
   const h = await hostFixture(t)
+  const root = await realpath(h.context.location.directory)
+  if (!await sourceCoreFixture(t, root)) return
   const id = "ses_inspect_sources"
-  const text = `用 APA 阅读 "${source}" "${secondSource}"`
+  const attachment = path.join(root, "Clippings", "one.pdf")
+  const primary = path.join(root, "Clippings", "two.pdf")
+  await writeFile(attachment, "fixture supplement")
+  await writeFile(primary, "fixture primary")
+  const text = `用 APA 阅读 "${attachment}" "${primary}"`
   h.addSession(id)
   await h.prompt(id, "first", {text})
   h.histories.set(id, [{type: "user", id: "first", text}])
@@ -67,17 +159,48 @@ test("未分组的原始路径须先看首页，跨重载后仅接受与首页�
   const current = h.storage.get(key)
   assert.equal(current.batchId, undefined)
   const identity = "Research on urban air quality"
+  const hash = async file => "sha256:" + createHash("sha256").update(await readFile(file)).digest("hex")
   h.storage.set(key, {...current, sourcePreviews: {
-    1: {path: source, header: "Supplementary Information " + identity, sha256: "a"},
-    2: {path: secondSource, header: "Article " + identity, sha256: "b"},
+    1: {path: attachment, header: "Supplementary Information " + identity, sha256: await hash(attachment)},
+    2: {path: primary, header: "Article " + identity, sha256: await hash(primary)},
   }})
   await h.restart()
   const groups = source_groups => step({operation: "group-sources", source_groups})
   assert.equal((await groups([{main: 1, supplements: [2], identity}])).status, "await-source-grouping")
   assert.equal((await groups([{main: 2, supplements: [1], identity}])).next_operation, "prepare")
   assert.equal((await status()).paper_count, 1)
-  assert.deepEqual(h.storage.get(key).sourcePaths, [secondSource, source])
+  assert.deepEqual(h.storage.get(key).sourcePaths, [primary, attachment])
   assert.equal(h.storage.get(key).sourcePreviews, undefined)
+})
+
+test("已送达的目录从空来源状态恢复，保留原激活消息", async t => {
+  const h = await hostFixture(t)
+  const root = await realpath(h.context.location.directory)
+  if (!await sourceCoreFixture(t, root)) return
+  const folder = path.join(root, "Clippings", "多份 文件")
+  await mkdir(folder)
+  await writeFile(path.join(folder, "first.PDF"), "one fixture source")
+  await writeFile(path.join(folder, "second.pdf"), "another fixture source")
+  await writeFile(path.join(folder, "notes.txt"), "other file")
+  const text = '用 APA 阅读 "Clippings/多份 文件"'
+  assert.deepEqual(readingIntent({text}).sourceInputs, ["Clippings/多份 文件"])
+  const sessionID = "ses_empty_path"
+  h.addSession(sessionID)
+  const event = await h.prompt(sessionID, "delivered-input", { text })
+  assert.equal(event.metadata.apaReadingPermissions.activationMessageID, "delivered-input")
+  h.histories.set(sessionID, [{id: "delivered-input", type: "user", text}])
+  const statusTool = h.toolDefinitions.get("apa_status")
+  const stepTool = h.toolDefinitions.get("apa_step")
+  await statusTool.execute({}, {sessionID})
+  const [key] = h.storage.keys()
+  h.storage.set(key, {...h.storage.get(key), sourcePaths: [], sourceInputs: undefined, runId: "old-empty",
+    preparationStatus: { status: "path-required" }})
+  const result = JSON.parse((await stepTool.execute({operation: "prepare"}, {sessionID})).content)
+  assert.equal(result.status, "inspect-sources", JSON.stringify(result))
+  const restored = h.storage.get(key)
+  assert.equal(restored.activationMessageID, "delivered-input")
+  assert.equal(restored.runId, undefined)
+  assert.equal(restored.sourceDiscovery.source_count, 2)
 })
 
 test("已送达的多组澄清保留原批次并登记新归属", async t => {
@@ -241,6 +364,23 @@ test("状态区分只读预检、实际阻塞和仍待核对的角色回执", as
     roleDispatches: [{ ...roleDispatch, received: true, rejected: true }] })).host_reconciliation, undefined)
   const runtimeBlocker = { action: "provide-input", kind: "runtime-evidence", code: "READING_PREFLIGHT_REQUIRED" }
   assert.deepEqual((await status({ lastAction: runtimeBlocker })).blocker, runtimeBlocker)
+})
+
+test("普通会话从状态工具取得插件实例证据", async t => {
+  const h = await hostFixture(t)
+  const sessionID = "ses_package_evidence"
+  h.addSession(sessionID)
+  const status = h.toolDefinitions.get("apa_status")
+  const original = JSON.parse((await status.execute({}, {sessionID})).content)
+  assert.equal(original.status,"ordinary")
+  const first = await status.execute({plugin_evidence:true}, {sessionID})
+  const second = JSON.parse((await status.execute({plugin_evidence:true}, {sessionID})).content)
+  const evidence = JSON.parse(first.content)
+  assert.ok(Buffer.byteLength(first.content)<=8192)
+  assert.equal(evidence.instance_id,second.instance_id)
+  assert.equal(evidence.release.revision_profile,"reading-revision-1.4")
+  assert.equal(evidence.modules.find(row=>row.path==="index.ts").loaded_bytes,"unknown")
+  assert.equal(h.storage.size,0)
 })
 
 test("已绑定的角色可查阅指定路径并完整翻阅宿主会截断的长行", async (t) => {

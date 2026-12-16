@@ -26,7 +26,7 @@ async function run() {
     const input = await readJson(manifestPath);
     if (input?.schema_version !== 'reading-batch-request-1.0' || !Array.isArray(input.papers)) fail('READING_BATCH_MANIFEST_INVALID');
     if (batchId !== undefined && input.batchId !== undefined && batchId !== input.batchId) fail('READING_BATCH_ID_CONFLICT');
-    return prepareReadingBatch({ vaultRoot, batchId: batchId ?? input.batchId, defaults: input.defaults, papers: input.papers });
+    return prepareReadingBatch({ vaultRoot, batchId: batchId ?? input.batchId, defaults: input.defaults, papers: input.papers, origin: input.origin });
   }
   return prepareReadingBatch({ vaultRoot, batchId, defaults: await readJson(optionsPath), pdfPaths });
 }

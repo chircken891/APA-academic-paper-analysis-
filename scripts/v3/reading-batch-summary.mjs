@@ -59,6 +59,7 @@ export function assertBatchRunOptions(marker, options, { manifest, configuration
   const received = { authorizationId: options.authorizationId, maxCalls: options.maxCalls,
     maxTotalCalls: options.maxTotalCalls, includeRepairs: options.includeRepairs === true,
     sessionContext: { model: session?.model, ...(effort === undefined ? {} : { reasoning_effort: effort }) },
+    ...(options.externalApiAuthorization === undefined || !marker.intake_profile ? {} : { externalApiAuthorization: options.externalApiAuthorization }),
     ...(options.hostApiAuthorization === undefined ? {} : { hostApiAuthorization: options.hostApiAuthorization }),
     ...(options.enrichmentPolicy === undefined ? {} : { enrichmentPolicy: options.enrichmentPolicy }) };
   // Existing batch records without this field were created under 2.2.
@@ -66,7 +67,7 @@ export function assertBatchRunOptions(marker, options, { manifest, configuration
   const { instructionProfile = frozenProfile } = options;
   if (marker.vault_root !== options.repoRoot || marker.snapshot_fingerprint !== manifest?.fingerprint
     || marker.configuration_fingerprint !== configurationFingerprint || instructionProfile !== frozenProfile
-    || sourceLanguage !== undefined && sourceLanguage !== options.sourceLanguage
+    || !marker.intake_profile && sourceLanguage !== undefined && sourceLanguage !== options.sourceLanguage
     || !isDeepStrictEqual(received, frozenOptions)
     || !isDeepStrictEqual(sourceIdentity(options.scientificInput?.sources), sourceIdentity(marker.sources))
     || marker.paper_id && marker.paper_id !== options.scientificInput?.identity?.paper_id) fail('READING_BATCH_RUN_OPTIONS_CHANGED');

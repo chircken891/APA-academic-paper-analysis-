@@ -3,7 +3,8 @@ import { readFileSync, lstatSync, realpathSync } from 'node:fs';
 import { resolve, join, posix } from 'node:path';
 import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
 import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
-import { readRegisteredCommit, assertRegisteredCommit, assertActiveGeneration, phase22GenerationPaths, inventoryStamp } from './phase22-active-version.mjs';
+import { readRegisteredCommit, assertRegisteredCommit, assertActiveGeneration, phase22GenerationPaths, inventoryStamp,
+  maintenanceReviewStamp, assertMaintenanceReviewCurrent } from './phase22-active-version.mjs';
 import { inspectManagedNote } from './phase22-managed-markdown.mjs';
 import { assertReadingFirstPublicationManifest, parseRegisteredResearchMap, registeredResearchMapPaths, verifyReadingFirstPresentation } from './reading-first-index.mjs';
 import { buildBilingualIndex } from './phase22-search.mjs';
@@ -43,7 +44,6 @@ function toolHashes() {
     '../../Schema/phase22/review-manifest.schema.json', '../../Schema/phase22/reading-first-publication.schema.json']
     .map(path => [path, sha(readFileSync(new URL(path, import.meta.url)))]));
 }
-function stamp(review) { return hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes }); }
 
 // Only link destinations and the explicit alternate-language property change.
 // Labels, paragraphs, scientific values, anchors and personal prose stay byte-for-byte.
@@ -425,7 +425,7 @@ export async function buildNoteRelocationReview({ vaultRoot, runId, generation, 
     review_bundle_hash: hash({ reviewManifest, outputs: inventoryStamp(output), read_dependencies: readDependencies }),
     output_inventory_hash: hash({ generation, previous_generation: base.generation_id, output: inventoryStamp(output), read_dependencies: readDependencies }) };
   const result = freeze({ ok: true, status: reviewManifest.status, reviewManifest, outputInventory: output, hashes, diagnostics: [] });
-  records.set(result, { stamp: stamp(result), tools: toolBindings, currentContent: true });
+  records.set(result, { stamp: maintenanceReviewStamp(result), tools: toolBindings, currentContent: true });
   return result;
 }
 
@@ -434,9 +434,5 @@ export function usesCurrentNoteRelocation(review) {
 }
 
 export function assertNoteRelocationReviewCurrent(review) {
-  const record = records.get(review);
-  if (!record) fail('P22_REVIEW_NOT_OWNED');
-  if (stamp(review) !== record.stamp) fail('P22_REVIEW_OUTPUT_INVALIDATED');
-  if (hash(record.tools) !== hash(toolHashes())) fail('P22_REVIEW_TOOL_INVALIDATED');
-  return review;
+  return assertMaintenanceReviewCurrent(review, records.get(review), toolHashes);
 }

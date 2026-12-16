@@ -3,7 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { dirname, join, resolve } from 'node:path';
-import { authorizeRolePath, deriveRoleScope, normalizedPath, plainFile, roleError, samePath, translationRepairDetails, within } from './roles-materials.mjs';
+import { supportsEvidenceRevision, supportsStrictRevision } from './revision-contracts.mjs';
+import { authorizeRolePath, deriveRoleScope, normalizedPath, plainFile, roleError, samePath, stagedRoleRevision, translationRepairDetails, within } from './roles-materials.mjs';
 import { assertCheckedRoleOutput, checkNativeRevision, checkTranslationLocks, externalResource, nativeResource, parseRoleOutput, roleInstructions, runRoleTool, textResult } from './roles-tools.mjs';
 
 const nativeTool = 'subagent';
@@ -11,14 +12,47 @@ const roleTool = 'apa_reading_role';
 const nativeHeader = 'You are a subagent spawned by another session.\n';
 const mainOperations = new Set(['collect', 'resume-role']);
 const translationRepairs = new Set(['restore-translation-link', 'restore-translation-enrichment']);
-const childOperations = new Set(['describe-assignment', 'result-module-status', 'submit-result-module', 'assemble-results', 'read-assignment', 'write-output', 'submit-output', 'check-output', 'read-diagnostic', 'read-page', 'render-regions', 'sync-visual-handoff', 'translation-checkpoint', ...translationRepairs]);
+const knowledgeOperations = ['search-knowledge','read-knowledge','compare-knowledge'];
+const childOperations = new Set(['describe-assignment', 'result-module-status', 'submit-result-module', 'assemble-results', 'read-assignment', 'write-output', 'submit-output', 'check-output', 'read-diagnostic', 'read-page', 'render-regions', 'sync-visual-handoff', 'translation-checkpoint', 'inspect-repair-scope', 'amend-repair-scope', ...translationRepairs, ...knowledgeOperations]);
 const digest = value => createHash('sha256').update(value).digest('hex');
 const canonical = value => JSON.stringify(value,(_key,item)=>item && typeof item==='object' && !Array.isArray(item)
   ? Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])) : item);
 export const roleOperations = [...mainOperations, ...childOperations];
 const calls = binding => binding?.roleDispatches ?? [];
+const canAmendRoleScope = scope => supportsEvidenceRevision(scope.revisionProfile) &&
+  Boolean(scope.writerRevision || scope.role === 'reading-editor' && scope.structuredRevision);
 const callKey = ({ sessionID, messageID, id }) => JSON.stringify([sessionID, messageID, id]);
 const handlePattern = /^ses_[a-z0-9]+$/i;
+
+function retryTarget(operation, args, details, base) {
+  if (['read-assignment','read-page','read-knowledge','search-knowledge','compare-knowledge','describe-assignment'].includes(operation)) return null;
+  const actual = details.field ?? details.fields?.[0];
+  const field = typeof actual === 'string' ? actual
+    .replace(/\[\d+\]|\.\d+(?=\.|$)/gu,'.[]')
+    .replace(/^enrichment_consumption(?:\.\[\])?(?:\[([^\]]+)\])?/u, (_value, id)=>'enrichment_consumption'+(id ? '['+id+']' : '')) : '';
+  const path = typeof args.path === 'string' ? args.path.replaceAll('\\','/') : undefined;
+  const target = details.gap_id ?? details.requirement_id ?? details.visual_id ?? details.id ?? args.fragment?.id
+    ?? args.section_updates?.[0]?.section_id ?? details.allowed_ids?.[0] ?? (process.platform === 'win32' ? path?.toLowerCase() : path);
+  const category = /(?:STALE|_CHANGED)$/u.test(details.code) ? 'version'
+    : /(?:MISSING|NOT_GENERATED|UNAVAILABLE)/u.test(details.code) ? 'missing_material'
+      : /(?:REQUIRED|DENIED|OUT_OF_SCOPE)$/u.test(details.code) ? 'scope_or_requirement' : 'role_correction';
+  return {key:digest(canonical([operation,base,details.code,field,target,details.panel,args.source,args.page])),category};
+}
+
+const indexedReadKey = args => JSON.stringify(args.material_id !== undefined ? ['material',args.material_id] :
+  [args.review_receipt_fingerprint,args.issue_id,args.target_id]);
+
+function nextReadProgress(previous, args, body) {
+  if (!body?.content_fingerprint) return null;
+  const key = indexedReadKey(args);
+  const start = body.start === 1 && body.column === 1;
+  const matching = previous?.readProgress?.[key];
+  const sameVersion = matching?.content_fingerprint === body.content_fingerprint;
+  const follows = sameVersion && matching?.next === body.start && matching?.next_column === body.column;
+  if (!start && !follows || matching?.read_state === 'complete' && sameVersion) return null;
+  return {key,value:{content_fingerprint:body.content_fingerprint,next:body.next,next_column:body.next_column,
+    read_state:body.next === null ? 'complete' : 'partial'}};
+}
 
 function matchesAction(action, event) {
   if (action?.action !== 'dispatch' || action.host_action !== nativeTool || event.tool !== nativeTool || event.codemode || !event.input) return false;
@@ -163,22 +197,30 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
     return sameChild(updated) ? updated.scope : null;
   }
 
-  async function activeChild(binding, agent) {
+  async function activeChild(binding, agent, { refreshScope = false } = {}) {
     if (binding?.kind !== 'child' || !binding.scope || binding.agent !== agent) return null;
     const link = await linkedRole(binding);
     if (!link) return null;
-    const scope = link.record.scope ?? binding.scope;
+    const stored = link.record.scope ?? binding.scope;
+    if (refreshScope && canAmendRoleScope(stored)) {
+      return recoverChildScope(binding,link);
+    }
+    const refreshed = stored.role === 'independent-verifier' && !stored.reviewPermissionsVerified
+      ? (await loadBinding(binding.sessionID))?.scope : undefined;
+    const scope = refreshed?.reviewPermissionsVerified ? refreshed : stored;
     if (scope.referenceDocuments && (!scope.resultRoot || scope.resultManifest)
+      && (scope.role !== 'independent-verifier' || scope.reviewPermissionsVerified)
       && (scope.role !== 'integration' || Object.hasOwn(scope, 'integrationManifest'))
       && (scope.role !== 'translation' || link.record.scope && Object.hasOwn(scope, 'translationFinalization'))) return scope;
     // Concurrent tool calls share one attempt to rederive the full scope from the original tracked action.
     let recovery = scopeRecoveries.get(binding.sessionID);
     if (recovery?.actionID !== binding.actionID) {
-      recovery = { actionID: binding.actionID, result: recoverChildScope(binding, link).catch(() => ({
-        ...scope, scopeRecovery: 'original_only',
-        ...(scope.role === 'translation' && link.record.action.kind === 'continuation'
-          ? { translationFinalization: true, translationLinkRepair: undefined, translationEnrichmentRepair: undefined } : {}),
-      })) };
+      recovery = { actionID: binding.actionID, result: recoverChildScope(binding, link).catch(error => {
+        if (scope.role === 'independent-verifier') throw error;
+        return {...scope, scopeRecovery: 'original_only',
+          ...(scope.role === 'translation' && link.record.action.kind === 'continuation'
+            ? { translationFinalization: true, translationLinkRepair: undefined, translationEnrichmentRepair: undefined } : {})};
+      }) };
       scopeRecoveries.set(binding.sessionID, recovery);
     }
     const recovered = await recovery.result;
@@ -194,7 +236,7 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
     if (!scope) return false;
     if (event.tool) {
       if (event.codemode || !['read', 'write'].includes(event.tool)) return false;
-      if (event.tool === 'write' && scope.translationFinalization) return false;
+      if (event.tool === 'write' && (scope.translationFinalization || scope.structuredRevision)) return false;
       return authorizeRolePath(root, scope, event.input?.path, { write: event.tool === 'write' });
     }
     if (event.source?.type !== 'tool' || event.resources?.length !== 1) return false;
@@ -234,7 +276,7 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
         }
         if (scope?.role === 'results' && scope.task.source_root && samePath(path, scope.nativePath)) parseRoleOutput(event.input.content, scope);
         if (scope?.resultModules && samePath(path,scope.nativePath)) await checkpointResultWrite(scope,event.input.content);
-        if (scope?.revisionInstruction && samePath(path,scope.nativePath)) await checkNativeRevision(scope,root,event.input.content);
+        if (scope?.revisionInstruction && samePath(path,scope.draftPath ?? scope.nativePath)) await checkNativeRevision(scope,root,event.input.content);
         if (scope?.role === 'translation' && samePath(path,scope.nativePath)) await checkTranslationLocks(scope,event.input.content);
       }
       fileCalls.set(callKey(event), { action: event.tool === 'write' ? 'edit' : 'read', path });
@@ -343,6 +385,12 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
         if (child?.parentID !== parent.sessionID || child.fork || child.agent !== record.input.agent) { states.push({ action_id, status: 'reconcile', code: 'APA_ROLE_HANDLE_MISMATCH' }); continue; }
         if (!settled(child, record)) { states.push({ action_id, status: 'running' }); continue; }
         if (!child.outcome || !record.scope.editorRepair && (child.outcome !== 'succeeded' || !await plainFile(record.scope.nativePath))) {
+          const progress = supportsStrictRevision(record.scope.revisionProfile) &&
+            (await loadBinding(record.childID))?.roleToolProgress;
+          if (progress?.action_id === (record.action.original_action_id ?? action_id) && progress?.blocked) {
+            states.push({action_id,...progress.blocked,host_outcome:child.outcome});
+            continue;
+          }
           states.push({ action_id, status: 'incomplete', outcome: child.outcome,
             ...(record.scope.reviewScope && child.outcome ? { next_operation: 'next',
               message: '调用 apa_step 的 next 查看控制器补注入口和缺失范围。' } : {}) });
@@ -354,7 +402,13 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
           continue;
         }
         if (record.scope.draftPath) {
-          try { await assertCheckedRoleOutput(record.scope,await readFile(record.scope.nativePath)); }
+          try {
+            const active = await loadBinding(record.childID);
+            const scope = canAmendRoleScope(record.scope)
+              ? await activeChild(active,child.agent,{refreshScope:true}) : record.scope;
+            if (!scope) throw roleError('APA_ROLE_HANDLE_MISMATCH');
+            await assertCheckedRoleOutput(scope,await readFile(record.scope.nativePath));
+          }
           catch (error) { states.push({action_id,status:'rejected',code:error.code ?? error.message}); continue; }
         } else if (record.scope.revisionInstruction && record.scope.role !== 'translation' && await plainFile(record.scope.nativePath)) {
           try { await checkNativeRevision(record.scope,root,await readFile(record.scope.nativePath,'utf8'),{collect:true}); }
@@ -466,15 +520,21 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
       const result = operation === 'collect' ? await collect(binding, args.action_id) : await resumeRole(binding, args.action_id, args.feedback);
       return textResult(await (bridge.boundResponse?.(binding, result) ?? result));
     }
-    return (translationRepairs.has(operation) || ['submit-output','write-output','check-output','translation-checkpoint',
-      'submit-result-module','assemble-results','read-assignment','read-page','render-regions'].includes(operation))
+    return (translationRepairs.has(operation) || ['submit-output','write-output','check-output','translation-checkpoint','amend-repair-scope',
+      'submit-result-module','assemble-results','read-assignment','read-page','render-regions',...knowledgeOperations].includes(operation))
       ? ordered(binding?.sessionID, () => operateChild(binding, operation, args, context))
       : operateChild(binding, operation, args, context);
   }
 
   async function operateChild(binding, operation, args, context) {
-    const scope = childOperations.has(operation) && await activeChild(binding, context?.agent);
+    const scope = childOperations.has(operation) && await activeChild(binding, context?.agent, {refreshScope:true});
     if (!scope || !context.id || !context.messageID) throw roleError('APA_ROLE_OPERATION_DENIED');
+    if (operation === 'inspect-repair-scope' || operation === 'amend-repair-scope') {
+      const link = await linkedRole(binding);
+      if (!link || !canAmendRoleScope(scope) ||
+          operation === 'amend-repair-scope' && args.amendment?.action_id !== scope.actionID) throw roleError('APA_ROLE_OPERATION_DENIED');
+      return textResult(await bridge.repairScope(link.parent,operation,{...args,action_id:scope.actionID}));
+    }
     const lease = callKey(context);
     const assertFile = async (action, path) => {
       fileCalls.set(lease, { action, path });
@@ -483,8 +543,9 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
       await ctx.permission.assert({ ...invocation, action, resources: [nativeResource(root, path)] });
     };
     try {
-      const invoke = () => runRoleTool(scope,operation,{...args,runId:binding.runId,directory:root},assertFile);
-      if (scope.revisionProfile !== 'reading-revision-1.2') return invoke();
+      const invoke = progress => runRoleTool({...scope,readProgress:progress?.readProgress},
+        operation,{...args,runId:binding.runId,directory:root},assertFile);
+      if (!stagedRoleRevision(scope.revisionProfile)) return invoke();
       return await recoverableRoleTool(scope,binding,operation,args,lease,invoke);
     }
     finally { fileCalls.delete(lease); }
@@ -494,6 +555,7 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
     const current = await loadBinding(binding.sessionID);
     const previous = current.roleToolProgress?.action_id === scope.actionID ? current.roleToolProgress : null;
     const failures = previous?.failures ?? {};
+    const currentRevision = supportsStrictRevision(scope.revisionProfile);
     if (operation === 'read-diagnostic') {
       const rows = Object.values(failures).find(row => row.diagnostic_id === args.diagnostic_id)?.diagnostics;
       const start = args.offset ?? 1;
@@ -505,12 +567,17 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
       ? digest(await readFile(scope.draftPath)) : null;
     const key = digest(canonical([operation,args,draft,previous?.moduleRevision]));
     const saved = failures[key];
-    if (saved?.calls.includes(lease)) return textResult(saved.reply);
-    if (saved?.calls.length >= 2) return textResult({...saved.reply,status:'blocked',code:'APA_ROLE_NO_PROGRESS',
+    if (currentRevision && previous?.requestReplies?.[lease]) return textResult(previous.requestReplies[lease]);
+    if (currentRevision && operation === 'submit-output' && saved?.reply.status === 'blocked'
+      && ['APA_ROLE_REVISION_FIELD_INVALID','APA_ROLE_WRITER_UPDATES_INVALID','READING_FIRST_REPAIR_SCOPE_EXCEEDED'].includes(saved.reply.rejection_code)) {
+      return textResult(saved.reply);
+    }
+    if (!currentRevision && saved?.calls.includes(lease)) return textResult(saved.reply);
+    if (!currentRevision && saved?.calls.length >= 2) return textResult({...saved.reply,status:'blocked',code:'APA_ROLE_NO_PROGRESS',
       rejection_code:saved.reply.code,attempts:saved.calls.length,message:'相同输入与版本已失败两次。按回执修改指定字段后再试。'});
     let result, body;
     try {
-      result = await invoke();
+      result = await invoke(previous);
       if (typeof result.content === 'string') {
         try { body = JSON.parse(result.content); } catch {}
       }
@@ -521,20 +588,42 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
     if (body?.status === 'rejected') {
       const {diagnostics,...details} = body;
       const diagnosticID = Array.isArray(diagnostics) ? 'sha256:' + digest(JSON.stringify(diagnostics)) : undefined;
-      const reply = {operation,...details,...(diagnosticID ? {diagnostic_id:diagnosticID,diagnostics:diagnostics.slice(0,7),
+      let reply = {operation,...details,...(diagnosticID ? {diagnostic_id:diagnosticID,diagnostics:diagnostics.slice(0,7),
         ...(diagnostics.length>7 ? {next_operation:'read-diagnostic',next:8} : {})} : {})};
+      const target = currentRevision ? retryTarget(operation,args,details,[draft,previous?.moduleRevision]) : null;
+      const last = previous?.lastFailure;
+      const attempts = target && last?.key === target.key ? last.attempts + 1 : 1;
+      if (target && attempts >= 2) reply = {...reply,status:'blocked',code:'APA_ROLE_NO_PROGRESS',rejection_code:reply.code,
+        attempts,category:target.category,next_operation:reply.next_operation ?? 'describe-assignment',
+        message:'该目标连续两次未通过校验。请核对问题字段和允许值。补齐材料或修正草稿后可在同一任务提交。'};
+      const readState = currentRevision && operation === 'read-assignment' && details.content_fingerprint && (args.target_id || args.material_id) &&
+        ({APA_ROLE_REVIEW_READ_TARGET_CHANGED:'changed',APA_ROLE_REVIEW_READ_TARGET_MISSING:'unavailable'}[details.code]);
       const row = {calls:[...(saved?.reply.code===reply.code ? saved.calls : []),lease],reply,diagnostic_id:diagnosticID,diagnostics};
       await updateBinding(binding.sessionID,value=>({...value,roleToolProgress:{...previous,action_id:scope.actionID,
+        ...(readState ? {readProgress:{...previous?.readProgress,[indexedReadKey(args)]:{
+          read_state:readState,content_fingerprint:details.content_fingerprint,
+        }}} : {}),
+        ...(currentRevision ? {requestReplies:Object.fromEntries([...Object.entries(previous?.requestReplies ?? {}),[lease,reply]].slice(-24)),
+          ...(target ? {lastFailure:{key:target.key,attempts},blocked:attempts >= 2 ? reply : null} : {})} : {}),
         failures:Object.fromEntries([...Object.entries(failures).filter(([id])=>id!==key),[key,row]].slice(-24))}}));
       return textResult(reply);
     }
-    const auditRead = operation === 'read-assignment' && (args.target_id || args.section_id)
-      ? {operation,issue_id:args.issue_id,target_id:args.target_id,section_id:args.section_id,reason:args.reason,
+    const auditRead = operation === 'read-assignment' && (args.target_id || args.section_id || args.material_id)
+      ? {operation,issue_id:args.issue_id,target_id:args.target_id,section_id:args.section_id,material_id:args.material_id,
+        reason:args.reason,content_fingerprint:body?.content_fingerprint,
         offset:body?.start,column:body?.column,next:body?.next,next_column:body?.next_column,bytes:Buffer.byteLength(body?.text ?? '')}
       : operation === 'read-page' ? {operation,source:args.source,page:args.page,bbox:args.bbox,
         bytes:Buffer.byteLength(result.content[0].text)+Math.floor(result.content[1].uri.split(',')[1].length*3/4)} : null;
-    if (auditRead || Number.isSafeInteger(body?.revision) || body?.normalization) {
+    // Recovery can advance the ledger without changing the draft bytes.
+    const recovered = operation === 'submit-output' && body?.status === 'saved' && body.completion_fingerprint;
+    const progress = currentRevision && (body?.status === 'ready-for-collection' || body?.result_fingerprint && body.result_fingerprint !== body.base_fingerprint
+      || Number.isSafeInteger(body?.revision) && body.revision !== previous?.moduleRevision);
+    const readProgress = currentRevision && nextReadProgress(previous,args,body);
+    if (auditRead || Number.isSafeInteger(body?.revision) || body?.normalization || recovered || progress || readProgress) {
       await updateBinding(binding.sessionID,value=>({...value,roleToolProgress:{...previous,action_id:scope.actionID,
+        ...(progress ? {lastFailure:null,blocked:null} : {}),
+        ...(readProgress ? {readProgress:{...previous?.readProgress,[readProgress.key]:readProgress.value}} : {}),
+        ...(recovered ? {failures:Object.fromEntries(Object.entries(failures).filter(([,row])=>row.reply.code !== 'APA_ROLE_NATIVE_DRAFT_CHANGED'))} : {}),
         ...(Number.isSafeInteger(body?.revision) ? {moduleRevision:body.revision} : {}),
         ...(body?.normalization ? {normalizations:[...(previous?.normalizations ?? []).filter(row=>row.call!==lease),
           {call:lease,operation,...body.normalization}].slice(-48)} : {}),
@@ -545,7 +634,7 @@ export function createRoles({ directory, ctx, bridge, loadBinding, updateBinding
 
   async function rejectToolInput(binding,args,context,diagnostic) {
     const scope = await activeChild(binding,context.agent);
-    if (scope?.revisionProfile !== 'reading-revision-1.2' || !context.id || !context.messageID) return textResult(diagnostic);
+    if (!stagedRoleRevision(scope?.revisionProfile) || !context.id || !context.messageID) return textResult(diagnostic);
     return ordered(binding.sessionID,()=>recoverableRoleTool(scope,binding,diagnostic.operation,args,callKey(context),
       ()=>textResult(diagnostic)));
   }

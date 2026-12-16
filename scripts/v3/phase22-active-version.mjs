@@ -28,6 +28,17 @@ export function inventoryStamp(rows) {
   return rows.map(({ bytes, ...row }) => ({ ...row, observed_sha256: sha(bytes) }));
 }
 
+export function maintenanceReviewStamp(review) {
+  return hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes });
+}
+
+export function assertMaintenanceReviewCurrent(review, record, toolHashes) {
+  if (!record) fail('P22_REVIEW_NOT_OWNED');
+  if (maintenanceReviewStamp(review) !== record.stamp) fail('P22_REVIEW_OUTPUT_INVALIDATED');
+  if (hash(record.tools) !== hash(toolHashes())) fail('P22_REVIEW_TOOL_INVALIDATED');
+  return review;
+}
+
 // Frozen Plan04 byte contract; no import of the parallel, unfinished merger.
 export const INDEX_MACHINE_FIELDS = machineFieldsForProfile('phase22-managed-note-1.0');
 export function assertActiveIndexContract(value, kind) {

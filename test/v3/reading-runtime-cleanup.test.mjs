@@ -593,11 +593,12 @@ test('single session preparation finishes while cleanup is reading historical by
   });
   syncBuiltinESMExports();
   const cleanup = closeReadingRuntimeRun({ ...first, terminal }).finally(() => { finished = true; });
-  const cli = new URL('../../scripts/v3/reading-session-cli.mjs', import.meta.url).href;
-  const child = `import {prepareReadingSessionExecution} from ${JSON.stringify(cli)};
-    const { manifest } = await prepareReadingSessionExecution({ repoRoot: process.argv[1], runId: 'incoming-run', authorizationId: 'synthetic',
-      scientificInput: {}, sessionContext: { model: 'fixture', effort: 'high' }, maxTotalCalls: 14 });
-    process.stdout.write(manifest.snapshot_hash);`;
+  const pdf = await put('Clippings/incoming.pdf', 'incoming paper');
+  const cli = new URL('../../scripts/v3/reading-batch.mjs', import.meta.url).href;
+  const child = `import {prepareSingleReading} from ${JSON.stringify(cli)};
+    const row = await prepareSingleReading({ vaultRoot: process.argv[1], paper: { pdf: ${JSON.stringify(pdf)}, runId: 'incoming-run',
+      authorizationId: 'synthetic', sessionContext: { model: 'fixture', effort: 'high' }, maxTotalCalls: 14 } });
+    process.stdout.write(row.snapshot_hash);`;
   try {
     await Promise.race([entered.promise, cleanup.then(() => assert.fail('cleanup never opened the historical bytes'))]);
     const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '--eval', child, first.repoRoot], { timeout: 45000 });

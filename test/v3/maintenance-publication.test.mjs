@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { applyReadingFirstFixture, readingFirstPublicationAuthority, readingFirstPublicationFixture } from './helpers/reading-first-publication-fixtures.mjs';
 import { readCommittedGeneration, readRegisteredCommit } from '../../scripts/v3/phase22-active-version.mjs';
 import { applyBilingualPublication, dryRunBilingualPublication, registerBilingualPublication } from '../../scripts/v3/phase22-publication.mjs';
@@ -32,8 +34,8 @@ async function assertMaintenanceToolsBound(root, run) {
     assert.ok(bundle.tool_bindings.some(row => row.path === path && row.sha256 === hash), file);
   }
 }
-function cli(root, command, run, args, env = process.env) {
-  const result = spawnSync(process.execPath, [script, command, '--vault-root', root, '--run', run, ...args], { encoding: 'utf8', env, timeout: 120_000 });
+function cli(root, command, run, args, env = process.env, entrypoint = script) {
+  const result = spawnSync(process.execPath, [entrypoint, command, '--vault-root', root, '--run', run, ...args], { encoding: 'utf8', env, timeout: 120_000 });
   assert.ifError(result.error);
   assert.ok(result.stdout, result.stderr);
   return { exit: result.status, ...JSON.parse(result.stdout) };
@@ -862,4 +864,167 @@ for (const [kind, scenario] of [['support', 'creating the shared method node'], 
     }
   }));
   assert.deepEqual(verification.verified_files, observed);
+});
+
+async function isolatedMaintenanceTools(t) {
+  const code = await mkdtemp(join(tmpdir(), 'apa-maintenance-tools-'));
+  t.after(() => rm(code, { recursive: true, force: true }));
+  for (const dir of ['scripts', 'Schema', 'Templates']) {
+    await cp(new URL('../../' + dir, import.meta.url), join(code, dir), { recursive: true });
+  }
+  await symlink(join(import.meta.dirname, '../..', 'node_modules'), join(code, 'node_modules'),
+    process.platform === 'win32' ? 'junction' : 'dir');
+  return code;
+}
+
+async function changeTool(path, check) {
+  const original = await readFile(path);
+  try {
+    await writeFile(path, Buffer.concat([original, Buffer.from('\n// Isolated tool change.\n')]));
+    await check();
+  } finally { await writeFile(path, original); }
+}
+
+async function maintenanceMergeFixture(t) {
+  const first = await published(t), root = first.vaultRoot;
+  const presentation = structuredClone(first.presentationCatalog);
+  Object.assign(presentation.knowledge[0], { canonical_key: 'second-tool-binding-method',
+    title: { en: 'Second tool binding method', 'zh-CN': '第二个工具绑定方法' } });
+  const second = await readingFirstPublicationFixture(t, { presentation, vaultRoot: root,
+    generation: 'second-tool-binding-reading', runId: 'run_' + 'b'.repeat(32), paperId: 'pap_' + 'b'.repeat(32) });
+  assert.equal((await applyBilingualPublication(applyReadingFirstFixture(second))).status, 'committed');
+  return { root, options: { merges: [{ keep_path: first.candidate.supportNotes[0].path,
+    remove_paths: [second.candidate.supportNotes[0].path] }] } };
+}
+
+function openMaintenanceTool(code, file) {
+  return import(pathToFileURL(join(code, 'scripts', 'v3', file + '.mjs')).href);
+}
+
+const maintenanceProfiles = [
+  { mode: 'knowledge-addition', file: 'knowledge-addition', reviewType: 'KnowledgeAddition',
+    fixture: knowledgeAdditionFixture,
+    args: (base, options) => ({ ...base, input: options }) },
+  { mode: 'merge', file: 'knowledge-merge', reviewType: 'KnowledgeMerge',
+    fixture: maintenanceMergeFixture,
+    args: ({ vaultRoot, runId, generation }, options) =>
+      ({ ...options, repoRoot: vaultRoot, runId, generationId: generation, copyRegisteredContent: true }) },
+  { mode: 'relocate', file: 'note-relocation', reviewType: 'NoteRelocation',
+    async fixture(t) {
+      const f = await published(t, { controlOptions: { noteLayout: 'legacy-flat-1.0' } });
+      return { root: f.vaultRoot, options: { papers: [{ paperId: f.paperId, sourceLanguage: 'en' }] } };
+    },
+    args: (base, options) => ({ ...base, ...options }) },
+  { mode: 'map-refresh', file: 'research-map-refresh', reviewType: 'MapRefresh',
+    async fixture(t) {
+      const { f, options } = await legacyMapFixture(t);
+      return { root: f.vaultRoot, options };
+    },
+    args: (base, options) => ({ ...base, ...options }) },
+];
+
+test('owned maintenance reviews preserve output precedence and reject changed tools at approval boundaries', { timeout: 120_000 }, async t => {
+  const code = await isolatedMaintenanceTools(t);
+  const scriptPath = join(code, 'scripts/v3/bilingual.mjs');
+  const tool = join(code, 'scripts/v3/phase22-active-version.mjs');
+  const pub = await openMaintenanceTool(code, 'phase22-publication');
+  const { prepareMaintenanceReview, applyMaintenanceReview } = await openMaintenanceTool(code, 'maintenance-publication');
+  const APIs = await Promise.all(maintenanceProfiles.map(profile => openMaintenanceTool(code, profile.file)));
+  for (const [index, { mode, file, reviewType, fixture, args }] of maintenanceProfiles.entries()) await t.test(mode, async s => {
+    const { root, options } = await fixture(s);
+    const explicitApproval = { authorizationId: 'synthetic-tool-check', userReply: '批准' };
+    const marker = join(root, '.apa-v3/phase22/COMMITTED.json'), previous = await readFile(marker);
+    const api = APIs[index], build = api['build' + reviewType + 'Review'], check = api['assert' + reviewType + 'ReviewCurrent'];
+    const runId = 'tool-check-review';
+    const owned = await build(args({ vaultRoot: root, runId, generation: runId }, options));
+    assert.equal(check(owned), owned);
+    if (mode === 'relocate') {
+      assert.equal(api.usesCurrentNoteRelocation(owned), true);
+      assert.equal(api.usesCurrentNoteRelocation({ ...owned }), false);
+    }
+    const output = owned.outputInventory.find(row => row.bytes.length).bytes;
+    const byte = output[0];
+    const read = s.mock.method(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    try {
+      const unreadableReview = { get reviewManifest() { assert.fail('Accessed a foreign review'); } };
+      for (const foreign of [null, 25, 'review', { ...owned }, unreadableReview]) {
+        assert.throws(() => check(foreign), { code: 'P22_REVIEW_NOT_OWNED' });
+      }
+      for (const [otherIndex, other] of maintenanceProfiles.entries()) if (otherIndex !== index) {
+        const otherCheck = APIs[otherIndex]['assert' + other.reviewType + 'ReviewCurrent'];
+        assert.throws(() => otherCheck(owned), { code: 'P22_REVIEW_NOT_OWNED' });
+      }
+      output[0] ^= 1;
+      assert.throws(() => check(owned), { code: 'P22_REVIEW_OUTPUT_INVALIDATED' });
+      assert.equal(read.mock.callCount(), 0);
+    } finally {
+      output[0] = byte;
+      read.mock.restore();
+      syncBuiltinESMExports();
+    }
+    await changeTool(tool, () => {
+      output[0] ^= 1;
+      try { assert.throws(() => check(owned), { code: 'P22_REVIEW_OUTPUT_INVALIDATED' }); }
+      finally { output[0] = byte; }
+    });
+    for (const changed of [tool, join(code, 'scripts/v3', file + '.mjs')]) {
+      await changeTool(changed, async () => {
+        assert.throws(() => check(owned), { code: 'P22_REVIEW_TOOL_INVALIDATED' });
+        await assert.rejects(pub.dryRunBilingualPublication({ vaultRoot: root, run: runId, review: owned }),
+          { code: 'P22_REVIEW_TOOL_INVALIDATED' });
+      });
+    }
+    assert.equal(check(owned), owned);
+
+    const optionsFile = join(root, 'tool-check-options.json');
+    await writeFile(optionsFile, JSON.stringify(options));
+    const prepare = run => prepareMaintenanceReview({ vaultRoot: root, run, mode, optionsFile });
+    const candidate = await prepare('tool-check-fresh-process');
+    await changeTool(tool, () => {
+      const result = cli(root, 'maintenance-apply', candidate.run, ['--inventory-sha256', candidate.inventory_sha256,
+        '--authorization-id', explicitApproval.authorizationId, '--user-reply', explicitApproval.userReply], process.env, scriptPath);
+      assert.equal(result.error?.code, 'P22_MAINTENANCE_REVIEW_CHANGED', JSON.stringify(result));
+    });
+    await assert.rejects(readFile(join(publicationFolder(root, candidate.run), 'APPROVAL.json')), { code: 'ENOENT' });
+    assert.deepEqual(await readFile(marker), previous);
+
+    const registered = await prepare('tool-check-registered');
+    const inventory = await json(registered.inventory_path);
+    const run = registered.run;
+    const original = await readFile(tool);
+    let wroteTool = false, promoted = false;
+    try {
+      await assert.rejects(applyMaintenanceReview({ vaultRoot: root, run, inventorySha256: registered.inventory_sha256,
+        ...explicitApproval,
+        async onRegistered({ trust_anchor: trustAnchor }) {
+          const { bundle } = await json(join(root, '.apa-v3/phase22/runs', run, 'CURRENT.json'));
+          const { tool_bindings: bindings } = await json(join(root, bundle.path));
+          assert.ok(bindings.some(row => row.path === tool && row.sha256 === sha(original)));
+          const load = () => pub.loadBilingualPublication({ vaultRoot: root, run, trustAnchor, requireApproval: true });
+          assert.equal((await load()).plan.generation, run);
+          await changeTool(tool, () => assert.rejects(load(), { code: 'P22_REGISTERED_DEPENDENCY_CHANGED', details: { path: tool } }));
+        },
+        async onPromotionBoundary({ timing, path, kind }) {
+          if (timing !== 'after' || kind === 'commit' || promoted) return;
+          const changed = inventory.files.find(row => row.path === path);
+          assert.ok(changed);
+          assert.equal(sha(await readFile(join(root, path))), changed.byte_sha256);
+          promoted = true;
+          wroteTool = true;
+          await writeFile(tool, Buffer.concat([original, Buffer.from('\n// Isolated promotion tool change.\n')]));
+        } }), error => {
+        assert.equal(error.code, 'P22_REGISTERED_DEPENDENCY_CHANGED');
+        assert.equal(error.details.path, tool);
+        assert.equal(error.recovery?.status, 'rolled_back');
+        return true;
+      });
+    } finally { if (wroteTool) await writeFile(tool, original); }
+    assert.equal(promoted, true);
+    assert.deepEqual(await readFile(marker), previous);
+    for (const row of inventory.files) {
+      if (row.before_sha256 === null) await assert.rejects(readFile(join(root, row.path)), { code: 'ENOENT' });
+      else assert.equal(sha(await readFile(join(root, row.path))), row.before_sha256, row.path);
+    }
+  });
 });

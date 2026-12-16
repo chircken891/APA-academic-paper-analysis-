@@ -3,7 +3,8 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { encodeObsidianLinkComponent as headingAnchor } from '../lib/obsidian-link.mjs';
-import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit, inventoryStamp } from './phase22-active-version.mjs';
+import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit, inventoryStamp,
+  maintenanceReviewStamp, assertMaintenanceReviewCurrent } from './phase22-active-version.mjs';
 import { createPhase22ContractValidator } from './phase22-contract-loader.mjs';
 import { inspectManagedNote } from './phase22-managed-markdown.mjs';
 import { buildBilingualIndex } from './phase22-search.mjs';
@@ -29,7 +30,6 @@ const json = value => Buffer.from(JSON.stringify(value) + '\n');
 const fail = (code, details = {}) => { throw Object.assign(new Error(code), { code, details }); };
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(value);
 const toolHashes = () => Object.fromEntries(MAP_REFRESH_TOOL_URLS.map(path => [new URL(path).pathname.split('/').at(-1), sha(readFileSync(new URL(path)))]));
-const stamp = review => hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes });
 const reference = (path, bytes) => ({ path, byte_sha256: sha(bytes), byte_length: bytes.length });
 // Previously generated notes can still contain over-encoded heading anchors.
 const legacyHeadingAnchor = title => encodeURIComponent(title).replaceAll('%2F', '/').replaceAll('(', '%28').replaceAll(')', '%29');
@@ -364,14 +364,10 @@ export async function buildMapRefreshReview({ vaultRoot, runId, generation, pape
     review_bundle_hash: hash({ reviewManifest, outputs: inventoryStamp(output), read_dependencies: readDependencies }),
     output_inventory_hash: hash({ generation, previous_generation: base.generation_id, output: inventoryStamp(output), read_dependencies: readDependencies }) };
   const review = { ok: true, status: reviewManifest.status, reviewManifest, outputInventory: output, hashes, diagnostics: [] };
-  records.set(review, { stamp: stamp(review), tools });
+  records.set(review, { stamp: maintenanceReviewStamp(review), tools });
   return review;
 }
 
 export function assertMapRefreshReviewCurrent(review) {
-  const record = records.get(review);
-  if (!record) fail('P22_REVIEW_NOT_OWNED');
-  if (stamp(review) !== record.stamp) fail('P22_REVIEW_OUTPUT_INVALIDATED');
-  if (hash(record.tools) !== hash(toolHashes())) fail('P22_REVIEW_TOOL_INVALIDATED');
-  return review;
+  return assertMaintenanceReviewCurrent(review, records.get(review), toolHashes);
 }

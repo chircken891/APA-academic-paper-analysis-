@@ -1,4 +1,4 @@
-"""Exercise persisted pause replies against a local OpenCode V2 host and APA CLI."""
+"""Exercise frozen 3.0 pause replies against a local OpenCode V2 host and APA CLI."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -144,11 +144,19 @@ def initialize(host, session, source, label):
     native = run_tool(host, session, label + "-native", action["host_action"], action["arguments"])
     child = native["metadata"]["sessionID"]
     assert host.api(child)["data"]["parentID"] == session
-    output = run_root / "native" / "evidence.json"
+    output = run_root / "native" / "evidence.draft.json"
+    locator = {"source_id": "paper", "locator": {"kind": "pdf-page", "page": 1}}
+    evidence = {"role": "evidence", "source_abstract": {"status": "not_separate",
+                "reason": "Synthetic page with no abstract heading.", "source": locator},
+                "result_modules": [{"id": "group-totals", "title": "Group totals", "sources": [locator]}]}
     result = run_tool(host, child, label + "-role-write", "apa_reading_role", {
-        "operation": "write-output", "path": str(output), "content": '{"role":"evidence"}',
+        "operation": "write-output", "path": str(output), "content": compact(evidence),
     })
     assert result_data(result).get("status") == "written", result
+    checked = run_tool(host, child, label + "-role-check", "apa_reading_role", {
+        "operation": "check-output", "path": str(output),
+    })
+    assert result_data(checked).get("status") == "ready-for-collection", checked
     collected = result_data(run_tool(host, session, label + "-collect", "apa_reading_role", {"operation": "collect"}))
     print(label, "collected", compact(collected), flush=True)
     # This ordinary reply occurs after binding but before the actual reminder.
@@ -265,9 +273,16 @@ def main():
     host.config.pop("mcp")
     host.save_config()
     setup_project(host, args.checkout.resolve(), args.runtime.resolve())
+    # This probe exercises the original four boundaries on a dedicated disposable project.
+    # The current two-boundary workflow is covered by test/bilingual.test.mjs.
+    configured = host.project / "scripts/v3/configured-reading.mjs"
+    marker = b"compactionPolicy: COMPACTION_POLICY,"
+    template = configured.read_bytes()
+    assert template.count(marker) == 1
+    configured.write_bytes(template.replace(marker, b"compactionPolicy: 'boundary-reminders-3.0',"))
     installed_event_observer(host.project)
     report = {
-        "fixture": "Synthetic prepared parser output and minimally structured native Evidence role output. The OpenCode API, provider/tool execution, role handle, plugin, CLI and durable pause checkpoints are live.",
+        "fixture": "Frozen boundary-reminders-3.0, synthetic prepared parser output and minimally structured native Evidence role output. The OpenCode API, provider/tool execution, role handle, plugin, CLI and durable pause checkpoints are live.",
         "package_sha256": probe.fingerprint(parent / "plugin")["sha256"], "cases": {},
     }
     try:

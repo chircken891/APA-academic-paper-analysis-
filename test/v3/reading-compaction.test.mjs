@@ -1,13 +1,29 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { COMPACTION_POLICY, COMPACTION_BOUNDARIES, compactionEnabled, compactionReminder, createCompactionPolicy } from '../../scripts/v3/reading-compaction.mjs';
+import { COMPACTION_POLICY, COMPACTION_BOUNDARIES, compactionBoundaries, compactionEnabled, compactionReminder, createCompactionPolicy } from '../../scripts/v3/reading-compaction.mjs';
+import { createCompactionPause, durableCompaction, validCompactionHistory } from '../../scripts/v3/reading-compaction-state.mjs';
 
-test('new runs freeze version 3 and version 2 remains readable', () => {
-  assert.equal(COMPACTION_POLICY, 'boundary-reminders-3.0');
-  assert.deepEqual(createCompactionPolicy(), { profile: 'boundary-reminders-3.0' });
+test('new runs freeze exactly two boundaries while legacy versions preserve four', () => {
+  assert.equal(COMPACTION_POLICY, 'boundary-reminders-4.0');
+  assert.deepEqual(createCompactionPolicy(), { profile: 'boundary-reminders-4.0' });
+  assert.deepEqual(compactionBoundaries({ compaction_policy: createCompactionPolicy() }), ['methods-results-accepted', 'before-review']);
+  for (const profile of ['boundary-reminders-2.0', 'boundary-reminders-3.0']) {
+    const binding = { compaction_policy: { profile } };
+    assert.deepEqual(compactionBoundaries(binding), COMPACTION_BOUNDARIES);
+    assert.equal(durableCompaction(binding), profile === 'boundary-reminders-3.0');
+  }
   assert.equal(compactionEnabled({ compaction_policy: createCompactionPolicy() }), true);
   assert.equal(compactionEnabled({ compaction_policy: { profile: 'boundary-reminders-2.0' } }), true);
   assert.equal(compactionEnabled({}), false);
+});
+
+test('persisted histories validate against the frozen boundary set', () => {
+  const runId = 'scope';
+  const beforeWriter = createCompactionPause({runId, boundaryId:'before-writer'});
+  const beforeReview = createCompactionPause({runId, boundaryId:'before-review'});
+  assert.equal(validCompactionHistory([], [beforeWriter], runId, {compaction_policy:createCompactionPolicy()}), false);
+  assert.equal(validCompactionHistory([], [beforeReview], runId, {compaction_policy:createCompactionPolicy()}), true);
+  assert.equal(validCompactionHistory([], [beforeWriter], runId, {compaction_policy:createCompactionPolicy('boundary-reminders-3.0')}), true);
 });
 
 test('every stage boundary gets a reminder with a copyable stage prompt', () => {

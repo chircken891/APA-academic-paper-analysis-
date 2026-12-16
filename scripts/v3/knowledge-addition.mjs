@@ -3,7 +3,8 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join, posix, resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { encodeObsidianLinkComponent } from '../lib/obsidian-link.mjs';
-import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit, inventoryStamp } from './phase22-active-version.mjs';
+import { normalizeIndexPath, phase22GenerationPaths, readRegisteredCommit, inventoryStamp,
+  maintenanceReviewStamp, assertMaintenanceReviewCurrent } from './phase22-active-version.mjs';
 import { createPhase22ContractValidator } from './phase22-contract-loader.mjs';
 import { buildBilingualIndex } from './phase22-search.mjs';
 import { assertReadingFirstPublicationManifest, verifyReadingFirstPaperIdentity, verifyReadingFirstPresentation } from './reading-first-index.mjs';
@@ -36,7 +37,6 @@ const keys = (value, allowed) => value !== null && typeof value === 'object' && 
   && Object.keys(value).every(key => allowed.includes(key));
 const localized = (value, valid) => keys(value, languages) && languages.every(language => valid(value[language]));
 const toolHashes = () => Object.fromEntries(KNOWLEDGE_ADDITION_TOOL_URLS.map(path => [new URL(path).pathname.split('/').at(-1), sha(readFileSync(new URL(path)))]));
-const stamp = review => hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes });
 const href = (from, to) => posix.relative(posix.dirname(from), to).split('/').map(encodeObsidianLinkComponent).join('/');
 
 function list(value, valid) {
@@ -273,14 +273,10 @@ export async function buildKnowledgeAdditionReview({ vaultRoot, runId, generatio
     review_bundle_hash: hash({ reviewManifest, outputs: inventoryStamp(output), read_dependencies: readDependencies }),
     output_inventory_hash: hash({ generation, previous_generation: base.generation_id, output: inventoryStamp(output), read_dependencies: readDependencies }) };
   const review = { ok: true, status: reviewManifest.status, reviewManifest, outputInventory: output, hashes, diagnostics: [] };
-  records.set(review, { stamp: stamp(review), tools });
+  records.set(review, { stamp: maintenanceReviewStamp(review), tools });
   return review;
 }
 
 export function assertKnowledgeAdditionReviewCurrent(review) {
-  const record = records.get(review);
-  if (!record) fail('P22_REVIEW_NOT_OWNED');
-  if (stamp(review) !== record.stamp) fail('P22_REVIEW_OUTPUT_INVALIDATED');
-  if (hash(record.tools) !== hash(toolHashes())) fail('P22_REVIEW_TOOL_INVALIDATED');
-  return review;
+  return assertMaintenanceReviewCurrent(review, records.get(review), toolHashes);
 }

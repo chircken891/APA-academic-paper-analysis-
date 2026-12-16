@@ -20,7 +20,7 @@ const report = {
   original_page_results_repair: panels,
 };
 
-async function fixture(t, changes = {}) {
+async function fixture(t, changes = {}, { loseFirstReceipt = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'apa-continuation-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const runId = 'continuation-test';
@@ -52,7 +52,15 @@ async function fixture(t, changes = {}) {
         console.log(JSON.stringify({ error: { code: 'READING_FIRST_CONTINUATION_AUTHORIZATION_INVALID' } }));
         process.exit(1);
       }
-      await appendFile(${JSON.stringify(eventFile)}, JSON.stringify(authorization) + '\\n');
+      const raw = await readFile(${JSON.stringify(eventFile)}, 'utf8');
+      const previous = raw.trim().split('\\n').filter(Boolean).map(JSON.parse).find(row => row.authorization_id === authorization.authorization_id);
+      if (!previous) {
+        await appendFile(${JSON.stringify(eventFile)}, JSON.stringify(authorization) + '\\n');
+        if (${loseFirstReceipt}) {
+          console.log(JSON.stringify({ error:{code:'FIXTURE_LOST_RECEIPT'} }));
+          process.exit(1);
+        }
+      }
       console.log(JSON.stringify({ status: 'authorized', authorization_id: authorization.authorization_id }));
     }
   `);
@@ -182,6 +190,69 @@ test('a compacted history reissues the selection request from a verifiable messa
   f.user('fresh-selection', '39');
   assert.equal((await f.invoke('inspect-continuation')).selected_total_limit, 39);
   assert.deepEqual(await f.events(), []);
+});
+
+test('reopened compacted proposals accept one delivered original-session reply in durable host order', async t => {
+  const f = await fixture(t);
+  const deliver = (messageID, text, sequence, delivered = true) => {
+    const replies = f.binding().admissions ??= [];
+    replies.push({ messageID, text, sequence, delivered });
+  };
+  await f.invoke('inspect-continuation');
+  Object.assign(f.binding().continuationLimitRequest.boundary, {notice_sequence:10, notice_message_id:'limit-tool-message'});
+  f.history.length = 0;
+  deliver('before-limit-notice','48',8);
+  deliver('budget-reply','43',12);
+  const selected = await f.invoke('inspect-continuation');
+  assert.equal(selected.selected_total_limit,43);
+  Object.assign(f.binding().continuationProposal.boundary, {notice_sequence:20, notice_message_id:'proposal-tool-message'});
+  const boundary = structuredClone(f.binding().continuationProposal.boundary);
+  f.restart();
+  deliver('before-proposal-notice',selected.approval_reply,19);
+  deliver('queued-only',selected.approval_reply,21,false);
+  f.history.push({id:'synthetic-check',type:'synthetic',text:selected.approval_reply});
+  assert.equal((await f.invoke('inspect-continuation')).proposal,selected.proposal);
+  assert.deepEqual(f.binding().continuationProposal.boundary,boundary);
+  await assert.rejects(f.invoke('authorize-continuation'),/APPROVAL_REQUIRED/);
+  f.host.sessionID = 'different-batch-member';
+  await assert.rejects(f.invoke('authorize-continuation'),/ORIGINAL_SESSION_REQUIRED/);
+  f.host.sessionID = 'original-session';
+  deliver('first-valid-approval',selected.approval_reply,22);
+  f.restart();
+  const authorized = await f.invoke('authorize-continuation');
+  assert.equal(authorized.status,'authorized');
+  assert.equal((await f.events()).length,1);
+  f.binding().admissions = [];
+  f.restart();
+  assert.deepEqual(await f.invoke('authorize-continuation'),authorized);
+  assert.equal((await f.events()).length,1);
+});
+
+test('rereading a compacted proposal with a visible, timed approval preserves its original boundary', async t => {
+  const f = await fixture(t, { required_additional_calls:0, recommended_additional_calls:0 });
+  const selected = await f.invoke('inspect-continuation');
+  const saved = structuredClone(f.binding().continuationProposal.boundary);
+  f.history.length = 0;
+  f.history.push({id:'stale',type:'user',text:selected.approval_reply,time:{created:saved.opened_at - 1}});
+  f.restart();
+  assert.equal((await f.invoke('inspect-continuation')).proposal,selected.proposal);
+  assert.deepEqual(f.binding().continuationProposal.boundary,saved);
+  await assert.rejects(f.invoke('authorize-continuation'),/APPROVAL_REQUIRED/);
+  f.history.push({id:'approved',type:'user',text:selected.approval_reply,time:{created:saved.opened_at + 1}});
+  assert.equal((await f.invoke('authorize-continuation')).status,'authorized');
+  assert.equal((await f.events()).length,1);
+});
+
+test('lost core receipt reuses the exact approval identity after a process restart', async t => {
+  const f = await fixture(t,{required_additional_calls:0,recommended_additional_calls:0},{loseFirstReceipt:true});
+  const proposed = await f.invoke('inspect-continuation');
+  f.user('once',proposed.approval_reply);
+  await assert.rejects(f.invoke('authorize-continuation'),/FIXTURE_LOST_RECEIPT/);
+  const [event] = await f.events();
+  f.history.length = 0;
+  f.restart();
+  assert.equal((await f.invoke('authorize-continuation')).authorization_id,event.authorization_id);
+  assert.deepEqual(await f.events(),[event]);
 });
 
 test('changing the selected amount invalidates its proposal and long responses keep their budget fields', async t => {

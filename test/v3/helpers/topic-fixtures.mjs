@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -56,4 +57,35 @@ export async function publishTopicFixture(f, { freshProcess = false } = {}) {
     assert.equal(JSON.parse(result.stdout).status, 'committed');
   } else assert.equal((await applyBilingualPublication({ vaultRoot: f.vaultRoot, run: f.run, plan: f.plan, ...f.authority })).status, 'committed');
   return readCommittedGeneration({ vaultRoot: f.vaultRoot });
+}
+
+export async function writingProjectFixture(t) {
+  const { getCurrentNote, readCurrentVaultContent } = await import('../../../scripts/v3/current-vault-content.mjs');
+  const { prepareWritingProjectSave } = await import('../../../scripts/v3/writing-project.mjs');
+  const f = await createTopicFixture(t);
+  await publishTopicFixture(f);
+  const repoRoot = f.vaultRoot, snapshot = await readCurrentVaultContent({ vaultRoot: repoRoot });
+  const adoptedSources = f.candidate.source_declaration.map(row => ({ ...row, adopted_generation_id: snapshot.generation_id }));
+  const paper = snapshot.generation.papers.find(p => p.paper_id === adoptedSources[0].paper_id);
+  const path = paper.paths.en, note = getCurrentNote(snapshot, path);
+  const citation = { paper_id: paper.paper_id, path, anchor: note.sections.find(row => row.anchor).anchor,
+    sha256: 'sha256:' + createHash('sha256').update(await readFile(join(repoRoot, path))).digest('hex') };
+  const evidence_ids = ['first', 'second'];
+  const projectData = { evidence_records: evidence_ids.map(evidence_id => ({ evidence_id, citations: [{ ...citation }],
+    polarity: 'support', strength: 'observation', allowed_statement: 'Observation.', forbidden_statement: 'Cause.', relationship: 'direct' })),
+    sections: [{ section_id: 'intro', outline: 'Design', body: 'Observations.', evidence_ids }],
+    citation_plan: [{ section_id: 'intro', evidence_ids }], ideas: [], discarded_ideas: [] };
+  const base = { repoRoot, projectData, question: 'What was observed?', title: 'Project', language: 'en', answer: 'Observations.',
+    queryTerms: ['study'], operationId: 'save-project', expectedGenerationId: snapshot.generation_id, adoptedSources, saveIntent: 'save' };
+  const saved = await prepareWritingProjectSave(base);
+  const prepared = await prepareTopicPublication({ vaultRoot: repoRoot, candidate: saved.candidate });
+  const authority = await readingFirstPublicationAuthority({ root: f.root, vaultRoot: repoRoot, runId: base.operationId }, prepared.plan);
+  await registerBilingualPublication({ vaultRoot: repoRoot, run: base.operationId, plan: prepared.plan, sourceInputs: prepared.sourceInputs, ...authority });
+  const committed = await publishTopicFixture({ ...f, run: base.operationId, ...prepared, authority });
+  const generationId = committed.generation_id, projectId = saved.project.project_id;
+  const selectedSources = adoptedSources.map(row => ({ ...row, adopted_generation_id: generationId }));
+  const inputs = { repoRoot, projectId, generationId, selectedSources, baseRevision: 1, question: 'Update the introduction.',
+    mainSession: { model: 'synthetic', reasoning_effort: 'high' }, hostCapabilities: { currentSession: true } };
+  return { base, inputs, paper, topicId: f.saved.topic.topic_id, projectPath: committed.generation.topics.find(row => row.project_id === projectId).path,
+    output: { answer: 'Updated.', adopted_sources: selectedSources, changes: {}, project_data: projectData } };
 }

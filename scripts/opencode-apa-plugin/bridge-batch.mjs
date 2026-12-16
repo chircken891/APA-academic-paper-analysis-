@@ -88,10 +88,10 @@ async function reserveMembersDisposition(root, batchId) {
   }
 }
 
-async function association(root, selection, runId) {
+async function association(root, selection, runId, reserved) {
   const owner = await readOwner(root, selection, runId);
   if (owner) return { status: 'claimed', session_id: owner.session_id, activation_message_id: owner.activation_message_id, run_id: runId };
-  const allocated = (await reservations(root, selection.batchId)).get(selection.memberIndex);
+  const allocated = (reserved ?? await reservations(root, selection.batchId)).get(selection.memberIndex);
   if (!allocated) return { status: 'unclaimed', run_id: runId };
   if (allocated.run_id !== runId) fail('APA_OPENCODE_BATCH_MEMBER_INVALID');
   if (allocated.kind === 'replacement') return { status: 'superseded', ...allocated };
@@ -137,6 +137,8 @@ export async function claimBatchMember({ root, selection, member, sessionID, act
   if (origin?.session_id === sessionID) fail('APA_OPENCODE_BATCH_MEMBER_INDEPENDENT_REQUIRED');
   await assertBatchAvailable(root, selection.batchId);
   const known = await readOwner(root, selection, member.run_id);
+  if (member.intake_profile && !member.intake_verified && !member.started) fail('APA_OPENCODE_BATCH_PREPARSE_NOT_VERIFIED');
+  if (member.intake_claimed_by && member.intake_claimed_by !== sessionID) fail('APA_OPENCODE_BATCH_MEMBER_OWNED');
   if (!known && member.started) fail('APA_OPENCODE_BATCH_MEMBER_OWNER_UNKNOWN');
   if (known && known.session_id !== sessionID) fail('APA_OPENCODE_BATCH_MEMBER_OWNED');
   await reserveMembersDisposition(root, selection.batchId);
@@ -222,16 +224,30 @@ export async function batchMemberOwner({ root, binding }) {
   return owner;
 }
 
-export function createBatchMembers({ runNode }) {
+export function createBatchMembers({ runNode, intakeStatus }) {
   const read = async (root, selection) => {
     assertSelection(selection);
     await assertBatchAvailable(root, selection.batchId);
-    return runNode([worker, 'read', root, selection.batchId, String(selection.memberIndex)]);
+    const member = await runNode([worker, 'read', root, selection.batchId, String(selection.memberIndex)]);
+    if (member.intake_profile && member.status === 'prepared' && !member.started) {
+      const batch = await intakeStatus({ batchId: selection.batchId });
+      const selected = batch.papers[selection.memberIndex - 1];
+      if (selected?.run_id !== member.run_id) fail('APA_OPENCODE_BATCH_MEMBER_ASSOCIATION_CONFLICT');
+      if (!batch.ready || !(selected.dispatch_ready ?? selected.startup_prompt)) {
+        const status = selected.status === 'verified' ? 'await-batch-verification'
+          : selected.status === 'prepared' ? 'await-batch-preparse' : selected.status;
+        return { ...member, status,
+          reason: selected.reason, intake_verified: false };
+      }
+      return { ...member, intake_verified: true, intake_claimed_by: selected.claimed_by };
+    }
+    return member;
   };
   async function dispatch(root, selection, host) {
     const member = await read(root, selection);
     await assertOrigin(root, selection.batchId, host?.sessionID);
     if (member.status !== 'prepared') return { status: member.status, run_id: member.run_id };
+    if (member.intake_claimed_by) return { status: 'claimed', run_id: member.run_id, session_id: member.intake_claimed_by };
     const state = await association(root, selection, member.run_id);
     if (['claimed', 'superseded'].includes(state.status)) return state;
     if (member.started || member.preparation_started) {
@@ -278,6 +294,14 @@ export function createBatchMembers({ runNode }) {
       }
       if (!sent) {
         operation = 'prompt';
+        const folder = ownerFolder(root, selection.batchId);
+        const intentPath = join(folder, 'dispatch-' + member.run_id + '.json');
+        const intent = await controlFile(root, folder, 'dispatch-attempt', { ...info, key });
+        const first = await link(intent, intentPath).then(() => true, error => {
+          if (error.code === 'EEXIST') return false;
+          throw error;
+        });
+        if (!first) return { ...info, status: 'reconcile', operation, code: 'APA_OPENCODE_BATCH_STARTUP_RECEIPT_UNKNOWN' };
         const reply = await sdk.prompt({ sessionID: id, id: messageID, text, resume: true });
         if (reply?.id !== messageID || reply.type !== 'user') return { ...info, status: 'reconcile', operation };
       }
@@ -308,6 +332,10 @@ export function createBatchMembers({ runNode }) {
     return changes;
   }
   return { read, dispatch, association, supersedeGroup, isSuperseded: async (root, batchId) => (await readDisposition(root, batchId))?.kind === 'supplements',
+    async associations(root, batchId, rows) {
+      const reserved = await reservations(root, batchId);
+      return Promise.all(rows.map(({ run_id }, i) => run_id && association(root, { batchId, memberIndex: i + 1 }, run_id, reserved)));
+    },
     sourceScopes: (root, paths) => runNode([worker, 'source-scopes', root], { input: paths }),
     sourceIdentities: (root, paths) => runNode([worker, 'source-identities', root], { input: paths }),
     unstartedMembers: (root, batchId, count) => runNode([worker, 'unstarted-members', root, batchId, String(count)]) };

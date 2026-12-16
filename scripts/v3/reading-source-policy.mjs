@@ -174,10 +174,12 @@ function sourceTitles(source) {
 }
 
 /** Read the bibliographies bound to the currently registered main source assets. */
-export async function readRegisteredSourceMatchMetadata({ vaultRoot, registered } = {}) {
+export async function readRegisteredSourceMatchMetadata({ vaultRoot, registered, intake = false } = {}) {
   const root = realpathSync(vaultRoot);
-  const sources = [], rawSources = [];
-  if (!registered && !statIfPresent(join(root, PHASE22_COMMIT_PATH))) return { sources, rawSources, originals: [] };
+  const sources = [], rawSources = [], associations = [], diagnostics = [];
+  if (!registered && !statIfPresent(join(root, PHASE22_COMMIT_PATH))) {
+    return { sources, rawSources, originals: [], ...(intake ? { vault_root: root, associations, diagnostics, papers: [] } : {}) };
+  }
   const snapshot = registered ?? await readRegisteredCommit({ vaultRoot: root });
   if (!snapshot.ok) fail('RF_SOURCE_MATCH_REGISTRATION_INVALID', { errors: snapshot.errors });
   if (assertRegisteredCommit(snapshot).root !== root) fail('RF_SOURCE_MATCH_REGISTRATION_INVALID', { vaultRoot });
@@ -186,22 +188,44 @@ export async function readRegisteredSourceMatchMetadata({ vaultRoot, registered 
     const manifest = paper.reader_presentation;
     if (!manifest) continue;
     const path = join(root, manifest.path);
-    if (!fileStat(path)) fail('RF_SOURCE_MATCH_PRESENTATION_INVALID', { path: manifest.path });
-    const bytes = readFileSync(path);
-    if (sha(bytes) !== manifest.sha256) fail('RF_SOURCE_MATCH_PRESENTATION_INVALID', { path: manifest.path });
-    const { citation } = JSON.parse(bytes.toString('utf8'));
+    let citation;
+    try {
+      if (!fileStat(path)) fail('RF_SOURCE_MATCH_PRESENTATION_INVALID', { path: manifest.path });
+      const bytes = readFileSync(path);
+      if (sha(bytes) !== manifest.sha256) fail('RF_SOURCE_MATCH_PRESENTATION_INVALID', { path: manifest.path });
+      ({ citation } = JSON.parse(bytes.toString('utf8')));
+    } catch (error) {
+      if (!intake) throw error;
+      diagnostics.push({ code: error.code ?? 'RF_SOURCE_MATCH_PRESENTATION_INVALID', path: manifest.path,
+        paper_id: paper.paper_id, affected_paths: paper.paths?.assets ?? [] });
+      continue;
+    }
+    if (intake) {
+      for (const [index, item] of (citation?.sources ?? []).entries()) {
+        const object = objects.get(item.path);
+        if (object?.kind !== 'asset' || object.sha256 !== item.sha256) continue;
+        if (!libraryPath(root, item.path, 'Clippings') && !libraryPath(root, item.path, 'Raw')) continue;
+        associations.push({ path: item.path, sha256: item.sha256, byte_length: item.byte_length,
+          paper_id: paper.paper_id, role: index ? 'other-original' : 'main' });
+      }
+    }
     const original = citation?.sources?.[0];
     const asset = original && objects.get(original.path);
-    if (!asset || asset.kind !== 'asset' || asset.sha256 !== original.sha256) continue;
+    if (!asset || asset.kind !== 'asset' || asset.sha256 !== original.sha256) {
+      if (intake) diagnostics.push({ code: 'RF_SOURCE_MATCH_PRESENTATION_INVALID', path: manifest.path,
+        paper_id: paper.paper_id, affected_paths: paper.paths?.assets ?? [] });
+      continue;
+    }
     const { path: sourcePath, sha256, byte_length } = original;
     const { doi, title } = citation.bibliography ?? {};
-    const row = { path: sourcePath, sha256, byte_length, doi, title };
+    const row = { path: sourcePath, sha256, byte_length, doi, title, ...(intake ? { paper_id: paper.paper_id } : {}) };
     if (libraryPath(root, sourcePath, 'Raw')) rawSources.push(row);
     if (libraryPath(root, sourcePath, 'Clippings')) sources.push(row);
   }
   assertRegisteredCommit(snapshot);
   const originals = snapshot.generation.objects.filter(object => object.kind === 'asset' && libraryPath(root, object.path, 'Clippings') !== null);
-  return { sources, rawSources, originals };
+  return { sources, rawSources, originals, ...(intake ? { vault_root: root, associations, diagnostics, papers: snapshot.generation.papers.map(
+    ({ paper_id, paths }) => ({ paper_id, paths })) } : {}) };
 }
 
 function addSourceMetadata(root, folder, files, sources, planned = false) {
@@ -320,6 +344,27 @@ function selectReadOnlyOriginal(root, originalPath, source, originals) {
   if (matches.length === 1) return join(root, matches[0]);
   fail('RF_CLIPPINGS_ORIGINAL_REQUIRED', { source_path: originalPath, target_path: target, ...(matches.length ? { registered_candidates: matches } : {}) },
     'RF_CLIPPINGS_ORIGINAL_REQUIRED: ' + originalPath + ' -> ' + target);
+}
+
+/** Identify an input and verify its existing Clippings original without copying files. */
+export function identifyReadingSourceOriginal({ vaultRoot, path, originals = [] } = {}) {
+  const root = realpathSync(vaultRoot);
+  if (typeof path !== 'string' || !isAbsolute(path) || !document(path)) fail('RF_CLIPPINGS_SOURCE_PATH_INVALID', { path });
+  const actual = realpathSync(path);
+  const equalPath = process.platform === 'win32' ? path.toLowerCase() === actual.toLowerCase() : path === actual;
+  const stat = equalPath ? fileStat(actual) : null;
+  if (!stat) fail('RF_CLIPPINGS_SOURCE_PATH_INVALID', { path });
+  const bytes = readFileSync(actual);
+  const source = { path: actual, sha256: sha(bytes), byte_length: bytes.length };
+  if (libraryPath(root, actual, 'Clippings') !== null) return { ...source, original_path: actual };
+  const target = join(root, 'Clippings', basename(actual));
+  let candidates = originals;
+  if (!statIfPresent(target)) {
+    const matches = findClippingsByHash({ vaultRoot: root, ...source }).filter(candidate =>
+      extname(candidate).toLowerCase() === extname(actual).toLowerCase());
+    if (matches.length === 1) candidates = [...originals, { ...source, path: matches[0] }];
+  }
+  return { ...source, original_path: selectReadOnlyOriginal(root, actual, source, candidates) };
 }
 
 /** Bind originals in place. The copy behavior is retained for explicitly admitted historical preparations. */

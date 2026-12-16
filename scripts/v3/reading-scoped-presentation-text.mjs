@@ -92,6 +92,89 @@ export function applyScopedPresentationText(presentation, updates, language) {
   }
 }
 
+// Compare individual panel registrations after applying only authorized label edits.
+// A display edit keeps the association visible even when the original ID still exists.
+export function validateScopedChartLinkDecisions({ value, assignment, panelKeys, language }) {
+  const decisions = value.chart_link_decisions;
+  const findings = [], reviewed = [];
+  const report = (reason, target = {}) => findings.push({reason,...target});
+  const targetKey = ({gap_id,visual_id,panel}) => JSON.stringify([gap_id,visual_id,panel]);
+  const evidenceKey = ({source_id,locator} = {}) => JSON.stringify([source_id,locator?.kind,locator?.page]);
+  const expected = new Map();
+  const bindings = new Set((assignment?.existing_knowledge ?? []).map(row=>row.id));
+  const panelsFor = row => panelKeys(row.panel).map(key => /^([a-z]) (?:upper|lower)$/u.exec(key)?.[1] ?? key);
+  const readPanel = (rows,panel) => rows.filter(row=>panelsFor(row).includes(panel)).map(row=>({
+    knowledge_id:row.knowledge_id ?? null,
+    label:chartPanelText(row.label?.[language],language,panelsFor(row),panel) ?? row.label?.[language],
+    ...(row.panel_label?.[language] ? {panel_label:row.panel_label[language]} : {}),
+  }));
+  for (const target of assignment?.targets ?? []) {
+    const {gap_id,visual_id,panel} = target;
+    const visual = assignment.visuals.find(row=>row.visual_id===visual_id);
+    const correction = value.visual_corrections?.find(row=>row.visual_id===visual_id);
+    const changedLabels = (value.presentation_text_corrections ?? []).filter(row=>row.gap_id===gap_id
+      && row.visual_id===visual_id && row.panel===panel && /\/chart_types\/\d+\/label$/u.test(row.address));
+    if (!visual || !correction && !changedLabels.length && !target.review_knowledge_link) continue;
+    const before = readPanel(visual.chart_types,panel);
+    let after = correction ? readPanel(correction.chart_types,panel) : structuredClone(before);
+    if (changedLabels.length) {
+      const edited = structuredClone(visual.chart_types);
+      for (const row of changedLabels) {
+        const index = Number(row.address.split('/')[3]), entry = edited[index];
+        if (!entry || !panelsFor(entry).includes(panel)) {
+          report('label_target_missing',{gap_id,visual_id,panel,address:row.address});
+          continue;
+        }
+        entry.label[language] = entry.label[language].replace(row.before,row.after);
+      }
+      after = readPanel(edited,panel);
+    }
+    const registration_changed = JSON.stringify(before) !== JSON.stringify(after);
+    if (target.review_knowledge_link || registration_changed) expected.set(targetKey(target),{
+      gap_id,visual_id,panel,before,after,registration_changed,
+      source_ref:{source_id:visual.source_id,locator:{kind:'pdf-page',page:visual.page}},
+    });
+  }
+  if (decisions !== undefined && !Array.isArray(decisions)) report('expected_array');
+  const seen = new Set();
+  for (const [index,row] of (Array.isArray(decisions) ? decisions : []).entries()) {
+    const key = targetKey(row ?? {}), targets = expected.get(key);
+    if (!targets || seen.has(key)) {
+      report(seen.has(key) ? 'duplicate_panel' : 'unassigned_or_unchanged_panel',{index,visual_id:row?.visual_id,panel:row?.panel});
+      continue;
+    }
+    seen.add(key);
+    const {action,measurement_before,measurement_after,basis,source_ref} = row;
+    const answer = value.resolutions.find(item=>item.gap_id===targets.gap_id);
+    const {gap_id,visual_id,panel,before,after} = targets;
+    const ids = list => [...new Set(list.map(item=>item.knowledge_id).filter(Boolean))].sort();
+    const oldIds = ids(before), newIds = ids(after);
+    const expectedAction = newIds.length === 0 && oldIds.length ? 'unlink'
+      : JSON.stringify(oldIds) === JSON.stringify(newIds) ? 'retain' : 'replace';
+    const where = {index,gap_id,visual_id,panel};
+    if (action==='unresolved') {
+      if (targets.registration_changed || !['unavailable','unreported'].includes(answer?.status)
+        || !text(basis) || source_ref && evidenceKey(source_ref)!==evidenceKey(targets.source_ref)) {
+        report('unresolved_requires_unchanged_registration_and_missing_evidence',where);
+      }
+      reviewed.push({...targets,action,basis});
+      continue;
+    }
+    if (action !== expectedAction || newIds.some(id=>!bindings.has(id))) report('knowledge_ids_disagree',{...where,expected_action:expectedAction,old_ids:oldIds,new_ids:newIds});
+    if (![measurement_before,measurement_after,basis].every(text)) report('measurement_and_basis_required',where);
+    if (answer?.status !== 'recovered' || answer.classification !== 'paper_fact'
+      || evidenceKey(source_ref) !== evidenceKey(targets.source_ref)
+      || !answer.source_refs?.some(ref=>evidenceKey(ref)===evidenceKey(source_ref))) report('assigned_source_evidence_required',where);
+    reviewed.push({...targets,action,measurement_before,measurement_after,basis});
+  }
+  for (const [key,{gap_id,visual_id,panel}] of expected) if (!seen.has(key)) report('missing_panel_decision',{gap_id,visual_id,panel});
+  if (findings.length) {
+    const code = 'READING_FIRST_CHART_LINK_DECISION_INVALID';
+    throw Object.assign(new Error(code),{code,details:{field:'chart_link_decisions',findings}});
+  }
+  return reviewed;
+}
+
 // References retain the reason a field was selected. Section and figure placements can be shared
 // by multiple panels; a reference does not grant a replacement or resolve a scientific issue.
 export function resultCorrectionReferences({ presentation, modules = [], views = [], editor, scope, gaps = [], resolutions = [], panelKeys, language }) {

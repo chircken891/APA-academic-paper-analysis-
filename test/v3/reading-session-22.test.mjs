@@ -24,6 +24,7 @@ import { executionBudgetSummary } from '../../scripts/v3/reading-execution-budge
 import { captureCompletedReadingSessionPublicationSource, createReadingSession, resumeReadingSession, nextReadingAction, recordReadingEvent,
   readVerifiedReadingSessionRebindHistory } from '../../scripts/v3/reading-session.mjs';
 import { copyFrozenReading22, createFrozenReading22, enableFrozenReading22 } from './helpers/frozen-configured-reading.mjs';
+import { claimFixtureReading } from './helpers/preparse-fixture.mjs';
 
 async function configuredFixture(t, { systemTemp = false, tempBase } = {}) {
   // The copied runtime resolves the checkout's installed packages through its parent tree.
@@ -151,7 +152,7 @@ test('session CLI uses frozen code, validates batch rebind scope, and refuses a 
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
-  const first = runCli('create', ['--export-dir', exportDir], JSON.stringify(f.options));
+  const first = runCli('create', ['--export-dir', exportDir], JSON.stringify(await claimFixtureReading(f.options, { checkout: runtime })));
   assert.equal(first.action, 'dispatch');
   const state = JSON.parse(await readFile(join(runRoot, 'control', 'science-state.json'), 'utf8'));
   const runtimeBinding = state.data.prepared.runControl.reading_first_binding.configured_setup.runtime_binding;
@@ -253,7 +254,7 @@ test('runtime drift suspends dispatch and recovery requires an exact checkpoint 
 
 test('an explicitly terminated session releases its snapshot and refuses resumption', async t => {
   const f = await configuredFixture(t, { systemTemp: true });
-  const session = await createReadingSession(f.options), runRoot = join(f.root, 'runs', 'run');
+  const session = await createReadingSession(await claimFixtureReading(f.options)), runRoot = join(f.root, 'runs', 'run');
   const saved = JSON.parse(await readFile(join(runRoot, 'control', 'science-state.json'), 'utf8'));
   const manifest = saved.data.prepared.runControl.reading_first_binding.configured_setup.runtime_binding;
   const authorization = { authorization_id: 'synthetic-terminate', user_reply: '终止' };
@@ -274,7 +275,7 @@ test('rebind checkpoint exhaustion leaves no pending snapshot and the run can st
   await cp(join(process.cwd(), 'package.json'), join(runtime, 'package.json'));
   const api = await import(pathToFileURL(join(runtime, 'scripts/v3/reading-session.mjs')).href);
   const location = { repoRoot: f.root, runId: 'run', runRoot: join(f.root, 'runs', 'run') };
-  const session = await api.createReadingSession({ ...f.options, maxControlCheckpoints: 4 });
+  const session = await api.createReadingSession(await claimFixtureReading({ ...f.options, maxControlCheckpoints: 4 }, { checkout: runtime }));
   for (let i = 0; i < 4; i++) {
     await api.recordReadingEvent(session, { kind: 'render-assets', renderOptions: { existingTargets: [`fixture-${i}`] } });
   }
@@ -307,7 +308,7 @@ test('rebind checkpoint exhaustion leaves no pending snapshot and the run can st
 test('interrupted rebind preserves only the registered unreceipted metadata bytes', async t => {
   const f = await configuredFixture(t, { systemTemp: true });
   const location = { repoRoot: f.root, runId: 'run', runRoot: join(f.root, 'runs', 'run') };
-  await createReadingSession(f.options);
+  await createReadingSession(await claimFixtureReading(f.options));
   const active = readReadingRuntimeSnapshotReference(location);
   const codeRoot = join(f.root, 'pending-source');
   for (const directory of ['scripts', 'Schema', 'prompts', 'docs/apa-v3']) await mkdir(join(codeRoot, directory), { recursive: true });
@@ -643,6 +644,9 @@ for (const mode of ['publication', 'renderer repair', 'approved queue rebind', '
     const restoredSource = await restoreReadingFirstPublicationSource(data.recipe);
     assert.equal((await inspectReadingFirstPublicationSource(restoredSource)).origin, 'registered');
     if (mode === 'approved queue rebind') {
+      const { persistReadingResourceHandoff, resolvePublicationResources } = await import('../../scripts/v3/reading-resource-handoff.mjs');
+      const saved = await persistReadingResourceHandoff({ source: completed.publication_source, run: 'run', vaultRoot: f.root, runRoot: root });
+      const originalHandoff = await readFile(saved.path);
       const publisher = join(f.root, 'publication-workspace');
       for (const path of ['scripts', 'Schema', 'prompts', 'docs/apa-v3', 'test/v3/helpers', 'package.json']) {
         await cp(join(process.cwd(), path), join(publisher, path), { recursive: true });
@@ -700,6 +704,21 @@ for (const mode of ['publication', 'renderer repair', 'approved queue rebind', '
       assert.notEqual((await recordReadingEvent(session, { kind: 'inspect-runtime-rebind' })).checkpoint_fingerprint, approval.checkpoint_fingerprint);
       const request = { run: 'run', runRoot: root, vaultRoot: f.root };
       const reboundSource = await capture(request);
+      const resolveAfterRebind = () => resolvePublicationResources({ ...request, source: reboundSource });
+      const resolved = await resolveAfterRebind();
+      assert.deepEqual(resolved.resources, JSON.parse(originalHandoff).resources);
+      assert.notEqual(resolved.basis.dependencies, JSON.parse(originalHandoff).basis.dependencies);
+      assert.deepEqual(await persistReadingResourceHandoff({ ...request, source: reboundSource }), saved);
+      assert.deepEqual(await readFile(saved.path), originalHandoff);
+      for (const change of [value => { value.basis.dependencies = hash(Buffer.from('unrelated')); },
+        value => { value.basis.unresolved_minor_issues = [{ id: 'foreign' }]; },
+        value => { value.resources[0].source_path = join(root, 'foreign'); }]) {
+        const forged = JSON.parse(originalHandoff);
+        change(forged);
+        await writeFile(saved.path, JSON.stringify(forged));
+        try { await assert.rejects(resolveAfterRebind, {code:'RF_PUBLICATION_HANDOFF_CHANGED'}); }
+        finally { await writeFile(saved.path, originalHandoff); }
+      }
       const rebound = await inspectReadingFirstPublicationSource(reboundSource);
       const stamp = proposal.entries[1].original.original_source;
       assert.equal(rebound.recipe.execution_runtime.snapshot_hash, current_snapshot_hash);

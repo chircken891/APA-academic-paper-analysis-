@@ -10,6 +10,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = (code, details) => { throw Object.assign(new Error(code), { code, ...(details ? { details } : {}) }); };
 const cliPath = 'scripts/v3/reading-session-cli.mjs';
 export const READING_CLI_COMPACTION_ACK_PROFILE = 'explicit-boundary-ack-1.0';
+// Versions 3.0 and 4.0 share the structured pause-reply wire protocol.
 export const READING_CLI_PAUSE_REPLY_PROFILE = 'boundary-reminders-3.0';
 
 async function verifyBootstrapFiles(manifest, repoRoot) {
@@ -52,12 +53,7 @@ export async function prepareReadingSessionExecution(options = {}) {
   if (!inspection.exists) fail('APA_LOCAL_CONFIG_REQUIRED');
   if (!inspection.validation.complete) fail('APA_CONFIG_INCOMPLETE');
   const runRoot = resolve(repoRoot, inspection.config.paths.runs, runId);
-  if (!existing && !scienceMigration) {
-    const { assertReadingSourceOutputPath } = await import('./reading-source-policy.mjs');
-    const sources = Array.isArray(scientificInput.sources)
-      ? scientificInput.sources.filter(source => typeof source?.path === 'string' && isAbsolute(source.path)) : [];
-    assertReadingSourceOutputPath(runRoot, sources, { tree: true, vaultRoot: repoRoot });
-  }
+  if (!existing && !scienceMigration) fail('READING_INTAKE_REQUIRED');
   await mkdir(runRoot, { recursive: true });
   return withReadingRuntimeConsumer({ repoRoot, runId, runRoot }, async () => {
     if (await readReadingRuntimeTerminal({ repoRoot, runId, runRoot })) fail('READING_SESSION_TERMINATED');
@@ -141,17 +137,35 @@ async function run() {
     const { COMPACTION_BOUNDARIES } = await import('./reading-compaction.mjs');
     if (!COMPACTION_BOUNDARIES.includes(ackCompactionBoundary)) fail('READING_CLI_COMPACTION_ACK_MISMATCH');
   }
+  if (['next','resume','status'].includes(command) && isAbsolute(options['run-root'] ?? '')) {
+    const runRoot = resolve(options['run-root']);
+    const present = path => lstat(path).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; });
+    if (!await present(join(runRoot, 'control', 'science-state.json'))) {
+      const { readBatchJson } = await import('./reading-batch-summary.mjs');
+      const marker = await readBatchJson(join(runRoot, 'control', 'reading-intake.json')) ?? await readBatchJson(join(runRoot, 'reading-batch-run.json'));
+      if (marker?.intake_profile === 'reading-preparse-1.0') {
+        const { runReadingIntake } = await import('./reading-intake.mjs');
+        const result = await runReadingIntake(command, { vaultRoot: marker.vault_root, runRoot, sessionID: options['session-id'] });
+        process.stdout.write(JSON.stringify(result) + '\n');
+        return;
+      }
+    }
+  }
   // Check before opening a session: a dispatch intent persisted without an export target has no exit.
   if (['create','resume','next'].includes(command) && !options['export-dir']) throw new Error('READING_CLI_EXPORT_DIRECTORY_REQUIRED');
-  const inspection=['inspect-candidate','inspect-continuation','inspect-pause'].includes(command);
+  const inspection=['inspect-candidate','inspect-continuation','inspect-pause','inspect-repair-scope'].includes(command);
   if (inspection && options['runtime-input']) throw new Error('READING_CLI_READ_ONLY');
-  if (!inspection && !['create','resume','next','event','execute-external'].includes(command)) fail('READING_CLI_COMMAND_INVALID');
+  if (!inspection && !['create','resume','next','event','execute-external','amend-repair-scope'].includes(command)) fail('READING_CLI_COMMAND_INVALID');
+  if (command==='inspect-repair-scope' && (!options['run-root']
+    || Object.keys(options).some(key=>!['run-root','action-id'].includes(key)))) fail('READING_CLI_ARGUMENT_INVALID');
+  if (command==='amend-repair-scope' && (!options['run-root'] || !options.input
+    || Object.keys(options).some(key=>!['run-root','input'].includes(key)))) fail('READING_CLI_ARGUMENT_INVALID');
   if (command === 'execute-external' && (!options['run-root'] || !options['action-id']
     || Object.keys(options).some(key => !['run-root', 'action-id', 'runtime-input'].includes(key)))) fail('READING_CLI_EXTERNAL_INPUT_INVALID');
   const bytes = command === 'create' ? await inputBytes(options.input) : null;
   const input = bytes && JSON.parse(bytes.toString('utf8'));
   // Maintenance can recover a run whose frozen reading controller cannot load its checkpoint.
-  const eventBytes = command === 'event' && !options['raw-result'] && !options.source && !options['export-dir']
+  const eventBytes = (command === 'event' || command==='amend-repair-scope') && !options['raw-result'] && !options.source && !options['export-dir']
     ? await inputBytes(options.input) : null;
   const event = eventBytes && JSON.parse(eventBytes.toString('utf8'));
   const execution = command === 'create'
@@ -283,7 +297,11 @@ async function executeCommand({ command, options, input, execution, inspection, 
   } else if (command === 'inspect-pause') {
     result = await inspectReadingPause(session);
   } else if (inspection) {
-    result=await recordReadingEvent(session,{kind:command,...(options.revision ? {revision:Number(options.revision)} : {})});
+    result=await recordReadingEvent(session,{kind:command,...(options.revision ? {revision:Number(options.revision)} : {}),
+      ...(options['action-id'] ? {action_id:options['action-id']} : {})});
+  } else if (command==='amend-repair-scope') {
+    const amendment=cachedEvent ?? JSON.parse((await inputBytes(options.input)).toString('utf8'));
+    result=await recordReadingEvent(session,{kind:command,amendment});
   } else if (command === 'event') {
     const event=cachedEvent ?? JSON.parse((await inputBytes(options.input)).toString('utf8'));
     if (options['raw-result'] && options.source) throw new Error('READING_CLI_EVIDENCE_CONFLICT');

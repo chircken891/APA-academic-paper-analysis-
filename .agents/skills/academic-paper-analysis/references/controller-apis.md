@@ -1,6 +1,6 @@
 # 底层 Controller 接口与恢复
 
-本页保存底层调用合同，供工程排障及历史运行按需查阅。新运行先使用[会话执行入口](execution-and-recovery.md)。本文中的底层创建示例不能覆盖新会话的冻结绑定。
+新运行先按[会话执行入口](execution-and-recovery.md)完成来源识别和解析。以 `runReadingIntake` 的 `claim` 回执取得本篇 `intakeSessionID`、`scientificInput`、`sciencePayloads`、语言与预算，加入当前宿主证据后调用 `createReadingSession`。以下底层示例用于排障及按原合同恢复历史运行。
 
 # Bounded execution and recovery
 
@@ -66,7 +66,7 @@ Configured-reading 2.4 freezes `handoff_profile:'science-index-1.1'`; 2.2 and 2.
 
 ### Stage compaction reminders
 
-New runs freeze `compaction_policy:{profile:'boundary-reminders-3.0'}`. The four boundaries are Evidence acceptance, Methods and Results acceptance, before Writer and before first overall review. The session saves the pause identity before exposing the reminder and reuses it across processes. Present the message and prompt and wait for a new reply in that conversation. Submit `nextReadingAction(session, {pauseReply})` with the saved run, boundary and pause IDs. `inspectReadingPause(session)` reads the current pause and blocker. For CLI usage, reply evidence and frozen 2.0 compatibility see the [stage reply contract](execution-and-recovery.md#stage-compaction-reminders).
+New runs freeze `compaction_policy:{profile:'boundary-reminders-4.0'}`. Pause once after both Methods and Results have been accepted and once before the first overall review. Frozen 3.0 and 2.0 retain four boundaries. The session saves the pause identity before exposing the reminder and reuses it across processes. Present the message and prompt and wait for a new reply in that conversation. Submit `nextReadingAction(session, {pauseReply})` with the saved run, boundary and pause IDs. `inspectReadingPause(session)` reads the current pause and blocker. For CLI usage, reply evidence and frozen 2.0 compatibility see the [stage reply contract](execution-and-recovery.md#stage-compaction-reminders).
 
 The prompt retains design and evidence after Evidence, comparisons and limitations after Methods/Results, the integrated narrative before Writer, and the rendered candidate and review scope before the first overall review. Waiting consumes no executions. The host applies its automatic compaction threshold through `scripts/setup/apa-host-settings.mjs`.
 
@@ -253,6 +253,8 @@ let state = getReadingFirstState(controller);
 ### Route a repair to its owner
 
 New controls freeze `repair_routing:'owner-routed-1.0'`. New configured reviews mark each material issue with `repair_owner: writer|editor|renderer|science`; `affected_languages` describes impact, not repair authority. Split issues with different owners. Renderer issues list exact candidate-relative `affected_paths` from the reviewed notes/supportNotes. An explicit science issue needs the existing authorized `scientific_gap` recovery route; absent policy or budget remains a limit rather than a Writer task. Historical runs are committed evidence; their prompt hashes and accepted outputs are not rewritten.
+
+For reading-revision-1.4 use `inspect-repair-scope` and `amend-repair-scope` with the original action and current checkpoint. Keep the dispatched instruction immutable. Confirm the effective requirements and draft fingerprint through the role tool before submission. Local outcomes cite the assigned target and content fingerprints, including separate derived outcomes. See [scope and evidence](../../../../docs/apa-v3/reading-session.md).
 
 For renderer-only material issues, retain accepted Writer/Editor bytes, fix the renderer or its verified inputs, materialize a new candidate, then call `createReadingFirstReviewRequest({controller,presentation,renderRepair:true})`. For mixed issues, finish the Writer/Editor/science repairs that are actually required AND the renderer corrections before that same local review. The runtime checks that the named rendered files changed independently of Writer-only edits; this is evidence of a changed artifact, not proof that its content is correct. The local Verifier still judges the named defects. Do not spend the review slot while a known repair owner has not acted.
 

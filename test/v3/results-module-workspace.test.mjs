@@ -158,6 +158,52 @@ test('a panel correction identifies both rendered text and method/chart/map refe
   assert.equal(visual.chart_types[1].label.en, 'proportions');
 });
 
+test('1.3 图型文字改正后保留知识 ID 时，须把实际链接和原页交给复核', async () => {
+  const {validateScopedChartLinkDecisions} = await import('../../scripts/v3/reading-scoped-presentation-text.mjs');
+  const source_ref = { source_id:'main',locator:{kind:'pdf-page',page:5} };
+  const panel = {gap_id:'mislinked-measurement',visual_id:'fig-2',panel:'i'};
+  const chart = (panel, knowledge_id, label) => ({panel,knowledge_id,label:{en:label}});
+  const oldChart = chart('i','relative-ratio','Relative ratio');
+  const sibling = chart('j','relative-ratio','Relative ratio');
+  const assignment = {targets:[panel],visuals:[{visual_id:'fig-2',source_id:'main',page:5,chart_types:[oldChart,sibling]}],
+    existing_knowledge:[{id:'relative-ratio'},{id:'calibrated-count'}]};
+  const resolution = {gap_id:panel.gap_id,classification:'paper_fact',status:'recovered',source_refs:[source_ref]};
+  const inputs = {assignment,panelKeys:panel=>[panel ?? null],language:'en'};
+  const decision = {...panel,action:'retain',measurement_before:'Reported as a relative ratio',measurement_after:'Calibrated sensor counts',
+    basis:'The recorded definition covers the same measurement scale. Review the claim against the target.',source_ref};
+  const labelOnly = {resolutions:[resolution],presentation_text_corrections:[{...panel,
+    address:'visuals/fig-2/chart_types/0/label',before:'Relative ratio',after:'Calibrated sensor counts'}]};
+  assert.throws(()=>validateScopedChartLinkDecisions({...inputs,value:labelOnly}),error=>
+    error.code==='READING_FIRST_CHART_LINK_DECISION_INVALID'
+    && error.details.findings.some(row=>row.reason==='missing_panel_decision' && row.panel==='i'));
+  const [retained] = validateScopedChartLinkDecisions({...inputs,value:{...labelOnly,chart_link_decisions:[decision]}});
+  assert.deepEqual(retained.after,[{knowledge_id:'relative-ratio',label:'Calibrated sensor counts'}]);
+  assert.equal(retained.before[0].knowledge_id,retained.after[0].knowledge_id);
+  assert.deepEqual(retained.source_ref,source_ref);
+  assert.deepEqual(assignment.visuals[0].chart_types,[oldChart,sibling]);
+  const changes = {resolutions:[resolution],visual_corrections:[{visual_id:'fig-2',chart_types:[
+    chart('i','calibrated-count','Calibrated sensor counts'),sibling,
+  ]}]};
+  assert.throws(()=>validateScopedChartLinkDecisions({...inputs,value:{...changes,chart_link_decisions:[decision]}}),error=>
+    error.details.findings.some(row=>row.reason==='knowledge_ids_disagree' && row.expected_action==='replace'));
+  const replaced = {...decision,action:'replace',basis:'The calibrated-count definition describes the observed scale and relative-ratio is inapplicable.'};
+  assert.equal(validateScopedChartLinkDecisions({...inputs,value:{...changes,chart_link_decisions:[replaced]}})[0].after[0].knowledge_id,'calibrated-count');
+  assert.throws(()=>validateScopedChartLinkDecisions({...inputs,value:{...changes,chart_link_decisions:[replaced,{...replaced,panel:'j'}]}}),error=>
+    error.details.findings.some(row=>row.reason==='unassigned_or_unchanged_panel' && row.panel==='j'));
+  assert.throws(()=>validateScopedChartLinkDecisions({...inputs,value:{...changes,chart_link_decisions:[
+    {...replaced,source_ref:{...source_ref,locator:{kind:'pdf-page',page:6}}},
+  ]}}),error=>error.details.findings.some(row=>row.reason==='assigned_source_evidence_required'));
+  const synonym = {...labelOnly,presentation_text_corrections:[{...labelOnly.presentation_text_corrections[0],after:'Ratio relative to baseline'}],
+    chart_link_decisions:[{...decision,measurement_after:decision.measurement_before,basis:'Both wordings describe the same ratio to baseline.'}]};
+  assert.equal(validateScopedChartLinkDecisions({...inputs,value:synonym})[0].action,'retain');
+  const missing = {...panel,action:'unresolved',basis:'The available page does not identify the measurement used to draw this panel.'};
+  const explicitlyAssigned = {...inputs,assignment:{...assignment,targets:[{...panel,review_knowledge_link:true}]}};
+  assert.equal(validateScopedChartLinkDecisions({...explicitlyAssigned,value:{resolutions:[{...resolution,status:'unreported'}],
+    chart_link_decisions:[missing]}})[0].action,'unresolved');
+  assert.throws(()=>validateScopedChartLinkDecisions({...explicitlyAssigned,value:{...changes,chart_link_decisions:[missing]}}),error=>
+    error.details.findings.some(row=>row.reason==='unresolved_requires_unchanged_registration_and_missing_evidence'));
+});
+
 test('Evidence records the author abstract in the main source or a located explanation for absence', () => {
   const verify = source_abstract => assertEvidenceAbstract({ source_abstract }, [...sources, { id: 'supp', path: 'supp.pdf' }]);
   assert.doesNotThrow(() => verify({ status: 'reported', source: ref, text: 'Original abstract.' }));

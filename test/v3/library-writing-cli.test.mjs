@@ -46,3 +46,26 @@ test('A2 validate-result CLI rejects modified materials like the core function',
     assert.match(String(error.stdout) + String(error.stderr), /WQ_MATERIALS_CHANGED/);
   }
 });
+
+import { writingProjectFixture } from './helpers/topic-fixtures.mjs';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+test('export-refs shares project diagnostics, defaults to both and deduplicates cited papers', async t => {
+  const { inputs: { repoRoot, projectId }, projectPath, paper } = await writingProjectFixture(t);
+  const run = format => JSON.parse(execFileSync(process.execPath, [cli, 'export-refs', '--vault-root', repoRoot,
+    '--project-id', projectId, ...(format ? ['--format', format] : [])], { encoding: 'utf8' }));
+  const both = run('both');
+  assert.deepEqual(run(), both);
+  for (const format of ['ris', 'bibtex']) {
+    assert.deepEqual(run(format), both[format]);
+    assert.equal(both[format].model_calls, 0);
+    assert.deepEqual(both[format].diagnostics, [{ paper_id: paper.paper_id, code: 'author_list_incomplete' }]);
+  }
+  const path = join(repoRoot, projectPath);
+  await writeFile(path, (await readFile(path, 'utf8')).replaceAll(/#[^>]+>\)/g, '#missing>)'));
+  const changed = run();
+  assert.deepEqual(changed.bibtex.diagnostics, changed.ris.diagnostics);
+  assert.deepEqual(changed.ris.diagnostics.slice(0, 2).map(d => [d.code, d.reason, d.path, d.anchor]),
+    Array(2).fill(['WQ_PROJECT_CITATION_CHANGED', 'anchor_missing', paper.paths.en, 'missing']));
+});

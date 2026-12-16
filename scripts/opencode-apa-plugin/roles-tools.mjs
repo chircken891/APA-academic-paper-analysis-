@@ -1,14 +1,16 @@
 import { checkPageImageArguments, handleResultModuleTool, readRolePage, validateResultDraft } from './results-tools.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { controlFile } from './bridge-runtime.mjs';
+import { runKnowledgeRoleTool } from './bridge-review-worker.mjs';
 import { revisionFingerprint, revisionWork, nativeRevisionFingerprint, persistRevision, materializeRevision, applyFieldUpdates } from './role-revisions.mjs';
 import { translationLinkIssue } from './translation-links.mjs';
+import { supportsEvidenceRevision, supportsStrictRevision } from './revision-contracts.mjs';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
-import { authorizeRolePath, frozenPayload, normalizedPath, plainFile, roleError, samePath, validateRoleSource, within } from './roles-materials.mjs';
+import { authorizeRolePath, projectedRolePayload, normalizedPath, plainFile, roleError, samePath, validateRoleSource, within } from './roles-materials.mjs';
 
 const presentationCorrectionKeys = ['gap_id', 'visual_id', 'panel', 'address', 'before', 'after'];
 const presentationCorrectionShape = '每项只允许 ' + presentationCorrectionKeys.join('、') + ' 六个字段。';
@@ -248,6 +250,8 @@ async function restoreTranslationEnrichment(scope, args, assertFile) {
   return textResult({ status: changed ? 'updated' : 'unchanged', gap_ids });
 }
 
+const writerGapInstructions = '补核登记用 section_updates，每项可只填 section_id 和 gap_ids 数组。同一小节合并提交，每个 gap_id 只登记一次，从 target_sections 中选一个实际承载该结论的小节。插件自动取当前标题并保留其他登记，无需重写 enrichment_consumption。';
+
 export function roleInstructions(scope) {
   const overview = '先用 apa_reading_role 的 describe-assignment 查看本任务的指令、必读资料及指定产物。用 read-assignment 分页读取，下一页使用回执的 next 和 next_column。';
   if (!scope) return overview;
@@ -263,14 +267,20 @@ export function roleInstructions(scope) {
             ? '用 write-output 保存指定译稿。确认片段为正式译文后，单独调用 translation-checkpoint，参数仅填 operation。登记会锁定磁盘上所有已写片段，后续保持其内容，只补齐剩余 ID。'
             : '用 write-output 提交到登记的产物路径，content 填完整内容。';
   const completion = scope.draftPath
-    ? '普通 write 及 write-output 使用 draft_path。先保存待核对草稿，再调用 check-output。任务有逐项修订要求时，用 submit-output 提供 repair_declarations。仅 ready-for-collection 时交回主会话。'
+    ? (scope.structuredRevision ? '用 submit-output 更新获准字段并保存工作稿。' : '普通 write 及 write-output 使用 draft_path。先保存待核对草稿。')
+      + '调用 check-output 核对草稿。任务有逐项修订要求时，按回执补充 repair_declarations。仅 ready-for-collection 时交回主会话。'
     : '完成后交回主会话 collect。';
   if (scope.resultModules) return overview + '用 result-module-status 查询版本与缺失 ID，submit-result-module 提交单模块，assemble-results 从当前版本组装。' + completion;
   if (scope.revisionInstruction && !scope.translationFinalization) {
-    const fields = scope.role === 'translation' ? 'fragment 填 {collection,id,value}，collection 取 sections、knowledge_content 或 presentation_text。若派发时所有 ID 都已复用，省略 fragment 即可组装。'
-      : 'field_updates 填改动字段的 path 数组与 value。小节也可使用 section_updates。';
-    const draft = scope.role==='reading-editor' ? '若 describe-assignment 返回 draft_required，先用 write-output 写入首稿。' : '';
-    return overview + draft + '用 submit-output 分次提交，base_fingerprint 使用 revision_base 或上次 result_fingerprint。' + fields + completion;
+    const fields = scope.scienceRevision ? 'field_updates 只提交获准的补核、图表或面板对象。describe-assignment 的 science_revision_targets 给出各字段允许的 path。已收件的科学回执保持原样。'
+      : scope.role === 'translation' ? 'fragment 填 {collection,id,value}，collection 取 sections、knowledge_content 或 presentation_text。若派发时所有 ID 都已复用，省略 fragment 即可组装。'
+      : 'field_updates 填改动字段的 path 数组与 value。' + (scope.writerRevision ? writerGapInstructions : '');
+    const draft = scope.role==='reading-editor' && !scope.structuredRevision ? '若 describe-assignment 返回 draft_required，先用 write-output 写入首稿，再查询版本。' : '';
+    const staged = scope.draftPath && scope.role !== 'translation';
+    const recovery = staged && scope.role === 'reading-editor' && !scope.structuredRevision
+      ? '遇到 APA_ROLE_NATIVE_DRAFT_CHANGED 时，重新查询版本并核对草稿。确认保留该稿时，用 submit-output 仅传 base_fingerprint（revision_base）和 completion_fingerprint，再核对回执。' : '';
+    return overview + draft + '用 submit-output 分次提交，base_fingerprint 使用 revision_base 或上次 result_fingerprint。' + fields
+      + (staged ? '提交后只用 submit-output 修订。' + recovery + '完成后调用 check-output。有修订要求时用 submit-output 登记 repair_declarations。仅 ready-for-collection 时交回主会话。' : completion);
   }
   const draftCheck = !scope.draftPath && !scope.writerRevision && !scope.translationFinalization
     ? '若已用宿主 write 保存 output_path 的 JSON 草稿，调用 write-output 时只传该 path，即可核对语法并保留原文件。'
@@ -281,17 +291,18 @@ export function roleInstructions(scope) {
     + (scope.sources.length ? '需要核对原页时用 read-page，source 填登记的来源 ID。' : '') + completion;
 }
 
-function readTextWindow(path, bytes, { offset = 1, column = 1, limit = 2000 }) {
+function readTextWindow(path, bytes, { offset = 1, column = 1, limit = 2000 }, metadata = {}) {
   if (!Number.isSafeInteger(offset) || offset < 1 || !Number.isSafeInteger(column) || column < 1 ||
       !Number.isSafeInteger(limit) || limit < 1 || limit > 2000) throw roleError('APA_ROLE_OFFSET_INVALID');
   const lines = bytes.toString('utf8').split(/\r?\n/);
   if (column > (lines[offset - 1]?.length ?? 0) + 1) throw roleError('APA_ROLE_OFFSET_INVALID');
   const end = Math.min(offset - 1 + limit, lines.length);
-  let remaining = 16 * 1024 - escapedBytes(path) - 256;
+  let remaining = 16 * 1024 - escapedBytes(path) - escapedBytes(metadata) - 256;
   if (remaining < 8) throw roleError('APA_ROLE_RESULT_TOO_LARGE');
   const parts = [];
   const result = (next, nextColumn) => textResult({
     path, start: offset, column, next, next_column: next === null ? null : nextColumn, text: parts.join(''),
+    ...metadata,
   });
   for (let row = offset - 1; row < end; row++) {
     const start = row === offset - 1 ? column - 1 : 0;
@@ -318,13 +329,79 @@ function readTextWindow(path, bytes, { offset = 1, column = 1, limit = 2000 }) {
 async function writerRevisionPayload(scope, assertFile) {
   if (!scope.writerRevision) throw roleError('APA_ROLE_OPERATION_DENIED');
   await assertFile('read', scope.instruction);
-  const { payload } = await frozenPayload({ runRoot: scope.runRoot, request: { instruction_file: scope.writerRevision } });
+  const { payload } = await projectedRolePayload(rolePayloadInputs(scope, scope.writerRevision));
   return payload;
 }
 
+function rolePayloadInputs(scope, instruction = scope.instructionRef) {
+  return {runRoot:scope.runRoot,request:{instruction_file:instruction},codeRoot:scope.codeRoot,
+    action:{action_id:scope.actionID},repairScopeAmendments:scope.repairScopeAmendments};
+}
+
+const amendmentInput = scope => scope.repairScopeAmendments?.length
+  ? {repairScopeAmendments:scope.repairScopeAmendments,actionId:scope.actionID} : {};
+
 async function revisionPayload(scope,assertFile) {
   await assertFile('read',scope.instruction);
-  return (await frozenPayload({runRoot:scope.runRoot,request:{instruction_file:scope.revisionInstruction}})).payload;
+  return (await projectedRolePayload(rolePayloadInputs(scope,scope.revisionInstruction))).payload;
+}
+
+const scienceRevisionBase = (scope,payload) => payload.prior_view ?? payload.prior_editor ??
+  (scope.scienceRevision ? {run_id:scope.runId,role:scope.role,resolutions:[]} : undefined);
+
+function scienceRevisionTargets(payload) {
+  const visualIDs = new Set([
+    ...(payload.original_page_results_repair?.scope ?? []).flatMap(row=>row.visual_ids),
+    ...(payload.chart_registration?.visuals ?? []).map(row=>row.visual_id),
+    payload.original_page_chart_repair?.scope?.visual_id,
+  ].filter(Boolean));
+  const targets = payload.chart_registration?.targets ?? [];
+  return {
+    resolutions:(payload.gaps ?? []).map(row=>row.id),
+    visual_corrections:[...visualIDs],
+    presentation_text_corrections:(payload.chart_registration?.presentation_text_targets ?? []).map(row=>[row.gap_id,row.address].join('#')),
+    chart_link_decisions:targets.map(row=>[row.gap_id,row.visual_id,row.panel ?? 'figure'].join('#')),
+    ...(payload.original_page_chart_repair ? {chart_knowledge:['whole-object']} : {}),
+  };
+}
+
+function applyScienceRevision(draft,updates,payload) {
+  const targets = scienceRevisionTargets(payload);
+  const allowed = new Set();
+  for (const [field,ids] of Object.entries(targets)) {
+    for (const id of ids) allowed.add(JSON.stringify(field === 'chart_knowledge' ? [field] : [field,id]));
+  }
+  if (!Array.isArray(updates) || !updates.length) throw roleError('APA_ROLE_REVISION_FIELD_INVALID');
+  const seen = new Set();
+  const identity = {
+    resolutions:row=>row.gap_id, visual_corrections:row=>row.visual_id,
+    presentation_text_corrections:row=>[row.gap_id,row.address].join('#'),
+    chart_link_decisions:row=>[row.gap_id,row.visual_id,row.panel ?? 'figure'].join('#'),
+  };
+  for (const {path,value,...extra} of updates) {
+    const key = JSON.stringify(path);
+    const [field,id] = Array.isArray(path) ? path : [];
+    const validObject = value && typeof value === 'object' && !Array.isArray(value);
+    if (!allowed.has(key) || seen.has(key) || Object.keys(extra).length || value !== null && !validObject
+      || value !== null && identity[field] && identity[field](value)!==id) {
+      throw Object.assign(roleError('APA_ROLE_REVISION_FIELD_INVALID','提交对象必须对应冻结的补核、图表或面板。'),{
+        details:{field:id ? field+'['+id+']' : field ?? 'field_updates',actual:id,allowed_ids:targets[field] ?? Object.keys(targets)},
+      });
+    }
+    seen.add(key);
+    if (field === 'chart_knowledge') {
+      if (value === null) delete draft[field];
+      else draft[field]=structuredClone(value);
+      continue;
+    }
+    const collection = draft[field] ?? [];
+    const index = collection.findIndex(row=>identity[field](row)===id);
+    if (value === null && index >= 0) collection.splice(index,1);
+    if (value !== null && index >= 0) collection[index]=structuredClone(value);
+    if (value !== null && index < 0) collection.push(structuredClone(value));
+    if (field === 'resolutions' || collection.length) draft[field]=collection;
+    else delete draft[field];
+  }
 }
 
 async function revisionStatus(scope,args,assertFile) {
@@ -337,11 +414,21 @@ async function revisionStatus(scope,args,assertFile) {
       [['sections','completed_sections'],['knowledge','completed_knowledge'],['presentation_text','completed_presentation_text']].map(([name,key])=>
         [name,(payload['remaining_'+name] ?? []).filter(id=>!Object.hasOwn(manifest[key] ?? {},id))])) };
   }
-  const work = await revisionWork(scope,args.directory,payload.prior_view ?? payload.prior_editor);
-  return work ? {revision_base:work.version} : {draft_required:true};
+  const work = await revisionWork(scope,args.directory,scienceRevisionBase(scope,payload));
+  return work ? {revision_base:work.version,...(scope.scienceRevision ? {science_revision_targets:scienceRevisionTargets(payload)} : {})}
+    : {draft_required:true};
 }
 
 const bytesFingerprint = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+const rolePathMissing = path => lstat(path).then(() => false, error => error.code === 'ENOENT');
+function readIndexEntry({content_ref, ...target}, progress) {
+  const key = JSON.stringify(target.id !== undefined ? ['material',target.id] :
+    [target.review_receipt_fingerprint,target.issue_id,target.target_id]);
+  const previous = progress?.[key];
+  const page = previous?.content_fingerprint === content_ref.sha256 ? previous :
+    {read_state:previous ? 'changed' : 'unread'};
+  return {...target,content_fingerprint:content_ref.sha256,byte_length:content_ref.byte_length,...page};
+}
 const repairReceiptPath = scope => join(scope.runRoot,'control','repair-declarations',
   createHash('sha256').update(scope.actionID).digest('hex') + '.json');
 
@@ -362,6 +449,10 @@ export async function assertCheckedRoleOutput(scope, bytes) {
   if (!await plainFile(scope.draftPath) || receipt.draft_fingerprint !== bytesFingerprint(await readFile(scope.draftPath))) {
     throw roleError('APA_ROLE_DRAFT_CHANGED','草稿在上次检查后已变化，需重新核对。');
   }
+  if (scope.repairScopeAmendments?.length &&
+      receipt.repair_scope_fingerprint !== bytesFingerprint(JSON.stringify(scope.repairScopeAmendments))) {
+    throw roleError('APA_ROLE_REPAIR_SCOPE_CHANGED','本任务的范围已增补。请查看 describe-assignment 后重新提交当前草稿。');
+  }
   await validateResultDraft(scope,parseRoleOutput(bytes.toString('utf8'),scope));
 }
 
@@ -372,7 +463,11 @@ async function checkRoleOutput(scope, args, assertFile) {
   const edits = ['content','fragment','section_updates','field_updates'].filter(key=>args[key]!==undefined);
   if (edits.length) throw Object.assign(roleError('APA_ROLE_REVISION_FIELD_INVALID','先保存修改，再检查当前草稿。'),
     {details:{field:edits[0],conflicts:edits,example:{operation:'check-output'}}});
-  if (!await plainFile(scope.draftPath)) throw roleError('APA_ROLE_OUTPUT_MISSING');
+  if (!await plainFile(scope.draftPath)) {
+    throw Object.assign(roleError('APA_ROLE_OUTPUT_MISSING', '已登记草稿尚未生成。'), {details:{
+      field:'draft_path',path:scope.draftPath,next_operation:scope.structuredRevision ? 'submit-output' : 'write-output',
+    }});
+  }
   await assertFile('read',scope.draftPath);
   const before = await readFile(scope.draftPath);
   const value = parseRoleOutput(before.toString('utf8'),scope);
@@ -382,10 +477,10 @@ async function checkRoleOutput(scope, args, assertFile) {
   }
   if (scope.revisionInstruction && scope.role !== 'translation') {
     const payload = await revisionPayload(scope,assertFile);
-    const work = await revisionWork(scope,args.directory,payload.prior_view ?? payload.prior_editor);
-    if (work?.history.size && work.version !== fingerprint) {
+    const work = await revisionWork(scope,args.directory,scienceRevisionBase(scope,payload));
+    if ((work?.history.size || scope.structuredRevision && work) && work.version !== fingerprint) {
       return textResult({status:'rejected',code:'APA_ROLE_NATIVE_DRAFT_CHANGED',revision_base:work.version,
-        message:'草稿与最新定点提交不同。用 submit-output 按最新版本重交具体改动。'});
+        message:'草稿与最新定点提交不同。请调用 describe-assignment 核对版本和恢复说明。'});
     }
   }
   const declarations = args.repair_declarations ?? [];
@@ -394,18 +489,23 @@ async function checkRoleOutput(scope, args, assertFile) {
     {details:{field:'base_fingerprint',revision_base:fingerprint}});
   const previous = await existingRepairReceipt(scope);
   const draftFingerprint = bytesFingerprint(before);
-  const currentDeclarations = args.repair_declarations ?? (previous?.draft_fingerprint === draftFingerprint ? previous.declarations ?? [] : []);
+  let currentDeclarations = args.repair_declarations ?? (previous?.draft_fingerprint === draftFingerprint ? previous.declarations ?? [] : []);
   const validator = join(scope.codeRoot,'scripts','v3','reading-first-runtime.mjs');
   const check = fileURLToPath(new URL('./writer-application-check.mjs',import.meta.url));
   const checked = await runJson(scope.nodePath,[check,'--verify-output',validator],{
     runRoot:scope.runRoot,instruction:scope.instructionRef,view:value,role:scope.role,task:scope.task,runId:args.runId,declarations:currentDeclarations,
+    ...amendmentInput(scope),
+    ...(supportsStrictRevision(scope.revisionProfile) ? {infer_declarations:true} : {}),
   },scope.runRoot);
   if (checked.code) return textResult({status:'rejected',...checked,revision_base:fingerprint});
+  currentDeclarations = checked.declarations ?? currentDeclarations;
   await checkTranslationLocks(scope, before.toString('utf8'));
   await validateResultDraft(scope,value);
   const outputFingerprint = bytesFingerprint(JSON.stringify(value));
   const receipt = {format:'reading-repair-declarations-1.0',action_id:scope.actionID,task_id:scope.task.task_id,
-    artifact_fingerprint:outputFingerprint,draft_fingerprint:draftFingerprint,declarations:currentDeclarations};
+    artifact_fingerprint:outputFingerprint,draft_fingerprint:draftFingerprint,declarations:currentDeclarations,
+    ...(scope.repairScopeAmendments?.length
+      ? {repair_scope_fingerprint:bytesFingerprint(JSON.stringify(scope.repairScopeAmendments))} : {})};
   if (!await plainFile(scope.nativePath,{write:true}) || !before.equals(await readFile(scope.draftPath))) throw roleError('APA_ROLE_DRAFT_CHANGED');
   if (!isDeepStrictEqual(previous,receipt)) {
     const path = repairReceiptPath(scope);
@@ -415,22 +515,23 @@ async function checkRoleOutput(scope, args, assertFile) {
   const output = await readFile(scope.nativePath).catch(error => { if (error.code !== 'ENOENT') throw error; });
   if (!output || bytesFingerprint(output) !== outputFingerprint) await materializeRevision(scope,value);
   return textResult({status:'ready-for-collection',path:scope.nativePath,result_fingerprint:outputFingerprint,
-    revision_base:fingerprint,declarations:currentDeclarations.length});
+    revision_base:fingerprint,declarations:currentDeclarations.length,
+    ...(checked.baseline_fingerprint ? {baseline_fingerprint:checked.baseline_fingerprint} : {})});
 }
 
 // Native write has no compare-and-set argument. Once the role confirms a
 // version, only a versioned submission can advance it.
 export async function checkNativeRevision(scope,directory,content,{collect=false}={}) {
   if (!scope.revisionInstruction || scope.translationFinalization || scope.role==='translation') return;
-  const {payload} = await frozenPayload({runRoot:scope.runRoot,request:{instruction_file:scope.revisionInstruction}});
+  const {payload} = await projectedRolePayload(rolePayloadInputs(scope,scope.revisionInstruction));
   const work = await revisionWork(scope,directory,payload.prior_view ?? payload.prior_editor);
-  if (!work || !work.history.size && (collect || !payload.prior_editor && !payload.prior_view)) return;
+  if (!work || !work.history.size && (collect || scope.draftPath || !payload.prior_editor && !payload.prior_view)) return;
   const value = parseRoleOutput(content);
   if (work.history.size && revisionFingerprint(value)!==work.version) throw roleError('APA_ROLE_NATIVE_DRAFT_CHANGED','请使用最新确认版本及 submit-output 修改目标字段。');
   if (collect || work.history.size) return;
   const validator = join(scope.codeRoot,'scripts','v3','reading-first-runtime.mjs');
   const check = fileURLToPath(new URL('./writer-application-check.mjs',import.meta.url));
-  const checked = await runJson(scope.nodePath,[check,'--verify-revision',validator],{runRoot:scope.runRoot,instruction:scope.revisionInstruction,view:value},scope.runRoot);
+  const checked = await runJson(scope.nodePath,[check,'--verify-revision',validator],{runRoot:scope.runRoot,instruction:scope.revisionInstruction,view:value,...amendmentInput(scope)},scope.runRoot);
   if (checked.code) throw roleError(checked.code,JSON.stringify(checked));
 }
 
@@ -449,6 +550,16 @@ async function submitVersionedRevision(scope,args,assertFile) {
   const target = scope.draftPath ?? scope.nativePath;
   if (args.path && !samePath(normalizedPath(args.directory,args.path),target)) throw roleError('APA_ROLE_PATH_DENIED');
   const changes = ['content','section_updates','field_updates','fragment'].filter(key=>args[key]!==undefined);
+  const recover = args.completion_fingerprint !== undefined;
+  if (scope.structuredRevision && (recover || args.content !== undefined)) {
+    throw Object.assign(roleError('APA_ROLE_REVISION_FIELD_INVALID','修订需按已登记目标分次提交。'), {
+      details:{field:recover ? 'completion_fingerprint' : 'content',
+        allowed:scope.role === 'translation' ? ['fragment'] : scope.writerRevision ? ['section_updates','field_updates'] : ['field_updates']},
+    });
+  }
+  if (recover && (scope.role !== 'reading-editor' || !scope.draftPath || changes.length || args.repair_declarations !== undefined)) {
+    throw roleError('APA_ROLE_REVISION_FIELD_INVALID','恢复 Editor 草稿只传 base_fingerprint 和 completion_fingerprint。');
+  }
   if (scope.draftPath && args.repair_declarations !== undefined) {
     if (changes.length) throw Object.assign(roleError('APA_ROLE_REVISION_FIELD_INVALID','先提交改动，再使用当前版本登记修复声明。'),
       {details:{field:'repair_declarations',conflicts:changes}});
@@ -466,21 +577,36 @@ async function submitVersionedRevision(scope,args,assertFile) {
       {validator,input:payload,artifactRoot:scope.runRoot,task:scope.draftPath?{...scope.task,native_path:relative(scope.runRoot,target)}:scope.task,
         runId:args.runId,fragment:args.fragment,base_fingerprint:args.base_fingerprint},scope.runRoot));
   }
-  const work = await revisionWork(scope,args.directory,payload.prior_view ?? payload.prior_editor);
+  const work = await revisionWork(scope,args.directory,scienceRevisionBase(scope,payload));
   if (!work) throw roleError('APA_ROLE_EDITOR_DRAFT_REQUIRED');
-  const request = revisionFingerprint([scope.actionID,args.base_fingerprint,args.content,args.section_updates,args.field_updates]);
+  const request = revisionFingerprint(recover
+    ? [scope.actionID,args.base_fingerprint,'recover-editor-draft',args.completion_fingerprint]
+    : [scope.actionID,args.base_fingerprint,args.content,args.section_updates,args.field_updates]);
   const native = await nativeRevisionFingerprint(scope);
   const previous = work.history.get(request);
   if (previous) {
     if (previous.result_fingerprint === work.version && native !== work.version) {
-      if (native !== null && native !== previous.base_fingerprint) return textResult({status:'rejected',code:'APA_ROLE_NATIVE_DRAFT_CHANGED',revision_base:work.version});
+      if (native !== null && native !== previous.base_fingerprint && native !== previous.completion_fingerprint) return textResult({status:'rejected',code:'APA_ROLE_NATIVE_DRAFT_CHANGED',revision_base:work.version});
       await assertFile('edit',target);
       await materializeRevision({nativePath:target},work.value);
     }
     return textResult(previous);
   }
-  if (args.base_fingerprint !== work.version) return textResult({status:'rejected',code:'APA_ROLE_REVISION_STALE',revision_base:work.version});
-  if ((work.history.size || !payload.prior_editor && !payload.prior_view) && native !== work.version) return textResult({status:'rejected',code:'APA_ROLE_NATIVE_DRAFT_CHANGED',revision_base:work.version});
+  if (args.base_fingerprint !== work.version) return textResult({status:'rejected',code:'APA_ROLE_REVISION_STALE',revision_base:work.version,
+    ...(scope.structuredRevision ? {field:'base_fingerprint',actual:args.base_fingerprint,expected:work.version,
+      next_operation:'describe-assignment',latest_diff:[...work.history.values()].at(-1)?.changed_fields ?? [],
+      ...(scope.writerRevision ? {read_section_ids:allowedWriterSections(payload)} : {}),
+      ...(native ? {draft_path:target} : {})} : {})});
+  if (recover) {
+    if (!work.history.size || !native || native === work.version || native !== args.completion_fingerprint) {
+      return textResult({status:'rejected',code:'APA_ROLE_NATIVE_DRAFT_CHANGED',revision_base:work.version});
+    }
+    await assertFile('read',target);
+    const content = await readFile(target,'utf8');
+    if (revisionFingerprint(parseRoleOutput(content,scope)) !== native) throw roleError('APA_ROLE_NATIVE_DRAFT_CHANGED');
+    args = {...args,content};
+    changes.push('content');
+  } else if ((work.history.size || scienceRevisionBase(scope,payload) === undefined) && native !== work.version) return textResult({status:'rejected',code:'APA_ROLE_NATIVE_DRAFT_CHANGED',revision_base:work.version});
   let value = structuredClone(work.value);
   if (changes.length!==1 || changes[0]==='fragment') throw Object.assign(roleError('APA_ROLE_REVISION_FIELD_INVALID','选择一个提交字段。'), {
     details:{field:'submit-output',conflicts:changes,allowed:['content','section_updates','field_updates'],
@@ -488,25 +614,41 @@ async function submitVersionedRevision(scope,args,assertFile) {
   if (args.content !== undefined) value=parseRoleOutput(args.content);
   if (args.section_updates !== undefined) {
     if (!scope.writerRevision) throw roleError('APA_ROLE_OPERATION_DENIED');
-    applyWriterSectionUpdates(value,args.section_updates,scope.boundedWriter ? allowedWriterSections(payload) : undefined);
+    applyWriterSectionUpdates(value,args.section_updates,scope.boundedWriter ? allowedWriterSections(payload) : undefined,
+      scope.structuredRevision ? payload : undefined);
   }
-  if (args.field_updates !== undefined) applyFieldUpdates(value,args.field_updates);
+  if (args.field_updates !== undefined) {
+    if (scope.structuredRevision && scope.writerRevision && args.field_updates.some(row=>row?.path?.[0] === 'enrichment_consumption')) {
+      throw Object.assign(roleError('APA_ROLE_WRITER_UPDATES_INVALID', writerGapInstructions),{
+        details:{field:'enrichment_consumption',next_operation:'submit-output',allowed:['section_updates']},
+      });
+    }
+    if (scope.scienceRevision) applyScienceRevision(value,args.field_updates,payload);
+    else applyFieldUpdates(value,args.field_updates);
+    if (scope.structuredRevision && scope.writerRevision) syncWriterGapHeadings(work.value,value,allowedWriterSections(payload));
+  }
   if (scope.role==='reading-editor') value.views_fingerprint=payload.views_fingerprint;
   const validator = join(scope.codeRoot,'scripts','v3','reading-first-runtime.mjs');
   const check = fileURLToPath(new URL('./writer-application-check.mjs', import.meta.url));
-  const checked = await runJson(scope.nodePath,[check,'--verify-revision',validator],
-    {runRoot:scope.runRoot,instruction:scope.revisionInstruction,view:value,partial:true},scope.runRoot);
+  const checked = scope.scienceRevision ? {} : await runJson(scope.nodePath,[check,'--verify-revision',validator],
+    {runRoot:scope.runRoot,instruction:scope.revisionInstruction,view:value,partial:true,...amendmentInput(scope)},scope.runRoot);
   const pendingDependency = scope.draftPath && (checked.code === 'RF_OBSIDIAN_KNOWLEDGE_APPLICATION_INVALID'
     || checked.code === 'READING_FIRST_VIEW_LAYOUT_INVALID' || checked.code?.startsWith('READING_FIRST_EDITOR_'));
-  if (checked.code && !pendingDependency) return textResult({status:'rejected',...checked,revision_base:work.version});
+  if (checked.code && !pendingDependency) {
+    const gapConflict = scope.writerRevision && checked.fields?.some(field=>typeof field==='string' && field.startsWith('enrichment_consumption'));
+    return textResult({status:'rejected',...checked,revision_base:work.version,
+      ...(gapConflict ? {instructions:writerGapInstructions} : {})});
+  }
   const receipt = {status:scope.draftPath || checked.pending_gap_ids ? 'saved' : 'ready-for-collection',run_id:args.runId,action_id:scope.actionID,
     base_fingerprint:work.version,result_fingerprint:revisionFingerprint(value),
+    ...(recover ? {completion_fingerprint:native} : {}),
     changed_fields:args.field_updates?.map(row=>row.path) ?? checked.changed_fields,
     ...(checked.pending_gap_ids ? {pending_gap_ids:checked.pending_gap_ids} : {}),
     ...(pendingDependency ? {pending_dependencies:[checked]} : {}),
     pending_review_issues:(payload.review_issue_refs ?? []).map(({issue_id,review_receipt_fingerprint})=>({issue_id,review_receipt_fingerprint})),
     input_bytes:Buffer.byteLength(JSON.stringify(args.field_updates ?? args.section_updates ?? args.content)),
     output_bytes:Buffer.byteLength(JSON.stringify(value))};
+  if (recover && await nativeRevisionFingerprint(scope) !== native) throw roleError('APA_ROLE_NATIVE_DRAFT_CHANGED');
   await persistRevision(work,scope,request,value,receipt,assertFile);
   return textResult(receipt);
 }
@@ -516,31 +658,120 @@ function writerIssues({ issues, language }) {
     && (!issue.affected_languages?.length || issue.affected_languages.includes(language)));
 }
 
+export function writerKnowledgeOrigins(payload) {
+  const origins = new Map();
+  const add = (id, origin) => origins.set(id,[...(origins.get(id) ?? []),origin]);
+  for (const id of new Set(payload.writer_repair_scope.knowledge_ids ?? [])) add(id,{kind:'direct-assignment'});
+  const applicable = writerIssues(payload);
+  const refs = writerIssues({...payload,issues:payload.review_issue_refs ?? []});
+  for (const ref of refs) {
+    const {issue_id,review_receipt_fingerprint,review_round} = ref;
+    for (const id of new Set(ref.repair_scope.knowledge_ids ?? [])) {
+      if (!applicable.some(row => row.detail === ref.detail && row.repair_owner === ref.repair_owner &&
+          row.repair_scope.knowledge_ids?.includes(id))) continue;
+      const requirements = (payload.repair_requirements ?? []).filter(row =>
+        row.issue_id === issue_id && row.review_receipt_fingerprint === review_receipt_fingerprint &&
+        row.target?.kind === 'knowledge' && row.target.id === id &&
+        (!row.target.language || row.target.language === payload.language));
+      add(id,{kind:'material-issue',issue_id,review_receipt_fingerprint,review_round,
+        requirement_ids:[...new Set(requirements.map(row=>row.requirement_id))]});
+    }
+  }
+  for (const issue of applicable) {
+    for (const id of new Set(issue.repair_scope.knowledge_ids ?? [])) {
+      if (refs.some(ref=>ref.detail===issue.detail && ref.repair_owner===issue.repair_owner &&
+          ref.repair_scope.knowledge_ids?.includes(id))) continue;
+      add(id,{kind:'material-issue',issue_index:payload.issues.indexOf(issue),repair_owner:issue.repair_owner,
+        receipt_reference:'unavailable',requirement_ids:[]});
+    }
+  }
+  return [...origins].map(([id,sources])=>({id,sources}));
+}
+
+export function writerAssignedKnowledgeIds(payload) {
+  return [...new Set([...(payload.writer_repair_scope.knowledge_ids ?? []),
+    ...writerIssues(payload).flatMap(issue => issue.repair_scope.knowledge_ids ?? [])])];
+}
+
 function allowedWriterSections(payload) {
   return [...new Set(writerIssues(payload).flatMap(issue=>issue.repair_scope.section_ids))];
 }
 
-function applyWriterSectionUpdates(view, updates, allowed) {
+function syncWriterGapHeadings(before, after, allowed) {
+  const sections = new Map();
+  for (const section of before.sections) {
+    if (sections.has(section.heading)) sections.set(section.heading,null);
+    else sections.set(section.heading,section.id);
+  }
+  for (const row of after.enrichment_consumption ?? []) {
+    const id = sections.get(row.section_heading);
+    if (!id || !allowed.includes(id)) continue;
+    const current = after.sections.find(section=>section.id===id);
+    if (current) row.section_heading = current.heading;
+  }
+}
+
+function applyWriterSectionUpdates(view, updates, allowed, payload) {
   if (!Array.isArray(updates) || !updates.length) throw roleError('APA_ROLE_WRITER_UPDATES_INVALID');
+  const before = payload && structuredClone(view);
   const edited = new Set(), consumed = new Map((view.enrichment_consumption ?? []).map(row => [row.gap_id, row]));
   const addedGaps = new Set();
   for (const [index, update] of updates.entries()) {
-    const { section_id, heading, paragraphs, gap_ids = [] } = update;
+    const { section_id, heading, paragraphs, gap_ids = [] } = update ?? {};
     if (allowed && (!allowed.includes(section_id) || Object.keys(update).some(key => !['section_id','heading','paragraphs','gap_ids'].includes(key)))) {
       throw Object.assign(roleError('APA_ROLE_WRITER_UPDATES_INVALID'),{details:{field:`section_updates[${index}]`,allowed_ids:allowed,
         allowed:['section_id','heading','paragraphs','gap_ids']}});
     }
     const section = view.sections.find(row => row.id === section_id);
-    if (!section || edited.has(section_id) || paragraphs === undefined && heading === undefined && !gap_ids.length) {
+    if (!section || edited.has(section_id) || !Array.isArray(gap_ids) || paragraphs === undefined && heading === undefined && !gap_ids.length) {
       throw roleError('APA_ROLE_WRITER_UPDATES_INVALID');
     }
     edited.add(section_id);
     if (heading !== undefined) section.heading = heading;
     if (paragraphs !== undefined) section.paragraphs = paragraphs;
-    for (const gap_id of gap_ids) {
-      if (addedGaps.has(gap_id)) throw roleError('APA_ROLE_WRITER_UPDATES_INVALID');
-      addedGaps.add(gap_id);
-      consumed.set(gap_id, { ...consumed.get(gap_id), gap_id, section_heading: section.heading });
+    if (!payload) {
+      for (const gap_id of gap_ids) {
+        if (addedGaps.has(gap_id)) throw roleError('APA_ROLE_WRITER_UPDATES_INVALID');
+        addedGaps.add(gap_id);
+        consumed.set(gap_id, { ...consumed.get(gap_id), gap_id, section_heading: section.heading });
+      }
+    }
+  }
+  if (payload) {
+    syncWriterGapHeadings(before,view,allowed);
+    const permitted = new Set([...payload.writer_repair_scope.enrichment_gap_ids ?? [],
+      ...writerIssues(payload).map(issue=>issue.scientific_gap?.id).filter(Boolean)]);
+    const aliases = new Map((payload.enrichment_context?.gap_aliases ?? []).map(({alias,canonical})=>[alias,canonical]));
+    for (const gap of permitted) if (aliases.has(gap)) permitted.add(aliases.get(gap));
+    for (const {section_id,gap_ids = []} of updates) {
+      for (const id of gap_ids) {
+        const gap_id = aliases.get(id) ?? id;
+        const answer = payload.enrichment_context?.resolutions?.find(row=>row.gap_id===gap_id && row.status==='recovered');
+        const section = view.sections.find(row=>row.id===section_id);
+        const old = before.enrichment_consumption?.find(row=>row.gap_id===gap_id);
+        const origins = old ? before.sections.filter(row=>row.heading===old.section_heading) : [];
+        const fail = (message, extra = {}) => {
+          throw Object.assign(roleError('APA_ROLE_WRITER_UPDATES_INVALID',message),{details:{
+            field:'enrichment_consumption['+gap_id+'].section_heading',gap_id,requested_section_id:section_id,
+            actual:old?.section_heading,allowed_ids:allowed,...extra,
+          }});
+        };
+        if (addedGaps.has(gap_id) || !permitted.has(gap_id) || !answer) fail('补核登记须属于当前已恢复且获准的目标，每项登记一次。');
+        const targets = (answer.target_sections ?? []).flatMap(target=>{
+          const idMatch = view.sections.find(row=>row.id===target);
+          return idMatch ? [idMatch.id] : view.sections.filter(row=>row.heading===target).map(row=>row.id);
+        });
+        if (!targets.includes(section_id) || !section.paragraphs.some(paragraph=>typeof paragraph === 'string' && paragraph.trim())) {
+          fail('请选择获准且已写入正文的承载小节。',{allowed_ids:targets.filter(id=>allowed.includes(id))});
+        }
+        if (old && (origins.length !== 1 || !allowed.includes(origins[0].id))) {
+          fail('已有登记留在原位置，需由负责原小节的 Writer 按原范围处理。',{
+            previous_section_ids:origins.map(row=>row.id),next_owner:'writer',
+          });
+        }
+        addedGaps.add(gap_id);
+        consumed.set(gap_id,{...consumed.get(gap_id),gap_id,section_heading:section.heading});
+      }
     }
   }
   if (addedGaps.size) view.enrichment_consumption = [...consumed.values()];
@@ -548,7 +779,14 @@ function applyWriterSectionUpdates(view, updates, allowed) {
 }
 
 export async function runRoleTool(scope, operation, args, assertFile) {
+  if (['search-knowledge','read-knowledge','compare-knowledge'].includes(operation)) {
+    return textResult(await runKnowledgeRoleTool(scope,operation,args,assertFile));
+  }
   if (operation === 'check-output') return checkRoleOutput(scope,args,assertFile);
+  if (scope.structuredRevision && operation === 'write-output') {
+    throw Object.assign(roleError('APA_ROLE_STRUCTURED_REVISION_REQUIRED','请在当前任务内用 submit-output 更新获准目标。'),
+      {details:{field:'operation',next_operation:'submit-output'}});
+  }
   if (scope.draftPath && operation === 'submit-output' && !scope.revisionInstruction) {
     if (args.content !== undefined || args.section_updates !== undefined || args.field_updates !== undefined || args.fragment !== undefined) {
       throw roleError('APA_ROLE_REVISION_FIELD_INVALID','先用 write-output 保存草稿，然后用 submit-output 登记当前版本的修复声明。');
@@ -580,19 +818,56 @@ export async function runRoleTool(scope, operation, args, assertFile) {
     if (!Number.isSafeInteger(start) || start < 1) throw roleError('APA_ROLE_OFFSET_INVALID');
     const paths = [...new Set(scope.reads)];
     const readable = paths.slice(start - 1, start + 18);
+    const currentRevision = supportsStrictRevision(scope.revisionProfile);
+    const materialStart = args.material_offset ?? 1;
+    if (!Number.isSafeInteger(materialStart) || materialStart < 1) throw roleError('APA_ROLE_OFFSET_INVALID');
+    const evidenceRevision = supportsEvidenceRevision(scope.revisionProfile);
+    const checklistStart = args.checklist_offset ?? 1;
+    if (!Number.isSafeInteger(checklistStart) || checklistStart < 1) throw roleError('APA_ROLE_OFFSET_INVALID');
+    const checklist = scope.reviewChecklist ?? [];
+    const checklistPage = checklist.slice(checklistStart-1,checklistStart+3);
+    const materialIndex = [...(scope.reviewMaterials ?? []), ...(scope.reviewReadTargets ?? [])];
+    const materialPage = materialIndex.slice(materialStart - 1, materialStart + (evidenceRevision ? 7 : 19));
+    const listPaths = currentRevision ? await Promise.all(readable.map(async path => ({
+      path, state: await plainFile(path) ? scope.acceptedReads?.some(ref=>samePath(path,ref)) ? 'accepted' : 'readable'
+        : await rolePathMissing(path) ? 'not_generated' : 'unavailable',
+    }))) : [];
     const writer = scope.writerRevision && await writerRevisionPayload(scope, assertFile);
+    const origins = writer && evidenceRevision ? writerKnowledgeOrigins(writer) : [];
+    if (writer && args.knowledge_id !== undefined) {
+      if (!evidenceRevision || !writerAssignedKnowledgeIds(writer).includes(args.knowledge_id)) throw roleError('APA_ROLE_WRITER_KNOWLEDGE_DENIED');
+      return textResult({role:scope.role,task_id:scope.task.task_id,knowledge_id:args.knowledge_id,
+        sources:origins.find(row=>row.id===args.knowledge_id)?.sources ?? [], language:writer.language});
+    }
     return textResult({
       role: scope.role, task_id: scope.task.task_id, instruction_path: scope.instruction,
       output_path: scope.draftPath ?? scope.nativePath, ...(scope.draftPath ? {draft_path:scope.draftPath,accepted_path:scope.nativePath} : {}),
-      writable_paths: scope.translationFinalization ? [] : scope.writes, reference_documents: scope.referenceDocuments ?? [],
+      writable_paths: scope.translationFinalization || scope.structuredRevision ? [] : scope.writes, reference_documents: scope.referenceDocuments ?? [],
+      ...(currentRevision ? {path_states:listPaths, ...(scope.draftPath ? {output_states:[
+        {path:scope.draftPath,state:await plainFile(scope.draftPath) ? 'draft' : 'not_generated',
+          submit_with:scope.structuredRevision ? 'submit-output' : 'write-output',read_with:'read-assignment'},
+        {path:scope.nativePath,state:await plainFile(scope.nativePath) ? 'pending_collection' : 'submission_only'}]} : {})} : {}),
       instructions: roleInstructions(scope),
       ...(scope.writerLayout ? { writer_layout: scope.writerLayout,
         writer_instructions: '沿用目录的小节 id 和 module_id，保留结果模块与导图引用的小节。knowledge_content 为数组，逐个覆盖所列知识 ID，应用小节同步正文链接或 placements.knowledge。已有初稿用 write-output 传 path 和 field_updates 修改指定字段，按 changed_fields 核对。' } : {}),
       ...(localized ? await revisionStatus(scope,args,assertFile) : {}),
       ...(scope.draftPath && await plainFile(scope.draftPath) ? {completion_fingerprint:await nativeRevisionFingerprint(scope)} : {}),
       ...(scope.repairRequirements?.length ? {repair_requirements:scope.repairRequirements} : {}),
-      ...(scope.reviewReadTargets?.length ? {review_read_targets:scope.reviewReadTargets.map(({content_ref,...target})=>target),
+      ...(scope.reviewReadTargets?.length && !currentRevision ? {review_read_targets:scope.reviewReadTargets.map(({content_ref,...target})=>target),
         review_read_instructions:'read-assignment 传 review_receipt_fingerprint、issue_id、target_id 和 reason，可按回执续页。'} : {}),
+      ...(currentRevision && scope.role === 'independent-verifier' ? {
+        review_materials:materialPage.filter(row=>row.id !== undefined).map(row=>readIndexEntry(row,scope.readProgress)),
+        review_read_targets:materialPage.filter(row=>row.target_id !== undefined).map(row=>readIndexEntry(row,scope.readProgress)),
+        review_material_count:materialIndex.length,
+        next_material_offset:materialStart - 1 + materialPage.length < materialIndex.length ? materialStart + materialPage.length : null,
+        review_read_instructions:'read-assignment 传 material_id 或 review_receipt_fingerprint、issue_id、target_id，注明 reason。续页沿用回执的 content_fingerprint、next 和 next_column。',
+      } : {}),
+      ...(evidenceRevision && scope.role==='independent-verifier' ? {
+        review_checklist:checklistPage, review_checklist_count:checklist.length,
+        next_checklist_offset:checklistStart-1+checklistPage.length<checklist.length ? checklistStart+checklistPage.length : null,
+        review_sources:scope.reviewSources, baseline_fingerprint:scope.evidenceBaseline,
+      } : {}),
+      ...(scope.knowledgeCatalog ? {knowledge_catalog:scope.knowledgeCatalog} : {}),
       readable_paths: readable, next: start - 1 + readable.length < paths.length ? start + readable.length : null,
       ...(scope.integrationManifest ? { visual_handoff_instructions: '写完草稿后调用 sync-visual-handoff，从已验收的 Results 清单按 id 和 path 同步每张图的 source_id、locator 及清单引用。导图节点和步骤连线的 label 使用原文语言对象，工具按冻结语言补齐纯字符串的语言键。修改整合草稿的已有字段时，用 write-output 传 output_path 对应的 path 和 field_updates，核对 changed_fields。' } : {}),
       ...(scope.translationLinkRepair ? { translation_link_repair: { ...scope.translationLinkRepair.rejection,
@@ -601,7 +876,12 @@ export async function runRoleTool(scope, operation, args, assertFile) {
       ...(writer ? { writer_revision: {
         issues: writerIssues(writer),
         enrichment_resolutions: writer.enrichment_context?.resolutions ?? [],
-        knowledge_ids: writer.writer_repair_scope.knowledge_ids ?? [],
+        knowledge_ids: writerAssignedKnowledgeIds(writer),
+        ...(evidenceRevision ? {
+          knowledge_target_origins:Object.fromEntries(origins.slice(0,8).map(({id,sources})=>[id,sources])),
+          knowledge_origin_count:origins.length,
+          knowledge_origin_lookup:'describe-assignment 传 knowledge_id 核对一个 ID 的全部归属。',
+        } : {}),
       }, writer_revision_instructions: localized ? '用 read-assignment 读取最新确认的小节。先传 revision_base 作为 base_fingerprint，再用 section_updates 或 field_updates 提交，后续使用 result_fingerprint。' : '用 read-assignment 和 section_id 读取该小节的冻结基线。只修改小节时，用 submit-output 的 section_updates 提交改动，每项含 section_id、改后的 heading 或 paragraphs。引用补核结论时，在实际承载结论的小节填写 gap_ids。引擎沿用基线的其他字段。需要调整知识内容或展示位置时，提交完整 JSON。通过后交回主会话验收。' } : {}),
       ...(scope.readTrees?.length ? { readable_trees: scope.readTrees } : {}),
       ...(scope.writeTrees?.length ? { writable_trees: scope.writeTrees } : {}),
@@ -611,6 +891,24 @@ export async function runRoleTool(scope, operation, args, assertFile) {
         message: '无法根据原登记动作核验更新后的材料范围。本子会话仅可使用原已登记的文件和操作。' } : {}),
       sources: scope.sources.map(({ id, page, pages }) => ({ id, ...(pages ? { pages } : page === undefined ? {} : { page }) })),
     });
+  }
+
+  if (operation === 'read-assignment' && args.knowledge_id !== undefined) {
+    if (!scope.writerRevision || !supportsEvidenceRevision(scope.revisionProfile) ||
+        ['path','section_id','target_id','material_id'].some(key=>args[key]!==undefined)) {
+      throw roleError('APA_ROLE_WRITER_KNOWLEDGE_DENIED');
+    }
+    const writer = await writerRevisionPayload(scope,assertFile);
+    if (!writerAssignedKnowledgeIds(writer).includes(args.knowledge_id)) throw roleError('APA_ROLE_WRITER_KNOWLEDGE_DENIED');
+    const work = await revisionWork(scope,args.directory,writer.prior_view);
+    const row = (work?.value ?? writer.prior_view)?.knowledge_content?.find(item=>item.id===args.knowledge_id);
+    const bytes = Buffer.from(JSON.stringify(row ?? null,null,2));
+    const fingerprint = bytesFingerprint(bytes);
+    if ((args.offset > 1 || args.column > 1 || args.content_fingerprint !== undefined) && args.content_fingerprint !== fingerprint) {
+      throw Object.assign(roleError('APA_ROLE_REVISION_STALE'),{details:{field:'content_fingerprint',expected:fingerprint}});
+    }
+    return readTextWindow(args.knowledge_id,bytes,args,{knowledge_id:args.knowledge_id,
+      content_fingerprint:fingerprint,...(work ? {revision_base:work.version} : {})});
   }
 
   if (operation === 'submit-output') {
@@ -644,43 +942,62 @@ export async function runRoleTool(scope, operation, args, assertFile) {
   }
 
   if (operation === 'read-assignment' && args.section_id !== undefined) {
-    if (args.path !== undefined || args.target_id !== undefined) throw Object.assign(roleError('APA_ROLE_WRITER_SECTION_DENIED','path、section_id、target_id 只能传一种。'),
-      {details:{field:'section_id',conflicts:['path','target_id'].filter(key=>args[key]!==undefined)}});
+    if (args.path !== undefined || args.target_id !== undefined || args.material_id !== undefined) throw Object.assign(roleError('APA_ROLE_WRITER_SECTION_DENIED','只传一种材料定位。'),
+      {details:{field:'section_id',conflicts:['path','target_id','material_id'].filter(key=>args[key]!==undefined)}});
     const payload = await writerRevisionPayload(scope, assertFile);
     const working = localized ? (await revisionWork(scope,args.directory,payload.prior_view)).value : payload.prior_view;
     const section = working.sections.find(row => row.id === args.section_id);
     const allowed = allowedWriterSections(payload);
-    if (scope.boundedWriter && (!section || !allowed.includes(section.id))) {
+    if (scope.boundedWriter && !supportsStrictRevision(scope.revisionProfile) && (!section || !allowed.includes(section.id))) {
       throw Object.assign(roleError(section ? 'APA_ROLE_WRITER_SECTION_OUT_OF_SCOPE' : 'APA_ROLE_WRITER_SECTION_UNKNOWN'), {
         details:{field:'section_id',allowed_ids:allowed,example:{operation:'read-assignment',section_id:allowed[0] ?? '<目标 ID>'}},
       });
     }
-    if (!section || !allowed.includes(section.id)) {
+    if (!section || !supportsStrictRevision(scope.revisionProfile) && !allowed.includes(section.id)) {
       throw roleError('APA_ROLE_WRITER_SECTION_DENIED');
     }
     return readTextWindow(scope.instruction, Buffer.from(JSON.stringify(section, null, 2)), args);
   }
 
-  if (operation === 'read-assignment' && args.target_id !== undefined) {
-    if (args.path !== undefined || typeof args.reason !== 'string' || !args.reason.trim() || args.reason.length > 512) {
-      throw Object.assign(roleError('APA_ROLE_REVIEW_READ_INPUT_INVALID'),{details:{field:args.path === undefined ? 'reason' : 'path'}});
+  if (operation === 'read-assignment' && (args.target_id !== undefined || args.material_id !== undefined)) {
+    const material = args.material_id !== undefined;
+    const conflictingField = ['path', ...(material ? ['target_id','issue_id','review_receipt_fingerprint'] : [])].find(key=>args[key] !== undefined);
+    if (conflictingField || typeof args.reason !== 'string' || !args.reason.trim() || args.reason.length > 512) {
+      throw Object.assign(roleError('APA_ROLE_REVIEW_READ_INPUT_INVALID'),{details:{field:conflictingField ?? 'reason'}});
     }
-    const target = scope.reviewReadTargets?.find(row=>row.target_id===args.target_id
+    const target = material ? scope.reviewMaterials?.find(row=>row.id===args.material_id) :
+      scope.reviewReadTargets?.find(row=>row.target_id===args.target_id
       && row.issue_id===args.issue_id && row.review_receipt_fingerprint===args.review_receipt_fingerprint);
     if (!target) throw Object.assign(roleError('APA_ROLE_REVIEW_READ_TARGET_DENIED'),{
-      details:{field:'target_id',allowed_ids:(scope.reviewReadTargets ?? []).filter(row=>row.issue_id===args.issue_id
-        && row.review_receipt_fingerprint===args.review_receipt_fingerprint).map(row=>row.target_id)},
+      details:{field:material ? 'material_id' : 'target_id',next_operation:'describe-assignment',
+        ...(!material ? {allowed_ids:(scope.reviewReadTargets ?? []).filter(row=>row.issue_id===args.issue_id
+          && row.review_receipt_fingerprint===args.review_receipt_fingerprint).map(row=>row.target_id)} : {})},
     });
     const { content_ref:ref } = target;
+    const object = material ? {material_id:target.id} : {target_id:target.target_id,issue_id:target.issue_id};
+    const changed = () => Object.assign(roleError('APA_ROLE_REVIEW_READ_TARGET_CHANGED'),{details:{...object,
+      content_fingerprint:ref.sha256,next_operation:'describe-assignment'}});
     const path = normalizedPath(scope.runRoot,ref.path);
-    if (!within(scope.runRoot,path) || !await plainFile(path)) throw roleError('APA_ROLE_REVIEW_READ_TARGET_CHANGED');
+    if (!within(scope.runRoot,path)) throw roleError('APA_ROLE_REVIEW_READ_TARGET_DENIED');
+    const continuing = supportsEvidenceRevision(scope.revisionProfile) && (args.offset > 1 || args.column > 1);
+    if ((continuing || args.content_fingerprint !== undefined) && args.content_fingerprint !== ref.sha256) {
+      throw Object.assign(roleError('APA_ROLE_REVIEW_READ_TARGET_CHANGED'),{details:{...object,
+        field:'content_fingerprint',expected:ref.sha256,next_operation:'describe-assignment'}});
+    }
+    if (!await plainFile(path)) {
+      if (await rolePathMissing(path) && supportsStrictRevision(scope.revisionProfile)) {
+        throw Object.assign(roleError('APA_ROLE_REVIEW_READ_TARGET_MISSING'),{details:{...object,read_state:'unavailable',content_fingerprint:ref.sha256,
+          next_operation:'describe-assignment',message:'已登记材料无法读取。先核对同一任务内可用的相关材料，仍不足时记录待核。'}});
+      }
+      throw changed();
+    }
     await assertFile('read',path);
     const bytes = await readFile(path);
-    if (bytes.length !== ref.byte_length || bytesFingerprint(bytes) !== ref.sha256) throw roleError('APA_ROLE_REVIEW_READ_TARGET_CHANGED');
-    return readTextWindow(args.target_id, bytes,args);
+    if (bytes.length !== ref.byte_length || bytesFingerprint(bytes) !== ref.sha256) throw changed();
+    return readTextWindow(args.material_id ?? args.target_id, bytes,args,{...object,content_fingerprint:ref.sha256,byte_length:ref.byte_length});
   }
 
-  if (operation === 'read-assignment' && scope.boundedWriter
+  if (operation === 'read-assignment' && scope.boundedWriter && !supportsStrictRevision(scope.revisionProfile)
     && (args.path === undefined || samePath(normalizedPath(args.directory,args.path),scope.instruction))) {
     const payload = await writerRevisionPayload(scope,assertFile);
     const {prior_view,view_receipts,...rest} = payload;
@@ -697,6 +1014,10 @@ export async function runRoleTool(scope, operation, args, assertFile) {
     if (writing && scope.translationFinalization) throw roleError('APA_ROLE_TRANSLATION_FINALIZE_SCOPE');
     const path = normalizedPath(args.directory, writing ? args.path ?? scope.draftPath : args.path ?? scope.instruction);
     if (!await authorizeRolePath(args.directory, scope, path, { write: writing })) {
+      if (!writing && supportsStrictRevision(scope.revisionProfile)
+          && scope.reads.some(allowed=>samePath(allowed,path)) && await rolePathMissing(path)) {
+        throw Object.assign(roleError('APA_ROLE_READ_NOT_GENERATED'),{details:{field:'path',path,next_operation:'describe-assignment'}});
+      }
       const reason = writing ? '该路径不属于本任务的可写产物。' : '该路径不属于本任务的可读文件，或文件无法核对。';
       throw roleError('APA_ROLE_PATH_DENIED', reason + '请用 describe-assignment 查看已登记路径。');
     }
@@ -736,7 +1057,7 @@ export async function runRoleTool(scope, operation, args, assertFile) {
       } else if (extension === '.json') {
         parseRoleOutput(args.content, samePath(path,scope.draftPath ?? scope.nativePath) ? scope : undefined);
       }
-      if (localized && samePath(path,scope.nativePath)) await checkNativeRevision(scope,args.directory,args.content);
+      if (localized && samePath(path,scope.draftPath ?? scope.nativePath)) await checkNativeRevision(scope,args.directory,args.content);
       if (samePath(path,scope.draftPath ?? scope.nativePath)) await checkTranslationLocks(scope, args.content);
       await assertFile('edit', path);
       await mkdir(dirname(path), { recursive: true });

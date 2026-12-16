@@ -27,7 +27,19 @@ export function buildReadingActionSummary({ runId, stage, status, action, taskId
     if (typeof row?.path !== 'string' || Buffer.byteLength(row.path, 'utf8') > 2048) { truncated = true; continue; }
     summary.artifacts.push({ path: row.path, sha256: /^sha256:[a-f0-9]{64}$/.test(row.sha256 ?? '') ? row.sha256 : null, byte_length: numeric(row.byte_length) });
   }
-  while (Buffer.byteLength(JSON.stringify(summary), 'utf8') > MAX_BYTES && summary.artifacts.length) { summary.artifacts.pop(); truncated = true; }
+  // The checkpoint is the continuation reference, even for an omitted long path.
+  const countReferences = () => {
+    if (artifacts.length > summary.artifacts.length) {
+      summary.artifact_count = artifacts.length;
+      summary.omitted_artifacts = artifacts.length - summary.artifacts.length;
+    }
+  };
+  countReferences();
+  while (Buffer.byteLength(JSON.stringify(summary), 'utf8') > MAX_BYTES && summary.artifacts.length) {
+    summary.artifacts.pop();
+    truncated = true;
+    countReferences();
+  }
   if (Buffer.byteLength(JSON.stringify(summary), 'utf8') > MAX_BYTES) {
     for (const key of ['run_id', 'stage', 'status', 'next_action', 'block_code']) summary[key] = short(summary[key], 128);
     summary.task = { id: short(summary.task.id, 128), handle: short(summary.task.handle, 128) };

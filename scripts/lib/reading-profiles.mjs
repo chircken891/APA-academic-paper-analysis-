@@ -2,11 +2,23 @@ export const METHODS_FIRST_READING_PROFILE = 'configured-reading-2.3';
 export const CONTENT_COMPLETE_READING_PROFILE = 'configured-reading-2.4';
 export const DEFAULT_CONFIGURED_INSTRUCTION_PROFILE = CONTENT_COMPLETE_READING_PROFILE;
 
-export const CURRENT_REVISION_SUBMISSION = 'reading-revision-1.2';
+export const CURRENT_REVISION_SUBMISSION = 'reading-revision-1.4';
+
+export function supportsEvidenceRevision(profile) {
+  return profile === 'reading-revision-1.4';
+}
+
+export function supportsStrictRevision(profile) {
+  return profile === 'reading-revision-1.3' || supportsEvidenceRevision(profile);
+}
+
+export function supportsScopedRevision(profile) {
+  return profile === 'reading-revision-1.2' || supportsStrictRevision(profile);
+}
 
 export function supportsRevisionSubmission(profile) {
   if (profile === undefined) return false;
-  if (profile === 'reading-revision-1.1' || profile === CURRENT_REVISION_SUBMISSION) return true;
+  if (profile === 'reading-revision-1.1' || supportsScopedRevision(profile)) return true;
   const code = 'READING_REVISION_PROFILE_UNSUPPORTED';
   throw Object.assign(new Error(code), { code });
 }

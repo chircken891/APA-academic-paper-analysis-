@@ -1,3 +1,4 @@
+import { supportsStrictRevision } from '../lib/reading-profiles.mjs';
 import path from 'node:path';
 import MarkdownIt from 'markdown-it';
 import YAML from 'yaml';
@@ -6,12 +7,12 @@ import { fingerprintV3Json } from './semantic-package-validator.mjs';
 
 const languages = ['zh-CN', 'en'];
 const normalized = value => typeof value === 'string' ? value.normalize('NFC').trim().toLowerCase() : '';
-const fail = code => { throw Object.assign(new Error(code), { code }); };
+const fail = (code, details) => { throw Object.assign(new Error(code), { code, ...(details ? { details } : {}) }); };
 const text = value => typeof value === 'string' && value.trim();
 const heading = value => value.replace(/[\r\n#]/g, ' ').trim();
 const knowledgeReference = /\[([^\]\r\n]+)\]\(apa-(knowledge|entity):([^)\s]+)\)/gu;
 
-export const sharedKnowledgeKind = kind => kind === 'measure' ? 'concept' : kind;
+export const sharedKnowledgeKind = kind => kind === 'measure' || kind === 'measurement' ? 'concept' : kind;
 
 export function registeredKnowledgeReference(registry, id, kind, visiblePath) {
   const unique = rows => rows.length === 1 ? rows[0] : undefined;
@@ -336,9 +337,11 @@ const localNames = row => [row.title_zh, typeof row.title === 'string' ? row.tit
 const englishNames = row => [row.title_en, typeof row.title === 'string' && !/\p{Script=Han}/u.test(row.title) ? row.title : row.title?.en];
 
 /** Stronger levels take precedence. A tie at the strongest matched level stays a draft. */
-export function matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, vaultPath = value => value, legacy = false }) {
+export function matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, vaultPath = value => value, legacy = false, knowledgeIdentityProfile }) {
   if (legacy) return matchLegacyIdentity({ item, knowledgeRegistry, vaultPath });
-  const rows = eligibleRows(item, knowledgeRegistry);
+  const crossDirectory = supportsStrictRevision(knowledgeIdentityProfile);
+  const rows = crossDirectory ? knowledgeRegistry.filter(row => !row.unavailable
+    && /^Wiki\/(methods|concepts)\//u.test(row.canonical_path ?? row.path)) : eligibleRows(item, knowledgeRegistry);
   const exact = value => typeof value === 'string' ? value.normalize('NFC').trim() : '';
   const overlap = (left, right, normalize) => {
     const keys = new Set(left.map(normalize).filter(Boolean));
@@ -347,6 +350,7 @@ export function matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, va
   const aliases = knowledgeAliases(item.aliases);
   const itemNames = [...names(item.title), ...aliases];
   const stableKeys = [item.id, item.canonical_key];
+  const typeOf = row => (row.canonical_path ?? row.path).startsWith(knowledgeDirectory(item));
   const tiers = [
     ['stable', row => item.canonical_key && row.canonical_key
       ? normalized(item.canonical_key) === normalized(row.canonical_key)
@@ -361,7 +365,31 @@ export function matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, va
     const matches = rows.filter(compare);
     const paths = [...new Set(matches.map(row => vaultPath(row.canonical_path ?? row.path)))].sort();
     if (paths.length > 1) return { tier, matches: [], paths: [], ambiguous_paths: paths };
-    if (paths.length === 1) return { tier, matches, paths };
+    if (paths.length === 1) {
+      if (crossDirectory && tier !== 'stable' && tier !== 'alias') {
+        const row = matches[0];
+        const distinct = (left, right) => left.some(Boolean) && right.some(Boolean) && !overlap(left, right, normalizeKnowledgeName);
+        const conflictingName = distinct(localNames(item), localNames(row)) || distinct(englishNames(item), englishNames(row));
+        const signedAlias = overlap(itemNames, row.registered_aliases ?? [], normalizeKnowledgeName);
+        // Older chart nodes used either a method or concept slot. Match only the same chart key
+        // plus both normalized names; a shared label on a different method remains a comparison.
+        const chartKey = value => normalized(value).replace(/^(?:method:|concept:)?chart-/, '');
+        const chartAlias = [row.id, row.canonical_key, item.id, item.canonical_key].some(value => /^(?:method:|concept:)?chart-/i.test(value ?? ''))
+          && stableKeys.map(chartKey).some(key => key && [row.id, row.canonical_key].map(chartKey).includes(key))
+          && overlap(localNames(item), localNames(row), normalizeKnowledgeName)
+          && overlap(englishNames(item), englishNames(row), normalizeKnowledgeName);
+        if (!signedAlias && (conflictingName || !typeOf(row) && !chartAlias)) {
+          return { tier, matches: [], paths: [], candidate_paths: paths, candidate_reason: conflictingName ? 'conflicting-name' : 'cross-directory-name' };
+        }
+      }
+      const duplicates = crossDirectory ? rows.flatMap(row => {
+        const destination = vaultPath(row.canonical_path ?? row.path);
+        return destination !== paths[0]
+          && overlap(localNames(item), localNames(row), normalizeKnowledgeName)
+          && overlap(englishNames(item), englishNames(row), normalizeKnowledgeName) ? [destination] : [];
+      }) : [];
+      return { tier, matches, paths, ...(duplicates.length ? { duplicate_paths: [...new Set(duplicates)].sort() } : {}) };
+    }
   }
   const candidates = rows.filter(row => overlap(itemNames, row.aliases ?? [], normalizeKnowledgeName)
     || overlap(aliases, names(row.title), normalizeKnowledgeName));
@@ -369,23 +397,29 @@ export function matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, va
 }
 
 const definitionsForItem = item => languages.map(language => item.paragraphs?.[language]?.[0]).filter(Boolean);
-function definitionIndex(registry, item, indexes) {
-  if (!indexes.has(item.kind)) {
-    const rows = eligibleRows(item, registry).filter(row => !row.unavailable && Array.isArray(row.definitions) && row.definitions.length);
-    const search = createLibraryBm25(rows.map(row => ({ id: row.path, content: row.definitions.join(' ') })));
-    indexes.set(item.kind, search);
+function definitionIndex(registry, item, indexes, crossDirectory) {
+  const key = crossDirectory ? 'all-shared-nodes' : item.kind;
+  if (!indexes.has(key)) {
+    const rows = (crossDirectory ? registry : eligibleRows(item, registry)).filter(row =>
+      /^Wiki\/(methods|concepts)\//u.test(row.path) && !row.unavailable && Array.isArray(row.definitions) && row.definitions.length);
+    const search = createLibraryBm25(rows.map(row => ({ id: row.path, content: crossDirectory
+      ? [row.title, row.title_en, row.title_zh, ...(row.aliases ?? []), ...row.definitions].filter(Boolean).join(' ')
+      : row.definitions.join(' ') })));
+    indexes.set(key, search);
   }
-  return indexes.get(item.kind);
+  return indexes.get(key);
 }
 
 /** Local BM25 over the registered definition paragraphs. Results only suggest comparisons. */
-export function draftReadingFirstKnowledgeComparisons({ item, knowledgeRegistry, match, target, indexes = new Map() }) {
-  if (match.paths.length) return [];
+export function draftReadingFirstKnowledgeComparisons({ item, knowledgeRegistry, match, target, indexes = new Map(), knowledgeIdentityProfile }) {
+  if (match.paths.length && !match.duplicate_paths?.length) return [];
+  const crossDirectory = supportsStrictRevision(knowledgeIdentityProfile);
   const definition = definitionsForItem(item);
-  const index = definitionIndex(knowledgeRegistry, item, indexes);
-  const search = index.search(definition.join(' '), { combineWith: 'OR' });
+  const search = match.paths.length ? [] : definitionIndex(knowledgeRegistry, item, indexes, crossDirectory)
+    .search([...(crossDirectory ? names(item.title) : []), ...definition].join(' '), { combineWith: 'OR' });
   const pairs = new Map([
-    ...(match.candidate_paths ?? []).map(path => [path, { reasons: ['display-alias'] }]),
+    ...(match.duplicate_paths ?? []).map(path => [path, { reasons: ['duplicate-bilingual-name'] }]),
+    ...(match.candidate_paths ?? []).map(path => [path, { reasons: [match.candidate_reason ?? 'display-alias'] }]),
     ...(match.ambiguous_paths ?? []).map(path => [path, { reasons: ['multiple-' + match.tier] }]),
   ]);
   for (const hit of search.filter(row => row.terms.filter(term => [...term].length > 1).length >= 2).slice(0, 3)) {
@@ -394,12 +428,124 @@ export function draftReadingFirstKnowledgeComparisons({ item, knowledgeRegistry,
     pair.bm25_score = hit.score;
     pairs.set(hit.id, pair);
   }
-  return [...pairs].map(([path, pair]) => {
+  const candidates = [...pairs];
+  if (crossDirectory) candidates.sort((a, b) => b[1].reasons.some(reason => reason !== 'definition-bm25')
+    - a[1].reasons.some(reason => reason !== 'definition-bm25') || (b[1].bm25_score ?? 0) - (a[1].bm25_score ?? 0));
+  return candidates.map(([path, pair]) => {
     const row = knowledgeRegistry.find(row => (row.canonical_path ?? row.path) === path);
     return { status: 'draft', knowledge_id: item.id, candidate_path: target, registered_path: path,
       candidate_definition: definition, registered_definition: row?.definitions ?? [],
       ...(row?.content_sha256 ? { registered_sha256: row.content_sha256 } : {}), ...pair };
   });
+}
+
+const adjudicationTypes = new Set(['reuse', 'split-reuse', 'separate-application', 'related-independent', 'new', 'unresolved']);
+const registeredNodePath = value => typeof value === 'string' && /^Wiki\/(?:methods|concepts)\/[^/\\]+\.md$/u.test(value);
+const distinctList = (value, predicate) => Array.isArray(value) && new Set(value).size === value.length && value.every(predicate);
+
+/** The science receipt maps the original proposals to the specific nodes and paper locations handed to Writer. */
+export function validateReadingScienceKnowledgeHandoff({ handoff, presentation, catalog }) {
+  const knowledge = new Map((presentation.knowledge ?? []).map(item => [item.id, item]));
+  if (!knowledge.size && handoff === undefined) return;
+  const registered = new Map(catalog.rows.filter(row => !row.unavailable).map(row => [row.path, row]));
+  const sections = new Set((presentation.sections ?? []).map(row => row.id));
+  const visuals = new Set((presentation.visuals ?? []).map(row => row.id));
+  const seen = new Set(), covered = new Set(), errors = [];
+  const report = (field, reason) => errors.push({field, reason});
+  if (!Array.isArray(handoff)) report('knowledge_handoff', 'required');
+  for (const [index, item] of (Array.isArray(handoff) ? handoff : []).entries()) {
+    const field = 'knowledge_handoff.' + index;
+    if (!text(item?.proposal_id) || seen.has(item.proposal_id)) { report(field + '.proposal_id', 'missing-or-duplicate'); continue; }
+    seen.add(item.proposal_id);
+    const { disposition, knowledge_ids: ids, compared_paths: compared, target_paths: targets, reason, section_ids, visual_ids } = item;
+    if (!adjudicationTypes.has(disposition)) report(field + '.disposition', 'invalid-decision');
+    if (!text(reason)) report(field + '.reason', 'required');
+    if (!distinctList(section_ids, id => sections.has(id)) || !distinctList(visual_ids, id => visuals.has(id))
+      || !section_ids.length && !visual_ids.length) report(field, 'invalid-paper-location');
+    if (!distinctList(ids, id => knowledge.has(id))) report(field + '.knowledge_ids', 'invalid-or-duplicate');
+    if (!distinctList(compared, path => registered.has(path))) report(field + '.compared_paths', 'unregistered-or-duplicate');
+    if (!distinctList(targets, path => Array.isArray(compared) && compared.includes(path) && registered.has(path))) report(field + '.target_paths', 'invalid-target');
+    if (![ids, targets].every(Array.isArray)) continue;
+    const final = ids.map(id => knowledge.get(id)).filter(Boolean);
+    for (const id of ids) covered.add(id);
+    const matching = targets.filter(path => final.some(row => row.source_kind === 'method-background'
+      && row.canonical_key === registered.get(path)?.canonical_key));
+    if (matching.length !== targets.length) report(field + '.target_paths', 'stable-key-not-carried-forward');
+    if (disposition === 'reuse' && (targets.length !== 1 || final.length !== 1)
+      || disposition === 'split-reuse' && (targets.length < 2 || final.length < targets.length)
+      || disposition === 'separate-application' && (targets.length > 1 || !targets.length && final.some(row=>row.source_kind !== 'paper-fact'))
+      || ['new', 'related-independent'].includes(disposition) && (targets.length || !final.length || final.some(row=>row.source_kind !== 'method-background'))
+      || disposition === 'unresolved' && targets.length) report(field, 'disposition-and-targets-conflict');
+    if (disposition === 'related-independent' && !compared?.length) report(field + '.compared_paths', 'comparison-required');
+  }
+  for (const id of knowledge.keys()) if (!covered.has(id)) report('knowledge_handoff', 'unmapped-knowledge:' + id);
+  if (errors.length) fail('SCIENCE_KNOWLEDGE_HANDOFF_INVALID', { errors });
+}
+
+/** Decisions are evidence in the review receipt. Changes to content are routed through its material issues. */
+export function validateReadingKnowledgeDecisions({ decisions, entries = [], issues = [], registry, reusedPaths } = {}) {
+  if (!entries.length && decisions === undefined) return [];
+  const errors = [], seen = new Set();
+  const report = (field, reason, knowledge_id) => errors.push({ field, reason, ...(knowledge_id ? { knowledge_id } : {}) });
+  const expected = new Map(entries.map(row => [row.knowledge_id, row]));
+  const registered = registry && new Map(registry.filter(row => !row.unavailable && text(row.content_sha256)).map(row => [row.path, row]));
+  const reused = new Set(reusedPaths ?? entries.filter(row => row.mode === 'reused').map(row => row.registered_path));
+  if (!Array.isArray(decisions)) report('knowledge_decisions', 'required');
+  for (const [index, decision] of (Array.isArray(decisions) ? decisions : []).entries()) {
+    const field = 'knowledge_decisions.' + index;
+    const id = decision?.knowledge_id;
+    const entry = expected.get(id);
+    if (!entry || seen.has(id)) { report(field + '.knowledge_id', 'unassigned-or-duplicate', id); continue; }
+    seen.add(id);
+    const { decision: type, compared_paths: compared, target_paths: targets, reason, affected_locations: locations, issue_id: issueId } = decision;
+    if (!adjudicationTypes.has(type)) report(field + '.decision', 'invalid-decision', id);
+    if (!text(reason)) report(field + '.reason', 'required', id);
+    if (!distinctList(locations, text) || !locations.length) report(field + '.affected_locations', 'required', id);
+    if (!distinctList(compared, registeredNodePath)) report(field + '.compared_paths', 'invalid-or-duplicate-path', id);
+    if (!distinctList(targets, registeredNodePath)) report(field + '.target_paths', 'invalid-or-duplicate-path', id);
+    if (!Array.isArray(compared) || !Array.isArray(targets)) continue;
+    const candidates = new Set(entry.candidate_paths ?? []);
+    const split = type === 'split-reuse' && entry.mode === 'paper-specific' && targets.every(path => reused.has(path));
+    const assigned = new Set([...candidates, ...(entry.mode === 'reused' ? [entry.registered_path] : []), ...(split ? targets : [])]);
+    // A directory lookup supplements the assigned comparisons. Its pinned identity must still exist at render time.
+    const extra = new Set(), lookups = decision.catalog_comparisons ?? [];
+    if (!Array.isArray(lookups)) report(field + '.catalog_comparisons', 'expected-list', id);
+    for (const [offset, lookup] of (Array.isArray(lookups) ? lookups : []).entries()) {
+      const path = lookup?.path, row = registered?.get(path);
+      if (!row?.in_catalog || !compared.includes(path) || extra.has(path) || row.content_sha256 !== lookup.sha256 || !text(lookup.reason)) {
+        report(field + '.catalog_comparisons.' + offset, 'invalid-catalog-comparison', id);
+      } else extra.add(path);
+    }
+    for (const [offset, path] of compared.entries()) {
+      const row = registered?.get(path);
+      if (registered && (!row || path === entry.registered_path && entry.registered_sha256 && entry.registered_sha256 !== row.content_sha256)) {
+        report(field + '.compared_paths.' + offset, 'unregistered-or-unavailable', id);
+      } else if (!assigned.has(path) && !extra.has(path)) report(field + '.compared_paths.' + offset, 'unassigned-comparison', id);
+    }
+    if (candidates.size && !compared.some(path => candidates.has(path))) report(field + '.compared_paths', 'assigned-candidate-required', id);
+    if (entry.mode === 'reused' && !compared.includes(entry.registered_path)) report(field + '.compared_paths', 'registered-comparison-required', id);
+    if (targets.some(path => !compared.includes(path))) report(field + '.target_paths', 'target-not-compared', id);
+    if (type === 'reuse' && targets.length !== 1 || type === 'split-reuse' && targets.length < 2
+      || type === 'separate-application' && targets.length > 1 || ['related-independent', 'new', 'unresolved'].includes(type) && targets.length) {
+      report(field + '.target_paths', 'wrong-target-count', id);
+    }
+    if ((type === 'related-independent' || type === 'unresolved') && !compared.length) {
+      report(field + '.compared_paths', 'comparison-required', id);
+    }
+    const aligned = split || type === 'reuse' && entry.mode === 'reused' && entry.registered_path === targets[0]
+      || type === 'separate-application' && entry.mode === 'paper-specific' && targets.length === 0
+      || type === 'separate-application' && entry.mode === 'reused' && entry.registered_path === targets[0]
+      || ['related-independent', 'new'].includes(type) && entry.mode === 'created'
+      || type === 'unresolved';
+    const issueIndex = typeof issueId === 'string' && /^issue-([1-9]\d*)$/u.exec(issueId);
+    const issue = issueIndex && issues[Number(issueIndex[1]) - 1];
+    const issueMatches = issue?.severity === 'material' && issue.kind === 'knowledge-identity'
+      && issue.repair_scope?.knowledge_ids?.includes(id);
+    if (!aligned && !issueMatches || issueId !== undefined && !issueMatches) report(field + '.issue_id', 'material-knowledge-identity-issue-required', id);
+  }
+  for (const id of expected.keys()) if (!seen.has(id)) report('knowledge_decisions', 'missing-decision', id);
+  if (errors.length) fail('READING_FIRST_KNOWLEDGE_DECISIONS_INVALID', { errors });
+  return decisions ?? [];
 }
 
 // A confirmed existing node keeps its committed content; each paper contributes one
@@ -476,8 +622,8 @@ export function knowledgeFilename(title) {
 }
 
 /** One generic identity produces one bilingual candidate; formal registry bytes are never mutated. */
-export function renderSharedKnowledge({ item, knowledgeRegistry, paperTargets, paperId, paperTitle, vaultPath, href, resolveReferences = value => value, identityMatch, applicationSections }) {
-  const match = identityMatch ?? matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, vaultPath });
+export function renderSharedKnowledge({ item, knowledgeRegistry, paperTargets, paperId, paperTitle, vaultPath, href, resolveReferences = value => value, identityMatch, applicationSections, knowledgeIdentityProfile }) {
+  const match = identityMatch ?? matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry, vaultPath, knowledgeIdentityProfile });
   const { matches, paths } = match;
   const directory = knowledgeDirectory(item);
   const title = item.title['zh-CN'].normalize('NFC');
@@ -488,7 +634,8 @@ export function renderSharedKnowledge({ item, knowledgeRegistry, paperTargets, p
   const suffix = fingerprintV3Json({ id: item.id, canonical_key: item.canonical_key ?? item.id }).slice(-12);
   // A rewritten title always keeps the identity suffix so two titles cannot collide on one path.
   const target = paths[0] ?? (occupies || filename !== title ? `${directory}${filename}--${suffix}.md` : fallback);
-  if (!target.startsWith(directory)) fail('RF_OBSIDIAN_KNOWLEDGE_INVALID');
+  if (!target.startsWith(directory) && !(supportsStrictRevision(knowledgeIdentityProfile) && paths.includes(target)
+    && /^Wiki\/(methods|concepts)\//u.test(target))) fail('RF_OBSIDIAN_KNOWLEDGE_INVALID');
   const originals = [...new Set(matches.filter(row => (row.path === target || row.canonical_path === target) && row.content !== undefined).map(row => row.content))];
   if (originals.some(value => typeof value !== 'string') || originals.length > 1) fail('RF_OBSIDIAN_KNOWLEDGE_AMBIGUOUS');
   if (paths.length && !originals.length) fail('RF_OBSIDIAN_KNOWLEDGE_CONTENT_REQUIRED');
@@ -585,6 +732,17 @@ export function extractOwnKnowledge({ content, paperId, item, mode }) {
   };
 }
 
+function rebaseAliasValues(value) {
+  return knowledgeAliases(value).flatMap(alias => {
+    if (typeof alias === 'string') return [alias];
+    const entries = Object.entries(alias ?? {});
+    if (!entries.length || entries.some(([language, label]) => !languages.includes(language) || !text(label))) {
+      fail('RF_OBSIDIAN_KNOWLEDGE_ALIASES_INVALID');
+    }
+    return entries.map(([, label]) => label);
+  });
+}
+
 /** A rebase may drop paragraphs already in the new base or restore old-base duplicates on a new page. */
 export function compareOwnKnowledge({ original, rebased, existing, originalExisting, path }) {
   const missing = [];
@@ -616,8 +774,8 @@ export function compareOwnKnowledge({ original, rebased, existing, originalExist
     if (node.sources?.some(value => sameKnowledgeSource(value, source))) continue;
     missing.push({ kind: 'source', ...(source.url === undefined ? { path: source.path, page: source.page } : { url: source.url }) });
   }
-  const retainedAliases = knowledgeAliases(node.aliases);
-  for (const alias of original.aliases) if (!retainedAliases.includes(alias)) missing.push({ kind: 'alias', alias });
+  const retainedAliases = new Set(rebaseAliasValues(node.aliases));
+  for (const alias of rebaseAliasValues(original.aliases)) if (!retainedAliases.has(alias)) missing.push({ kind: 'alias', alias });
   if (missing.length) throw Object.assign(new Error('RF_REBASE_OWN_KNOWLEDGE_CHANGED'), { code: 'RF_REBASE_OWN_KNOWLEDGE_CHANGED', details: { path, mode_before: original.mode, mode_after: rebased.mode, missing } });
   return { dropped_paragraphs: dropped };
 }

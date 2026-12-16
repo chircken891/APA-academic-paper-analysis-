@@ -1,6 +1,6 @@
 **OpenCode 的 APA 阅读会话权限**
 
-版本 0.1.14。这个 V2 服务端插件从普通 OpenCode 会话进入 APA 阅读，按项目、会话和具体派发动作限制工具。项目内需要有 APA V3 工程、项目技能和已选择的本地阅读配置。库外兼容探针需要 OpenCode 后端、Python 3.12 或更新版本、Git 和 Node.js 24。
+源代码版本 0.1.18。这个 V2 服务端插件从普通 OpenCode 会话进入 APA 阅读，按项目、会话和具体派发动作限制工具。项目内需要有 APA V3 工程、项目技能和已选择的本地阅读配置。库外兼容探针需要 OpenCode 后端、Python 3.12 或更新版本、Git 和 Node.js 24。
 
 Translation 登记段落进度时，插件核对原稿在应用小节内使用的知识节点链接。缺链会返回小节和目标节点，供译者在锁定前修正。运行显示 `READING_TRANSLATION_RESULT_REQUIRED` 时，主会话调用 `collect` 验收。若返回 `READING_TRANSLATION_FINALIZE_REQUIRED`，请沿原 Translation 句柄续接。译者可用 `describe-assignment` 查看本次允许的补链操作。旧运行时锁定缺链段落时，插件报告具体冲突。
 
@@ -16,17 +16,25 @@ Translation 登记段落进度时，插件核对原稿在应用小节内使用�
 
 需要停用时，从用户配置的 `plugins` 数组移除本插件条目。升级时更新同一用户目录的插件包，在 CLI 中重新核对加载结果。
 
+在原会话调用 `apa_status` 并传 `{"plugin_evidence":true}`，可查看加载实例编号及加载代码声明的版本。结果逐文件列出模块初始化时的磁盘指纹和当前磁盘指纹。宿主未提供已加载模块的字节时记为 `unknown`。替换磁盘文件后，原实例编号和版本声明保持原值。部署核对时同时查看新实例编号和实际文件指纹。
+
+隔离打包可从项目根用 `npm pack ./scripts/opencode-apa-plugin --ignore-scripts --pack-destination <隔离目录>` 生成归档，再在该目录解包。用 `package-evidence.mjs` 的 `inspectPackageFiles` 分别读取源包、解包目录和配置实际指向的目录，`comparePackageFiles` 列出缺件及哈希差异。冻结运行另以其已校验的运行清单确定代码，按相对路径比较 `scripts/opencode-apa-plugin/` 文件和 1.4 所需的核心入口。
+
 **发起阅读**
 
-在会话中选择本项目的 `academic-paper-analysis` 技能并提交文件路径，或直接输入「用 APA 分析 “D:\资料库\Clippings\样例 一.pdf”」。路径含空格时可加引号。上传 PDF 会显示保存后在新会话提供路径的提示。
+可在会话中选择本项目的 `academic-paper-analysis` 技能，也可直接输入「用 APA 分析 “Clippings/日常积累/20261211”」。支持目录或单独文件，含空格的路径可加引号。上传 PDF 会提示保存后在新会话提供路径。
 
 `apa_status` 显示当前关联。`apa_step` 执行准备、创建、查询下一步和恢复。可以在首条请求的 PDF 路径后另起一行写「授权阅读 12 次任务，总调用 96 次」，也可以在原会话单独回复。批量阅读使用「授权每篇阅读」。插件将任务数和总调用数都视作上限。六个科学角色计入总调用，其余任务按所选模式取可用额度。例如，总调用为 96 次时，启用 Reading Editor 最多安排 8 次后续任务，普通模式最多 6 次。只写「授权阅读总调用 96 次」时，由 APA 按所选模式推导任务数。
 
-解析完成后，通过原会话的 `apa_step` 执行 `create`，收到 `dispatch` 动作后再派发对应角色。重试会复用本篇解析结果和已登记的授权。到达暂停点后，在原会话看到提醒再回复「继续」。分叉可查询回原会话的指引。
+OpenCode 后端及插件持续运行时，可在等待解析期间结束回复。单篇完成或全批结束后，只向原会话投递一次合成事件。原会话核验产物与语言，遇到缺少授权、语言歧义或阶段暂停时等待真实用户回复。通知不授予权限。查询只读，禁止用模型轮询。宿主中断或投递未确认时，重新进入后沿原任务用 `next` 或 `resume` 恢复。
 
-系统从当前项目配置找到解析器与运行目录。首次准备按文件指纹匹配来源，启动配置中的 MinerU 后把任务引用保存到 `.tmp/opencode-apa-prepare/<runId>/`。重新打开会话会查询同一解析任务。若原进程异常退出，检查该目录中的请求和回执。角色材料来自冻结的 assignment，子会话通过 `apa_reading_role` 核对原页、裁图或更新翻译进度。主会话通过对应的角色操作接收原派发回执和登记的角色产物。
+本库配置指定解析器与运行目录。新单篇在 `control/reading-intake.json` 保存来源与原批准。逐篇检查 `control/preparse/<尝试号>/` 下的请求、回执、结果和交接记录。角色材料来自冻结的 assignment，子会话通过 `apa_reading_role` 核对原页、裁图或更新翻译进度。主会话接收派发回执和已登记产物。
 
-子代理先用 `apa_reading_role` 的 `describe-assignment` 查看任务说明、参考文件、来源 ID 和指定输出路径。读取任务说明时可直接调用 `read-assignment`，读取其他材料时传入清单中的路径。长材料会返回 `next` 和 `next_column`，把两者分别作为下一次的 `offset` 和 `column` 即可接着读。对冻结为 `reading-revision-1.2` 的任务，按任务说明将草稿保存到指定路径，普通 `write` 也只保存草稿。修订时用 `submit-output` 逐项提交当前版本对应的修复声明。结束前调用 `check-output`，收到 `ready-for-collection` 后由主会话独立收件。旧任务继续使用冻结版本的提交规则。
+子代理先用 `apa_reading_role` 的 `describe-assignment` 查看任务说明、参考文件、来源 ID 和指定输出路径。读取任务说明时可直接调用 `read-assignment`，读取其他材料时传入清单中的路径。长材料会返回 `next` 和 `next_column`，把两者分别作为下一次的 `offset` 和 `column` 即可接着读。对冻结为 `reading-revision-1.3` 的任务，按任务说明将草稿保存到指定路径，首稿按角色入口创建。修订用 `submit-output` 及当前基线指纹，Writer 传 `section_updates` 或 `field_updates`，Translation 传 `fragment`，Editor 和补核按已分配字段提交。工具按实际差异和唯一证据补齐可确定的声明，归属不明时补交对应判断。结束前调用 `check-output`，收到 `ready-for-collection` 后由主会话独立收件。旧任务继续使用冻结版本的提交规则。
+
+新运行在 Methods 和 Results 均接收后、首次整体审查前暂停，逐篇等待原会话回复“继续”。遇到 `APA_ROLE_NO_PROGRESS` 时先查错误字段、可选值及当前版本，在原任务纠正。旧运行与已准备批次保留冻结合同。
+
+Review 用 `material_offset` 继续读取任务目录，用 `material_id` 和 `reason` 读取材料。定点补读同时核对 `review_receipt_fingerprint`、`issue_id`、`target_id`。续页沿用内容指纹。知识检索用 `search-knowledge`，按登记路径与指纹用 `read-knowledge` 核对定义和应用。新协议下，Review 对同一知识页使用 `query="paper-applications"` 列出关联的已登记原文。目录续页将 `applications_sha256` 填入 `application_sha256`。读取单篇时，保留知识页路径与指纹，另传 `application_path` 和该篇的 `application_sha256`。Review 用 `compare-knowledge` 按 `knowledge_id` 查看各候选，续页提交返回的 `next_offset` 作为 `offset`，同时提交 `sha256`。原页仅在已授范围内读取。
 
 权限作用于本项目的 OpenCode 工具调用。宿主原有显式拒绝仍生效。独立启动的程序、用户自行执行的命令及其他服务端插件自己的代码各自使用其执行环境。正式发布继续使用 APA 的独立授权流程。
 
@@ -36,7 +44,7 @@ Translation 登记段落进度时，插件核对原稿在应用小节内使用�
 
 可以一次粘贴多份 PDF 的绝对路径，顺序不限。主会话用 `apa_status` 查询下一步。未指定归属时，先用 `inspect-sources` 查看各份首页的开头文字。出现 `next_offset` 时继续读取。主会话按题名、作者、DOI 和补充材料标识判断归属，用 `group-sources` 提交每篇主文编号、附件编号及组内共有的题名或 DOI。插件按原消息中的编号核对，材料归属不明确时再询问用户。单篇也可用 `inspect-sources` 预读。
 
-单篇调用 `prepare`。多篇取得每篇授权后调用 `batch-prepare`，由插件逐篇创建并关联独立会话。`association.status` 为 `claimed` 表示已认领。宿主不支持自动派发时，未认领成员的 `resume_input` 可用于手工关联。
+单篇调用 `prepare`，多篇调用 `batch-prepare`，一次“授权每篇阅读”可覆盖整批，各篇分别记账。按用户指定的文件路径或本库 `Clippings/` 目录发现来源。目录只取当前层普通 PDF，显式 DOCX 补件另列。先按路径、长度和 SHA-256 核对登记，再按用户归属或材料中的题名、作者、DOI 与补件标识分组，最后核对论文身份。只对未决项提问，可排除材料、确认共用附件或只处理已确认的论文。零篇停止，一篇留在原会话。多篇由发起会话统一解析，全部成员核验通过、明确失败或获准终止后，仅为已通过且授权齐备的成员新开独立会话。保留每篇原始批准、预算、运行编号和共享代码快照。成员以 `claim` 认领本篇，`association.status` 为 `claimed` 时沿原会话继续。未知投递先核对原会话和消息。
 
 配置选择 OpenCode Go 时，本篇还须分别确认允许向该服务发送材料的角色和调用额度。示例回复为「授权 OpenCode Go 角色 evidence,results，最多 2 项任务，每项 3 次请求，每次 2048 tokens」。角色列表须与该篇实际启用的外部角色相符。若已有实测能力回执，可在插件选项的 `externalEvidence` 指定项目内 `Eval/engineering/` 下的回执路径和 SHA-256。运行在预检时按服务、模型、档位、凭据变量名和需要的能力核对证据。
 
@@ -71,5 +79,9 @@ python -B compat/probe.py --host "C:\测试宿主\2.4.2\opencode.exe" --host "C:
 **角色定点提交与批次状态**
 
 新 2.4 绑定的 Results 可在同一 assignment 中调用 `result-module-status` 查当前版本及缺失模块，用 `submit-result-module` 按 ID 保存，再用 `assemble-results` 组装。复核原页时可在 `read-page` 指定获准的页，单独使用 `dpi` 调整整页精度，裁剪时提供 `bbox`。每次渲染最多 8,000,000 像素。Writer 与 Editor 用 `submit-output` 提交指定字段，后一次提交沿用前次回执中的底稿指纹。Translation 按分段清单提交，最后由主会话收件。
+
+冻结为 `reading-revision-1.4` 的审查任务用 `describe-assignment` 查看必须核对的对象与可读材料。分别沿 `next_checklist_offset`、`next_material_offset` 续页，随后用材料 ID 或目标 ID 读取对应内容。用 `check-output` 核对证据与草稿，按 `read-diagnostic` 读完整的诊断。主会话以控制器收件结果为准。
+
+1.4 Writer 在 `describe-assignment` 查看 `writer_revision.knowledge_ids`。带 `knowledge_id` 可查一个知识目标的直接指派、适用的审查问题及要求引用。按该 ID 读取工作稿片段时，续读沿用 `content_fingerprint`。需要增补同一问题的遗漏位置时，Writer、Editor 或主会话用 `inspect-repair-scope` 查看基线，再提交 `amend-repair-scope`。控制器核对归属、授权和关联后更新范围。旧合同按原有工具和权限恢复。
 
 也可以用“第一篇”“第二篇”分组，分别标注“主文”和“补充材料”，附件可以在主文之前列出。成员创建或认领中断时，在原统筹会话重查批次状态。用 `batch-status` 的 `offset` 接续上一页返回的 `next_offset`。每篇使用自己主会话中的发布批准。

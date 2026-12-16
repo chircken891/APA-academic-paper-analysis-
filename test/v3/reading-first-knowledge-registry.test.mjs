@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { readCommittedReadingFirstKnowledgeRegistry, assertCommittedReadingFirstKnowledgeRegistry, inspectCommittedReadingFirstRegistry, readCommittedReadingFirstRegistryResource } from '../../scripts/v3/reading-first-knowledge-registry.mjs';
+import { readCommittedReadingFirstKnowledgeRegistry, assertCommittedReadingFirstKnowledgeRegistry, inspectCommittedReadingFirstRegistry, readCommittedReadingFirstRegistryResource, readKnowledgeRegistryRow, prepareReadingKnowledgeCatalog, readReadingKnowledgeCatalog, readReadingKnowledgeCatalogEntry, searchReadingKnowledgeCatalog } from '../../scripts/v3/reading-first-knowledge-registry.mjs';
 import { readingFirstIndexFixture } from './helpers/reading-first-index-fixtures.mjs';
 import { saveReadingFirstPair } from './helpers/reading-first-index-fixtures.mjs';
 import { fingerprintV3Json } from '../../scripts/v3/semantic-package-validator.mjs';
 import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { runKnowledgeRoleTool } from '../../scripts/opencode-apa-plugin/bridge-review-worker.mjs';
 
 test('current registry consumes edited shared content and preserves it in a later candidate', async t => {
   const f = await readingFirstIndexFixture(t), built = await f.build();
@@ -110,4 +112,133 @@ test('registry distinguishes an uninitialized vault from a corrupt commit pointe
   await writeFile(marker, '{broken');
   assert.throws(() => assertCommittedReadingFirstKnowledgeRegistry({ vaultRoot: root, registry: empty }), /RF_KNOWLEDGE_REGISTRY_NOT_TRUSTED/);
   await assert.rejects(readCommittedReadingFirstKnowledgeRegistry({ vaultRoot: root }), /RF_KNOWLEDGE_REGISTRY_COMMITTED_INVALID/);
+});
+
+test('definition extraction preserves both languages and excludes markers, navigation and applications', () => {
+  const content = ['---', 'knowledge_id: chart-forest-plot', 'aliases: []', '---', '# 森林图 / Forest plot', '',
+    '<!-- AUTO:START shared-knowledge -->', '<!-- KNOWLEDGE_STATE eyJpdGVtIjp7InRpdGxlIjpudWxsfX0= -->',
+    '[中文](#中文) · [English](#English)', '', '## 中文', '', '森林图显示估计值与区间（$x ± 2s$）。', '',
+    '## English', '', 'Forest plots show condition-specific estimates and intervals.', '',
+    '## Paper applications', '', 'Application must never enter the definition.'].join('\n');
+  const row = readKnowledgeRegistryRow({ path: 'Wiki/methods/森林图.md', content, entityId: 'synthetic-forest' });
+  assert.equal(row.definitions_by_language['zh-CN'], '森林图显示估计值与区间（$x ± 2s$）。');
+  assert.equal(row.definitions_by_language.en, 'Forest plots show condition-specific estimates and intervals.');
+  assert.equal(row.title_en, 'Forest plot');
+  assert.ok(row.definitions.every(definition => !/KNOWLEDGE_STATE|Application must|\(#/u.test(definition)));
+});
+
+test('science catalogue pins the query, page version and registered identity to one run', async t => {
+  const f = await readingFirstIndexFixture(t), built = await f.build();
+  await f.save(built);
+  const runRoot = join(f.vaultRoot, 'synthetic-run');
+  await mkdir(runRoot);
+  const args = { runRoot, runId: 'synthetic-run', vaultRoot: f.vaultRoot };
+  const descriptor = await prepareReadingKnowledgeCatalog(args);
+  assert.deepEqual(await prepareReadingKnowledgeCatalog(args), descriptor);
+  const catalog = await readReadingKnowledgeCatalog({ ...args, descriptor });
+  assert.equal(descriptor.count, 1);
+  const [match] = searchReadingKnowledgeCatalog(catalog, 'SyntheticRateAlias');
+  assert.ok(match.reasons.includes('alias'));
+  const [ordinary] = searchReadingKnowledgeCatalog(catalog, 'sharedknowledgeneedle');
+  assert.equal(ordinary.path, match.path);
+  const params = { ...args, catalog, path: match.path, expectedSha256: match.content_sha256 };
+  assert.match((await readReadingKnowledgeCatalogEntry(params)).content, /sharedknowledgeneedle/u);
+  await assert.rejects(readReadingKnowledgeCatalogEntry({ ...params, expectedSha256: 'wrong' }), /RF_KNOWLEDGE_CATALOG_ENTRY_VERSION_REQUIRED/);
+  await assert.rejects(readReadingKnowledgeCatalogEntry({ ...params, path: 'Wiki/other/private.md' }), /RF_KNOWLEDGE_CATALOG_ENTRY_UNASSIGNED/);
+  await assert.rejects(readReadingKnowledgeCatalog({ ...args, runId: 'other-run', descriptor }), /RF_KNOWLEDGE_CATALOG_INVALID/);
+  await writeFile(join(f.vaultRoot, match.path), match.content ?? (await readFile(join(f.vaultRoot, match.path), 'utf8')) + '\nCurrent human edit.');
+  await assert.rejects(readReadingKnowledgeCatalogEntry(params), /RF_KNOWLEDGE_CATALOG_ENTRY_CHANGED/);
+  await writeFile(join(runRoot, descriptor.reference.path), '{}');
+  await assert.rejects(readReadingKnowledgeCatalog({ ...args, descriptor }), /RF_KNOWLEDGE_CATALOG_CHANGED/);
+});
+
+test('role lookup returns bounded queries, pinned current text and every assigned comparison page', async t => {
+  const f = await readingFirstIndexFixture(t), built = await f.build();
+  await f.save(built);
+  const runRoot = join(f.vaultRoot, 'synthetic-knowledge-role');
+  const runId = 'synthetic-role', codeRoot = fileURLToPath(new URL('../../', import.meta.url));
+  await mkdir(runRoot);
+  const knowledgeCatalog = await prepareReadingKnowledgeCatalog({ runRoot, runId, vaultRoot: f.vaultRoot });
+  const paths = [];
+  const assertFile = async (action, path) => { assert.equal(action, 'read'); paths.push(path); };
+  const scope = { role: 'methods', codeRoot, runRoot, runId, vaultRoot: f.vaultRoot, knowledgeCatalog };
+  const query = await runKnowledgeRoleTool(scope, 'search-knowledge', { query: 'SyntheticRateAlias' }, assertFile);
+  assert.equal(query.count, 1);
+  const [{ path, content_sha256 }] = query.entries;
+  const args = { registered_path: path, sha256: content_sha256 };
+  const first = await runKnowledgeRoleTool(scope, 'read-knowledge', { ...args, limit: 70 }, assertFile);
+  assert.equal(first.status, 'partial');
+  const rest = await runKnowledgeRoleTool(scope, 'read-knowledge', { ...args, offset: first.next_offset }, assertFile);
+  assert.equal(rest.status, 'complete');
+  assert.equal(rest.sha256, first.sha256);
+  assert.match(first.text + rest.text, /Only sharedknowledgeneedle is explained here./u);
+  assert.doesNotMatch(first.text + rest.text, /KNOWLEDGE_STATE/u);
+  await assert.rejects(runKnowledgeRoleTool(scope, 'read-knowledge', { ...args, sha256:'wrong' }, assertFile), /RF_KNOWLEDGE_CATALOG_ENTRY_VERSION_REQUIRED/);
+  const ambiguousLanguage = await runKnowledgeRoleTool({...scope,role:'independent-verifier',revisionProfile:'reading-revision-1.3'},
+    'read-knowledge',{...args,query:'paper-applications'},assertFile);
+  assert.equal(ambiguousLanguage.status,'unavailable');
+  assert.equal(ambiguousLanguage.withheld.original_language_unresolved,1);
+  assert.deepEqual(ambiguousLanguage.applications,[]);
+  const report = join(runRoot, 'review-inputs', 'review', 'knowledge-comparisons.json');
+  await mkdir(dirname(report), { recursive: true });
+  const rows = Array.from({length: 9}, (_, i) => ({
+    knowledge_id:'proposed', registered_path:'Wiki/methods/Related ' + i + '.md', candidate_definition:['Candidate definition.'],
+    registered_definition:['Registered definition ' + i + '.'], reasons:['definition-bm25'],
+  }));
+  const bytes = Buffer.from(JSON.stringify(rows)), sha256 = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+  await writeFile(report, bytes);
+  const comparisonScope = {...scope, role:'independent-verifier',
+    knowledgeComparisons:{path:report,sha256,byte_length:bytes.length}};
+  await assert.rejects(runKnowledgeRoleTool(scope, 'compare-knowledge', {knowledge_id:'proposed'}, assertFile), /APA_ROLE_KNOWLEDGE_COMPARISONS_DENIED/);
+  let offset = 1;
+  const delivered = [];
+  do {
+    const response = await runKnowledgeRoleTool(comparisonScope, 'compare-knowledge', {knowledge_id:'proposed', offset, sha256}, assertFile);
+    assert.equal(response.count, 9);
+    delivered.push(...response.comparisons);
+    offset = response.next_offset;
+  } while (offset !== null);
+  assert.deepEqual(delivered, rows);
+  assert.deepEqual(new Set(paths), new Set([join(runRoot, knowledgeCatalog.reference.path), report]));
+  await assert.rejects(runKnowledgeRoleTool(comparisonScope, 'compare-knowledge', {knowledge_id:'proposed', offset:3}, assertFile), /APA_ROLE_KNOWLEDGE_VERSION_REQUIRED/);
+  await writeFile(report, '[]');
+  await assert.rejects(runKnowledgeRoleTool(comparisonScope, 'compare-knowledge', {knowledge_id:'proposed'}, assertFile), /APA_ROLE_KNOWLEDGE_COMPARISONS_CHANGED/);
+});
+
+test('only a 1.3 Review can page managed text of a directly linked registered original paper', async t => {
+  const f = await readingFirstIndexFixture(t, { sourceLanguage:'en' });
+  await f.save(await f.build());
+  const runRoot = join(f.vaultRoot, 'synthetic-application-review');
+  const runId = 'application-review', codeRoot = fileURLToPath(new URL('../../', import.meta.url));
+  await mkdir(runRoot);
+  const knowledgeCatalog = await prepareReadingKnowledgeCatalog({ runRoot, runId, vaultRoot:f.vaultRoot });
+  const scope = { role:'independent-verifier', revisionProfile:'reading-revision-1.3', codeRoot, runRoot, runId, vaultRoot:f.vaultRoot, knowledgeCatalog };
+  const assertFile = async (action, path) => assert.deepEqual([action,path], ['read',join(runRoot,knowledgeCatalog.reference.path)]);
+  const query = await runKnowledgeRoleTool(scope,'search-knowledge',{query:'SyntheticRateAlias'},assertFile);
+  const [node] = query.entries;
+  const parent = {registered_path:node.path, sha256:node.content_sha256};
+  const listing = { ...parent, query:'paper-applications' };
+  const initial = await runKnowledgeRoleTool(scope,'read-knowledge',listing,assertFile);
+  assert.equal(initial.count, 1);
+  const [entry] = initial.applications;
+  assert.deepEqual([entry.paper_id,entry.language,entry.path], [f.identity.paper_id,'en',f.paper.paths.en]);
+  const original = join(f.vaultRoot, entry.path);
+  await writeFile(original, (await readFile(original,'utf8')) + '\nPersonal sentinel outside all managed ranges.\n');
+  const read = { ...parent, application_path:entry.path, application_sha256:entry.sha256 };
+  const first = await runKnowledgeRoleTool(scope,'read-knowledge',{...read,limit:80},assertFile);
+  const rest = await runKnowledgeRoleTool(scope,'read-knowledge',{...read,offset:first.next_offset},assertFile);
+  assert.equal(first.status,'partial');
+  assert.equal(rest.status,'complete');
+  assert.equal(rest.sha256,entry.sha256);
+  assert.match(first.text + rest.text,/Connected synthetic design/u);
+  assert.doesNotMatch(first.text + rest.text,/Personal sentinel|AUTO:START/u);
+  await assert.rejects(runKnowledgeRoleTool({...scope,role:'methods'},'read-knowledge',listing,assertFile),/APA_ROLE_KNOWLEDGE_APPLICATIONS_DENIED/);
+  await assert.rejects(runKnowledgeRoleTool({...scope,revisionProfile:'reading-revision-1.2'},'read-knowledge',read,assertFile),/APA_ROLE_KNOWLEDGE_APPLICATIONS_DENIED/);
+  await assert.rejects(runKnowledgeRoleTool(scope,'read-knowledge',{...read,application_path:f.paper.paths['zh-CN']},assertFile),/RF_KNOWLEDGE_APPLICATION_UNASSIGNED/);
+  await assert.rejects(runKnowledgeRoleTool(scope,'read-knowledge',{...read,application_path:'Wiki/sources/unregistered.md'},assertFile),/RF_KNOWLEDGE_APPLICATION_UNASSIGNED/);
+  await assert.rejects(runKnowledgeRoleTool(scope,'read-knowledge',{...read,application_path:'../outside.md'},assertFile),/RF_KNOWLEDGE_APPLICATION_UNASSIGNED/);
+  await writeFile(original, (await readFile(original,'utf8')).replace('Connected synthetic design.', 'The current edited design.'));
+  await assert.rejects(runKnowledgeRoleTool(scope,'read-knowledge',{...read,offset:first.next_offset},assertFile),/RF_KNOWLEDGE_APPLICATION_VERSION_CHANGED/);
+  const updated = await runKnowledgeRoleTool(scope,'read-knowledge',listing,assertFile);
+  assert.notEqual(updated.applications_sha256,initial.applications_sha256);
 });

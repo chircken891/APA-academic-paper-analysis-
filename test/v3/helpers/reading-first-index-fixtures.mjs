@@ -8,7 +8,7 @@ import { buildBilingualIndex } from '../../../scripts/v3/phase22-search.mjs';
 import { phase22GenerationPaths, PHASE22_COMMIT_PATH } from '../../../scripts/v3/phase22-active-version.mjs';
 
 export const digest = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
-export async function readingFirstIndexFixture(t, { suffix = 'a', vaultRoot, knowledgeRegistry = [], legacyKnowledgeKey = false } = {}) {
+export async function readingFirstIndexFixture(t, { suffix = 'a', vaultRoot, knowledgeRegistry = [], legacyKnowledgeKey = false, sourceLanguage } = {}) {
   const root = vaultRoot ?? await mkdtemp(join(tmpdir(), 'reading-first-index-'));
   if (!vaultRoot) t.after(() => rm(root, { recursive: true, force: true }));
   const identity = { paper_id: 'pap_' + suffix.repeat(32), run_id: 'run_' + suffix.repeat(32), analysis_revision: 'rev_' + suffix.repeat(32) };
@@ -25,7 +25,8 @@ export async function readingFirstIndexFixture(t, { suffix = 'a', vaultRoot, kno
     { heading: language === 'en' ? 'Methods' : '方法', paragraphs: [language === 'en' ? 'Connected synthetic design.' : '连贯合成设计。'] },
     { heading: language === 'en' ? 'Findings' : '发现', paragraphs: [language === 'en' ? 'The finalresultneedle holds only in this synthetic comparison.' : '最终结果检索词仅适用于此合成比较。'] },
   ] }));
-  const rendered = renderReadingFirstObsidian({ identity, presentation, views, knowledgeRegistry });
+  const rendered = renderReadingFirstObsidian({ identity, presentation, views, knowledgeRegistry,
+    ...(sourceLanguage ? { noteLayout: 'source-language-1.0', sourceLanguage } : {}) });
   const manifestPath = '.apa-v3/reading-first/presentation/' + identity.run_id + '.json';
   const notes = Object.fromEntries(rendered.notes.map(note => [note.language, note.bytes]));
   const manifest = {

@@ -6,7 +6,7 @@ import { createConfiguredScienceRequest, getConfiguredReadingDispatchArguments, 
 import { createOwnedArtifactBroker, commitOwnedArtifact, readOwnedArtifact, repairOwnedArtifactReceipt } from './owned-artifact-store.mjs';
 import { ingestObservedRunStep, stopsNativeRoleAcceptance } from './phase21-runner.mjs';
 import { fingerprintReadingFirst, assertReadingBindingCurrent, buildReadingFirstHandoff, createReadingFirstRequests, snapshotReadingFirstRuntime, restoreReadingFirstRuntime } from './reading-first-runtime.mjs';
-import { compactionEnabled, compactionReminder } from './reading-compaction.mjs';
+import { compactionBoundaryEnabled, compactionReminder } from './reading-compaction.mjs';
 import { normalizeHostReceipt, validateHostReceiptEvidence } from './reading-host-evidence.mjs';
 import { validateReadingResources } from './reading-resources.mjs';
 import { assertSourceOnlyContent, readingPresentationSourceText, sourceOnlyLanguage } from './reading-language-handoff.mjs';
@@ -14,7 +14,9 @@ import { normalizeReadingFirstMap } from './reading-first-obsidian.mjs';
 import { assertEvidenceAbstract, assertEvidenceResultCoverage, assertMethodsFirstScience, assertResultModules, evidenceResultInventory } from './methods-first-handoff.mjs';
 import { assertResultWorkspaceCurrent } from './results-module-workspace.mjs';
 import { APA_SCIENCE_ROLES as roles, extractHostTaskHandle } from '../apa-model-policy.mjs';
-import { supportsRevisionSubmission, isContentCompleteReadingProfile, isMethodsFirstReadingProfile } from '../lib/reading-profiles.mjs';
+import { supportsStrictRevision, supportsRevisionSubmission, isContentCompleteReadingProfile, isMethodsFirstReadingProfile } from '../lib/reading-profiles.mjs';
+import { prepareReadingKnowledgeCatalog, readReadingKnowledgeCatalog } from './reading-first-knowledge-registry.mjs';
+import { validateReadingScienceKnowledgeHandoff } from './reading-first-knowledge.mjs';
 
 const dependencies = { evidence: [], methods: ['evidence'], results: ['evidence'], interpretation: ['evidence', 'methods', 'results'], 'scientific-reading': ['evidence', 'methods', 'results', 'interpretation'], integration: ['evidence', 'methods', 'results', 'interpretation', 'scientific-reading'] };
 const controllers = new WeakMap();
@@ -22,6 +24,8 @@ const copy = value => structuredClone(value);
 const hash = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const same = (a, b) => fingerprintReadingFirst(a) === fingerprintReadingFirst(b);
 const fail = code => { const error = new Error(code); error.code = code; throw error; };
+const catalogRoles = new Set(['methods', 'results', 'integration']);
+const usesKnowledgeCatalog = data => supportsStrictRevision(data.prepared.runControl.reading_first_binding.configured_setup.revision_submission_profile);
 function configuredPromptFiles(prepared) {
   const setup = prepared.runControl.reading_first_binding.configured_setup;
   if (!Array.isArray(setup.prompt_files) || !setup.prompt_files.length
@@ -37,6 +41,11 @@ function ownedPath(root, path) {
 }
 // A role whose payload names the committed registry input reads that file; it must exist before the request is emitted or dispatched.
 async function assertRegistryInput(data, role) {
+  if (catalogRoles.has(role) && usesKnowledgeCatalog(data)) {
+    await readReadingKnowledgeCatalog({ runRoot: data.prepared.paths.runRoot, runId: data.prepared.runControl.run_id,
+      descriptor: data.knowledge_catalog });
+    return;
+  }
   const path = data.payloads[role]?.committed_knowledge_registry;
   if (path === undefined) return;
   let info = null;
@@ -435,7 +444,7 @@ function scienceCompactionBoundary(state) {
 export function getScienceCompactionReminder({ controller } = {}) {
   const state = controllerState(controller), data = state.data, binding = data.prepared.runControl.reading_first_binding;
   const boundary = scienceCompactionBoundary(state);
-  if (!compactionEnabled(binding) || !boundary || !boundary.saved || boundary.running_count !== 0) return null;
+  if (!boundary || !compactionBoundaryEnabled(binding, boundary.id) || !boundary.saved || boundary.running_count !== 0) return null;
   return compactionReminder(boundary.id, { run_id: data.prepared.runControl.run_id, paper_id: data.prepared.scientificInput.identity.paper_id,
     run_root: data.prepared.paths.runRoot, checkpoint_path: state.path, binding_source: state.path + '#data.prepared.runControl.reading_first_binding',
     binding, calls_used: scienceCalls(data), budget_summary: scienceBudget(data), sources: data.prepared.scientificInput.sources,
@@ -476,6 +485,11 @@ export async function prepareScienceRequests({ controller } = {}) {
   return serial(state, async () => {
     await validateCurrent(state);
     const selected = roles.filter(role => unpreparedRole(state.data, role) && dependencies[role].every(dep => activeEntry(state.data, dep).receipt));
+    const { data } = state;
+    if (usesKnowledgeCatalog(data) && selected.some(role => catalogRoles.has(role)) && !data.knowledge_catalog) {
+      data.knowledge_catalog = await prepareReadingKnowledgeCatalog({ runRoot: data.prepared.paths.runRoot, runId: data.prepared.runControl.run_id,
+        vaultRoot: data.prepared.runControl.reading_first_binding.configured_setup.knowledge_registry.vault_root });
+    }
     for (const role of selected) await assertRegistryInput(state.data, role);
     if (selected.length) { const b=state.data.prepared.runControl.reading_first_binding; if (state.data.executionLedger.length+roles.filter(role=>unpreparedRole(state.data,role)).length+3+(b.presentation_mode==='reading-editor'?1:0)>b.max_total_calls) fail('SCIENCE_BUDGET_EXHAUSTED'); }
     if (selected.length) {
@@ -498,7 +512,10 @@ export async function prepareScienceRequests({ controller } = {}) {
         if (role === 'results' && supportsRevisionSubmission(state.data.prepared.runControl.reading_first_binding.configured_setup.revision_submission_profile)) {
           resourcePayload.result_module_inventory = evidenceResultInventory(upstream.evidence.content, state.data.prepared.scientificInput.sources);
         }
-        const request = createConfiguredScienceRequest({ prepared: state.data.prepared, role, task: activeTask(state.data, role), dispatchContext: state.broker.dispatchContext, payload: { ...(state.data.payloads[role] ?? {}), upstream, ...resourcePayload } });
+        const catalog = usesKnowledgeCatalog(data) && catalogRoles.has(role) ? data.knowledge_catalog : null;
+        const request = createConfiguredScienceRequest({ prepared: state.data.prepared, role, task: activeTask(state.data, role), dispatchContext: state.broker.dispatchContext, payload: { ...(state.data.payloads[role] ?? {}),
+          ...(catalog ? { committed_knowledge_registry: catalog.reference.path, knowledge_catalog: catalog } : {}),
+          upstream, ...resourcePayload } });
         reserveExecution(state.data.executionLedger,{execution_id:request.emittedStep.action_id,task_id:activeTask(state.data,role).task_id,action_id:request.emittedStep.action_id,handle:null,tool:request.emittedStep.action,arguments:request.emittedStep.arguments,kind:'initial'},state.data.prepared.runControl.reading_first_binding.max_total_calls);
         activeEntry(state.data, role).request = copy(request);
       }
@@ -642,6 +659,11 @@ export async function acceptScienceResult({ controller, role, instructionHashRec
         if (isMethodsFirstReadingProfile(setup.instruction_profile)) {
           assertMethodsFirstScience(value, scientificInput.sources, { sourceLanguage });
           if (sourceLanguage) readingPresentationSourceText(value.presentation, sourceLanguage);
+          if (usesKnowledgeCatalog(state.data)) {
+            const catalog = await readReadingKnowledgeCatalog({ runRoot: state.data.prepared.paths.runRoot,
+              runId: runControl.run_id, descriptor: state.data.knowledge_catalog });
+            validateReadingScienceKnowledgeHandoff({ handoff: value.knowledge_handoff, presentation: value.presentation, catalog });
+          }
         } else if (value.presentation?.map != null) {
           const sectionIds=Array.isArray(value.presentation.sections) ? new Set(value.presentation.sections.map(section=>section?.id)) : undefined;
           try { normalizeReadingFirstMap(value.presentation.map,sectionIds); } catch (cause) { throw Object.assign(new Error('SCIENCE_CONTENT_INVALID'),{code:'SCIENCE_CONTENT_INVALID',details:{field:'presentation.map',cause:cause.code ?? cause.message}}); }

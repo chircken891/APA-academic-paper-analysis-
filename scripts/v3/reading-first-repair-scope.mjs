@@ -14,7 +14,7 @@ export function repairScopeCatalog(views, presentation) {
   };
   return catalogs;
 }
-export function validateRepairScopes(review, views, presentation) {
+export function validateRepairScopes(review, views, presentation, {strictRequirements = false} = {}) {
   const catalogs=repairScopeCatalog(views,presentation);
   for (const issue of review.issues.filter(issue => issue.severity === 'material')) {
     const scope=issue.repair_scope;
@@ -30,7 +30,8 @@ export function validateRepairScopes(review, views, presentation) {
       }
     }
     if (scope.status === 'unresolved') fail('READING_FIRST_REPAIR_SCOPE_UNRESOLVED');
-    if (!keys.some(key => scope[key].length)) fail('READING_FIRST_REPAIR_SCOPE_INVALID');
+    const rendererPaths = strictRequirements && issue.repair_owner==='renderer' && issue.affected_paths?.length;
+    if (!keys.some(key => scope[key].length) && !rendererPaths) fail('READING_FIRST_REPAIR_SCOPE_INVALID');
   }
 }
 
@@ -170,7 +171,21 @@ export function assertWriterRepairScope(base, revised, { issues, knowledge_ids =
   return [...new Set(changes)];
 }
 
-export function assertEditorRepairScope(base, revised, review, presentation) {
+function maskLocalizedFields(before, after, language) {
+  if (!before || !after || typeof before!=='object' || typeof after!=='object') return;
+  if (Array.isArray(before) || Array.isArray(after)) {
+    if (Array.isArray(before) && Array.isArray(after) && before.length===after.length) {
+      before.forEach((item,index)=>maskLocalizedFields(item,after[index],language));
+    }
+    return;
+  }
+  for (const [key,value] of Object.entries(before)) {
+    if (key===language && typeof value==='string' && typeof after[key]==='string' && after[key].trim()) after[key]=value;
+    else maskLocalizedFields(value,after[key],language);
+  }
+}
+
+export function assertEditorRepairScope(base, revised, review, presentation, {strictRequirements = false} = {}) {
   const methodsFirst = base.schema_version === METHODS_READING_EDITOR_PROFILE;
   const catalogue = presentation?.knowledge ?? [];
   const methods = new Set(catalogue.filter(row => row.type === 'method' || row.kind === 'method').map(row => row.id));
@@ -179,24 +194,22 @@ export function assertEditorRepairScope(base, revised, review, presentation) {
   const inventoryLinks = { en: new Map(), 'zh-CN': new Map() };
   const links = row => [...new Set([...(row.knowledge_id===undefined ? [] : [row.knowledge_id]),...(row.knowledge_ids ?? [])])].sort();
   const materialIssues=review.issues.filter(issue=>issue.severity==='material');
-  const scopes=materialIssues.map(issue=>issue.repair_scope);
-  const inventoryScopes=materialIssues
-    .filter(issue=>issue.kind==='method-inventory' && issue.repair_owner==='editor' && issue.repair_scope.status==='located')
-    .map(issue=>issue.repair_scope);
-  const ids=key=>new Set(scopes.flatMap(scope=>scope[key]));
-  const sections=ids('section_ids'), knowledge=ids('knowledge_ids'), visuals=ids('visual_ids');
-  const scopesForEntry = item => {
-    const references = item.section_ids ?? [];
-    return inventoryScopes.filter(scope => references.length && references.every(id => scope.section_ids.includes(id)));
-  };
+  const issuesForLanguage = language => !strictRequirements ? materialIssues : materialIssues.flatMap(issue=>{
+    if (issue.affected_languages?.length && !issue.affected_languages.includes(language)) return [];
+    if (issue.repair_owner !== 'editor' || !issue.repair_requirements?.length) return [issue];
+    const targets = issue.repair_requirements.filter(row=>row.repair_owner==='editor' && row.target.language===language);
+    const selected = {status:issue.repair_scope.status};
+    for (const [key,kind] of [['section_ids','section'],['visual_ids','visual'],['knowledge_ids','knowledge'],['editor_fields','editor-field']]) {
+      selected[key] = targets.filter(row=>row.target.kind===kind).map(row=>row.target.id);
+    }
+    return [{...issue,repair_scope:selected}];
+  });
   const hasScopedLinks = (linked, candidates) => linked.every(id => sharedNodes.has(id)
     && candidates.some(scope => scope.knowledge_ids.includes(id)));
-  const inScope=(item, kind) => kind==='sections' ? sections.has(item.section_id)
-    : kind==='visuals' ? visuals.has(item.id) || (item.notes ?? []).some(note=>sections.has(note.section_id))
-    : (item.section_ids ?? []).some(id=>sections.has(id)) || knowledge.has(item.knowledge_id) || (item.knowledge_ids ?? []).some(id=>knowledge.has(id));
   const left=structuredClone(base), right=structuredClone(revised);
   delete left.views_fingerprint; delete right.views_fingerprint;
-  if (ids('editor_fields').has('map')) {
+  const mapLanguages=['en','zh-CN'].filter(language=>issuesForLanguage(language).some(issue=>issue.repair_scope.editor_fields.includes('map')));
+  if (mapLanguages.length===2) {
     const fields = ['reading-editor-1.4', 'reading-editor-1.5'].includes(base.schema_version) ? ['argument', 'primary_finding_ids'] : ['map'];
     for (const field of fields) {
       delete left[field];
@@ -204,6 +217,10 @@ export function assertEditorRepairScope(base, revised, review, presentation) {
     }
   } else {
     if (methodsFirst) maskReviewedArgumentText(left,right,materialIssues,presentation);
+    if (mapLanguages.length===1) {
+      maskLocalizedFields(left.argument,right.argument,mapLanguages[0]);
+      maskLocalizedFields(left.map,right.map,mapLanguages[0]);
+    }
     const prior = left.argument?.stage_map?.step_text, revisedText = right.argument?.stage_map?.step_text;
     for (const issue of materialIssues) for (const id of reviewedMapStepTextIds(issue, left)) {
       for (const language of issue.affected_languages ?? []) {
@@ -214,68 +231,84 @@ export function assertEditorRepairScope(base, revised, review, presentation) {
       }
     }
   }
-  for (const language of ['en','zh-CN']) for (const kind of ['overview','sections','methods','visuals']) {
-    const listPath=`languages.${language}.${kind}`;
-    const before=left.languages?.[language]?.[kind];
-    let after=right.languages?.[language]?.[kind];
-    if (before === undefined && after === undefined) continue;
-    if (!Array.isArray(before) || !Array.isArray(after)) reject(listPath);
-    if (kind==='visuals') {
-      const existing=new Set(before.map(item=>item.id));
-      if (new Set(after.map(item=>item.id)).size!==after.length) reject(listPath);
-      for (const item of after.filter(item=>!existing.has(item.id))) {
-        const itemPath=`${listPath}[${item.id}]`;
-        if (!visuals.has(item.id)) reject(itemPath);
-        if ((item.notes ?? []).some(note=>!sections.has(note.section_id))) reject(`${itemPath}.notes`);
-      }
-      // Only approved new visuals are removed from the comparison. Existing rows
-      // still pass the same identity, order and outside-content checks below.
-      after=right.languages[language][kind]=after.filter(item=>existing.has(item.id));
-    }
-    if (kind==='methods') {
-      const existing=new Set(before.map(item=>item.id));
-      if (new Set(after.map(item=>item.id)).size!==after.length) reject(listPath);
-      for (const item of after.filter(item=>!existing.has(item.id))) {
-        const itemPath=`${listPath}[${item.id}]`;
-        const entryScopes = scopesForEntry(item);
-        if (!entryScopes.length) reject(itemPath);
-        const linked = links(item);
-        if (linked.length) {
-          // An inventory-only issue could already insert a linked method with a section-only scope.
-          const sectionOnlyMethod = linked.every(id => methods.has(id))
-            && (!methodsFirst || (entryScopes.some(scope => !scope.knowledge_ids.length)
-              && linked.every(id => sharedNodes.has(id) && !knowledge.has(id))));
-          if (!sectionOnlyMethod && !(methodsFirst && hasScopedLinks(linked, entryScopes))) {
-            reject(...['knowledge_id','knowledge_ids'].filter(key=>item[key]!==undefined).map(key=>`${itemPath}.${key}`));
-          }
-          inventoryLinks[language].set(item.id, linked);
-        }
-      }
-      // Existing entries still go through the checks for identity, order and out-of-scope edits.
-      after=right.languages[language][kind]=after.filter(item=>existing.has(item.id));
-    }
-    if (before.length!==after.length) reject(listPath);
-    for (let i=0;i<before.length;i++) {
-      const a=before[i], b=after[i], identity=kind==='sections'?'section_id':kind==='methods'||kind==='visuals'?'id':null;
-      if (identity && a[identity]!==b[identity]) reject(listPath);
-      if (!inScope(a,kind)) continue;
-      const itemPath=`${listPath}[${identity ? a[identity] : i}]`;
-      for (const key of ['section_ids','knowledge_id']) if (JSON.stringify(a[key])!==JSON.stringify(b[key])) reject(`${itemPath}.${key}`);
-      if (JSON.stringify(a.knowledge_ids) !== JSON.stringify(b.knowledge_ids)) {
-        if (kind !== 'methods' || !methodsFirst || !Array.isArray(b.knowledge_ids)) reject(`${itemPath}.knowledge_ids`);
-        const originalLinks = a.knowledge_ids ?? [];
-        const added = b.knowledge_ids.filter(id => !originalLinks.includes(id));
-        const retained = b.knowledge_ids.filter(id => originalLinks.includes(id));
-        if (!added.length || new Set(added).size !== added.length
-          || JSON.stringify(retained) !== JSON.stringify(originalLinks)
-          || !hasScopedLinks(added, scopesForEntry(a))) reject(`${itemPath}.knowledge_ids`);
-        inventoryLinks[language].set(a.id, links(b));
-      }
+  for (const language of ['en','zh-CN']) {
+    const editionIssues = issuesForLanguage(language);
+    const scopes=editionIssues.map(issue=>issue.repair_scope);
+    const ids=key=>new Set(scopes.flatMap(scope=>scope[key]));
+    const sections=ids('section_ids'), knowledge=ids('knowledge_ids'), visuals=ids('visual_ids');
+    const inventoryScopes=editionIssues
+      .filter(issue=>issue.kind==='method-inventory' && issue.repair_owner==='editor' && issue.repair_scope.status==='located')
+      .map(issue=>issue.repair_scope);
+    const scopesForEntry = item => {
+      const references = item.section_ids ?? [];
+      return inventoryScopes.filter(scope=>references.length && references.every(id=>scope.section_ids.includes(id)));
+    };
+    const inScope=(item, kind) => kind==='sections' ? sections.has(item.section_id)
+      : kind==='visuals' ? visuals.has(item.id) || (item.notes ?? []).some(note=>sections.has(note.section_id))
+      : (item.section_ids ?? []).some(id=>sections.has(id)) || knowledge.has(item.knowledge_id) || (item.knowledge_ids ?? []).some(id=>knowledge.has(id));
+    for (const kind of ['overview','sections','methods','visuals']) {
+      const listPath=`languages.${language}.${kind}`;
+      const before=left.languages?.[language]?.[kind];
+      let after=right.languages?.[language]?.[kind];
+      if (before === undefined && after === undefined) continue;
+      if (!Array.isArray(before) || !Array.isArray(after)) reject(listPath);
       if (kind==='visuals') {
-        const outside=rows=>(rows ?? []).filter(row=>!sections.has(row.section_id));
-        if (JSON.stringify(outside(a.notes))!==JSON.stringify(outside(b.notes))) reject(`${itemPath}.notes`);
+        const existing=new Set(before.map(item=>item.id));
+        if (new Set(after.map(item=>item.id)).size!==after.length) reject(listPath);
+        for (const item of after.filter(item=>!existing.has(item.id))) {
+          const itemPath=`${listPath}[${item.id}]`;
+          if (!visuals.has(item.id)) reject(itemPath);
+          if ((item.notes ?? []).some(note=>!sections.has(note.section_id))) reject(`${itemPath}.notes`);
+        }
+        // Only approved new visuals are removed from the comparison. Existing rows
+        // still pass the same identity, order and outside-content checks below.
+        after=right.languages[language][kind]=after.filter(item=>existing.has(item.id));
       }
-      before[i]=null; after[i]=null;
+      if (kind==='methods') {
+        const existing=new Set(before.map(item=>item.id));
+        if (new Set(after.map(item=>item.id)).size!==after.length) reject(listPath);
+        for (const item of after.filter(item=>!existing.has(item.id))) {
+          const itemPath=`${listPath}[${item.id}]`;
+          const entryScopes = scopesForEntry(item);
+          if (!entryScopes.length) reject(itemPath);
+          const linked = links(item);
+          if (linked.length) {
+            // An inventory-only issue could already insert a linked method with a section-only scope.
+            const sectionOnlyMethod = linked.every(id => methods.has(id))
+              && (!methodsFirst || (entryScopes.some(scope => !scope.knowledge_ids.length)
+                && linked.every(id => sharedNodes.has(id) && !knowledge.has(id))));
+            if (!sectionOnlyMethod && !(methodsFirst && hasScopedLinks(linked, entryScopes))) {
+              reject(...['knowledge_id','knowledge_ids'].filter(key=>item[key]!==undefined).map(key=>`${itemPath}.${key}`));
+            }
+            inventoryLinks[language].set(item.id, linked);
+          }
+        }
+        // Existing entries still go through the checks for identity, order and out-of-scope edits.
+        after=right.languages[language][kind]=after.filter(item=>existing.has(item.id));
+      }
+      if (before.length!==after.length) reject(listPath);
+      for (let i=0;i<before.length;i++) {
+        const a=before[i], b=after[i], identity=kind==='sections'?'section_id':kind==='methods'||kind==='visuals'?'id':null;
+        if (identity && a[identity]!==b[identity]) reject(listPath);
+        if (!inScope(a,kind)) continue;
+        const itemPath=`${listPath}[${identity ? a[identity] : i}]`;
+        for (const key of ['section_ids','knowledge_id']) if (JSON.stringify(a[key])!==JSON.stringify(b[key])) reject(`${itemPath}.${key}`);
+        if (JSON.stringify(a.knowledge_ids) !== JSON.stringify(b.knowledge_ids)) {
+          if (kind !== 'methods' || !methodsFirst || !Array.isArray(b.knowledge_ids)) reject(`${itemPath}.knowledge_ids`);
+          const originalLinks = a.knowledge_ids ?? [];
+          const added = b.knowledge_ids.filter(id => !originalLinks.includes(id));
+          const retained = b.knowledge_ids.filter(id => originalLinks.includes(id));
+          if (!added.length || new Set(added).size !== added.length
+            || JSON.stringify(retained) !== JSON.stringify(originalLinks)
+            || !hasScopedLinks(added, scopesForEntry(a))) reject(`${itemPath}.knowledge_ids`);
+          inventoryLinks[language].set(a.id, links(b));
+        }
+        if (kind==='visuals') {
+          const outside=rows=>(rows ?? []).filter(row=>!sections.has(row.section_id));
+          if (JSON.stringify(outside(a.notes))!==JSON.stringify(outside(b.notes))) reject(`${itemPath}.notes`);
+        }
+        before[i]=null; after[i]=null;
+      }
     }
   }
   const linkedIds=new Set([...inventoryLinks.en.keys(),...inventoryLinks['zh-CN'].keys()]);

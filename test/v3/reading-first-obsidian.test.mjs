@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { readingFirstViewsFingerprint } from '../../scripts/v3/reading-first-editor.mjs';
 import { validateReadingFirstPreviewFiles } from '../../scripts/v3/reading-first-preview.mjs';
-import { renderReadingFirstObsidian } from '../../scripts/v3/reading-first-obsidian.mjs';
+import { renderReadingFirstObsidian, repairFindingLabels } from '../../scripts/v3/reading-first-obsidian.mjs';
 import { applyReadingFirstKnowledgeContent, chartRepairKnowledge } from '../../scripts/v3/reading-first-knowledge.mjs';
 import { computeKnowledgeRebase } from '../../scripts/v3/reading-first-rebase.mjs';
 
@@ -98,6 +98,56 @@ for (const multiple of [false, true]) test(`historical 1.5 links a short index a
     ...result.generated_assets.map(row => ({ path: row.path, bytes: Buffer.from(row.content) })),
     ...result.assetPaths.filter(path => !path.endsWith('.canvas')).map(path => ({ path, bytes: Buffer.from('resource') }))];
   assert.equal(validateReadingFirstPreviewFiles(files).status, 'passed');
+});
+
+test('2.4 uses the scoped one-to-one claim title for both staged findings and study links', () => {
+  const data = methodsFirstInput(false, true);
+  data.instructionProfile = 'configured-reading-2.4';
+  data.stagedResearchMap = true;
+  const { argument } = data.readingEditor;
+  const text = en => ({ en, 'zh-CN': '已核对的发现' });
+  argument.claims[2].title = text('Corrected finding');
+  argument.stage_map = {
+    stages: [{ id:'main', title:text('Main'), entry:text('Study'), step_ids:['estimate'], claim_ids:argument.claims.map(c=>c.id) }],
+    transitions: [], step_text:{estimate:text('Analysis')}, finding_text:{burden:text('Observed estimates')},
+  };
+  const issue = { severity:'material', repair_owner:'renderer', repair_scope:{status:'located', section_ids:['findings'], editor_fields:['map']} };
+  const original = structuredClone(data);
+  const before = renderReadingFirstObsidian(data);
+  const repair = () => repairFindingLabels(data.presentation, data.readingEditor, [issue]);
+  const after = renderReadingFirstObsidian({...data, presentation:repair()});
+  for (const {language, content} of after.notes) {
+    const title = argument.claims[2].title[language];
+    assert.ok(content.includes('['+title+']('));
+    assert.ok(after.generated_assets.find(a=>a.language===language).content.includes('**'+title+'**'));
+    assert.ok(!before.notes.find(n=>n.language===language).content.includes('['+title+']('));
+  }
+  assert.deepEqual(data, original);
+  issue.repair_scope.section_ids = ['methods'];
+  assert.deepEqual(repair(), data.presentation);
+  issue.repair_scope.section_ids = ['findings'];
+  argument.claims[2].finding_ids.push('other');
+  assert.deepEqual(repair(), data.presentation);
+});
+
+test('2.4 renders method steps grouped under design only with matching bilingual index and map evidence', () => {
+  const data = methodsFirstInput(false, true);
+  data.instructionProfile = 'configured-reading-2.4';
+  data.readingEditor.argument.question.section_id = 'design';
+  data.presentation.map.steps[0].section_id = 'methods';
+  const expected = renderReadingFirstObsidian(data);
+  for (const view of data.views) view.sections.find(row => row.id === 'methods').module_id = 'design';
+  data.readingEditor.views_fingerprint = readingFirstViewsFingerprint(data.views);
+  const before = structuredClone(data);
+  const output = renderReadingFirstObsidian(data);
+  assert.deepEqual(output.notes, expected.notes);
+  assert.deepEqual(output.generated_assets, expected.generated_assets);
+  assert.deepEqual(data, before);
+  data.presentation.map.steps[0].section_id = 'design';
+  assert.throws(() => renderReadingFirstObsidian(data), {code:'RF_OBSIDIAN_MODULE_INVALID'});
+  data.presentation.map.steps[0].section_id = 'methods';
+  for (const lang of Object.values(data.readingEditor.languages)) lang.methods[0].section_ids = ['design','findings'];
+  assert.throws(() => renderReadingFirstObsidian(data), {code:'RF_OBSIDIAN_MODULE_INVALID'});
 });
 
 test('1.5 opens Chapter 3 with expanded bilingual entries and links to the renumbered sections', () => {
@@ -258,17 +308,17 @@ test('shared knowledge cross-references resolve forward and backward to the matc
   assert.throws(() => renderReadingFirstObsidian(data), { code: 'RF_OBSIDIAN_REFERENCE_INVALID' });
 });
 
-test('shared measurement background renders as a bilingual concept with its measure identity', () => {
+for (const kind of ['measure', 'measurement']) test(`shared ${kind} background renders as a bilingual concept with its measure identity`, () => {
   const data = input();
   data.presentation.knowledge_layout = 'shared-bilingual-1.0';
-  Object.assign(data.presentation.knowledge[0], { kind: 'measure', canonical_key: 'measure:standardised-rate' });
+  Object.assign(data.presentation.knowledge[0], { kind, canonical_key: 'measure:standardised-rate' });
   const result = renderReadingFirstObsidian(data);
   assert.equal(result.supportNotes.length, 1);
   assert.equal(result.supportNotes[0].path, 'Wiki/concepts/年龄标化.md');
   assert.match(result.supportNotes[0].content, /type: concept\n/);
   assert.match(result.supportNotes[0].content, /canonical_key: measure:standardised-rate\n/);
   for (const note of result.notes) assert.match(note.content, /\.\.\/concepts\//);
-  assert.equal(data.presentation.knowledge[0].kind, 'measure');
+  assert.equal(data.presentation.knowledge[0].kind, kind);
 });
 
 test('the method inventory links a paper-specific entry to its section in both notes', () => {

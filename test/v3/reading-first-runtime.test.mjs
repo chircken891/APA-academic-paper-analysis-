@@ -16,7 +16,7 @@ import { buildConfiguredReadingInstructions } from '../../scripts/v3/configured-
 import { getConfiguredReadingDispatchArguments } from '../../scripts/v3/configured-reading.mjs';
 import { reviewedReadingFirstFixture, syntheticReadingMapArgument } from './helpers/reading-first-publication-source-fixtures.mjs';
 import * as readingApi from '../../scripts/v3/reading-first-runtime.mjs';
-import { COMPACTION_POLICY } from '../../scripts/v3/reading-compaction.mjs';
+import { COMPACTION_POLICY, FOUR_BOUNDARY_COMPACTION_POLICY } from '../../scripts/v3/reading-compaction.mjs';
 import { READING_FIRST_PROFILE, SCIENCE_INDEX_PROFILE, fingerprintReadingFirst, resolveReadingWorkflowProfile, acceptReadingFirstResult, createReadingFirstReviewRequest, getReadingFirstState, createReadingFirstRevisionRequests, createReadingFirstRunControl, snapshotReadingFirstRuntime, restoreReadingFirstRuntime, createReadingFirstDraftRequests, createReadingFirstPresentationRequest, createReadingFirstEnrichmentRequests, buildReadingFirstHandoff } from '../../scripts/v3/reading-first-runtime.mjs';
 const createLanguageRequests = args => readingApi.createReadingFirstRequests(args);
 const renderReaderNotes = async ({ input, targetRegistry, existingTargets = [] } = {}) => readingApi.renderReadingFirstNotes({ controller: input.controller, targetRegistry, existingTargets });
@@ -31,9 +31,9 @@ async function commitCheckpoint(s, controller, id = 'checkpoint') {
 }
 
 test('stage compaction reminders freeze only the profile and never lock dispatch', async t => {
-  const s = await setup(t, { compactionPolicy: COMPACTION_POLICY });
+  const s = await setup(t, { compactionPolicy: FOUR_BOUNDARY_COMPACTION_POLICY });
   const { controller, requests } = s.created;
-  assert.deepEqual(s.binding.compaction_policy, { profile: COMPACTION_POLICY });
+  assert.deepEqual(s.binding.compaction_policy, { profile: FOUR_BOUNDARY_COMPACTION_POLICY });
   const receipt = await commitCheckpoint(s, controller);
   const writer = readingApi.getReadingCompactionReminder({ controller, boundaryId: 'before-writer', checkpointReceipt: receipt });
   assert.equal(writer.boundary_id, 'before-writer');
@@ -50,6 +50,18 @@ test('stage compaction reminders freeze only the profile and never lock dispatch
 test('bindings without the stage reminder profile produce no reminder', async t => {
   const s = await setup(t);
   assert.equal(readingApi.getReadingCompactionReminder({ controller: s.created.controller, boundaryId: 'before-writer' }), null);
+});
+
+test('4.0 has no Writer reminder and preserves the actual first-review candidate reference', async t => {
+  const s = await setup(t, { compactionPolicy: COMPACTION_POLICY });
+  const { controller } = s.created;
+  const checkpointReceipt = await commitCheckpoint(s, controller);
+  assert.equal(readingApi.getReadingCompactionReminder({ controller, boundaryId:'before-writer', checkpointReceipt }), null);
+  const presentation = {presentation_fingerprint:sha('review-package'),notes:[{path:'Wiki/sources/one.md'}]};
+  const review = readingApi.getReadingCompactionReminder({ controller, boundaryId:'before-review', checkpointReceipt, presentation });
+  const metadata = JSON.parse(review.compaction_prompt.split('\n\n').find(part => part.startsWith('{')));
+  assert.deepEqual(metadata.candidate_paths,presentation.notes.map(row => row.path));
+  assert.ok(review.compaction_prompt.includes(presentation.presentation_fingerprint));
 });
 
 async function setup(t, { instructionProfile = 'configured-reading-2.2', presentation, presentationRequired = false, writingMode = 'independent', sourceLanguage = 'en', presentationMode = 'writer', priorCalls = 0, maxTotalCalls, roleReplyContract, enrichmentPolicy, handoffProfile, legacyPresentationProfile, legacyRepairRouting = false, invalidRepairRouting = false, maxCalls = presentationMode==='reading-editor'?7:6, firstWritingLanguage, integrationContent = {}, scienceContent = {}, sourceId, writingSkills = {}, compactionPolicy } = {}) {
@@ -1251,6 +1263,7 @@ test('translation request carries the accepted source view and no science handof
   assert.deepEqual(payload.translation_context, { identity: s.handoff.identity, modules: presentation.modules, visuals: [{ id: 'fig1', label: { en: 'Figure 1', 'zh-CN': '图1' } }], knowledge: [{ id: 'rate', label: { en: 'Age standardisation', 'zh-CN': '年龄标化' } }], terminology: terminologyLedger });
   const message = request.emittedStep.arguments.message;
   assert.ok(message.includes(translationSection(s)));
+  assert.match(message, /Return JSON only to owned native path:/);
   assert.doesNotMatch(message, /science-index-1\.0|science_index|Full connected science for/);
   assert.match(requestPayloadMessage(s.created.requests[0]), /Full connected science for integration/);
   assert.equal(Object.hasOwn(request.packet.backend.configuration, 'translation'), false);

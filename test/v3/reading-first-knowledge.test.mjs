@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { applyReadingFirstKnowledgeContent, assertSharedKnowledgeApplicationMirror, bindPublishedKnowledgeReferences, collectSharedKnowledgeApplications, draftReadingFirstKnowledgeComparisons, knowledgeFilename, matchReadingFirstKnowledgeIdentity,
+import { applyReadingFirstKnowledgeContent, assertSharedKnowledgeApplicationMirror, bindPublishedKnowledgeReferences, collectSharedKnowledgeApplications, draftReadingFirstKnowledgeComparisons, knowledgeFilename, matchReadingFirstKnowledgeIdentity, validateReadingKnowledgeDecisions, validateReadingScienceKnowledgeHandoff,
   registeredKnowledgeReference, renderSharedKnowledge } from '../../scripts/v3/reading-first-knowledge.mjs';
+import { renderReadingFirstObsidian } from '../../scripts/v3/reading-first-obsidian.mjs';
 import { reviewedReadingFirstFixture } from './helpers/reading-first-publication-source-fixtures.mjs';
 
 const item = { id: 'pie', kind: 'method', canonical_key: 'method:pie', title: { 'zh-CN': '饼图', en: 'Pie chart' }, source_kind: 'method-background', paragraphs: { 'zh-CN': ['中文'], en: ['English'] } };
@@ -86,6 +87,148 @@ test('definition BM25 adds an advisory pair without granting identity reuse', ()
   const drafts = draftReadingFirstKnowledgeComparisons({ item: incoming, knowledgeRegistry, match, target: 'Wiki/methods/饼图.md' });
   assert.deepEqual(drafts.map(row => [row.status, row.registered_path, row.reasons]), [['draft', similar.path, ['definition-bm25']]]);
   assert.deepEqual(drafts[0].registered_definition, similar.definitions);
+});
+
+test('1.3 reuses the same chart across directories and preserves competing identities', () => {
+  const node = {
+    id: 'chart-forest-plot', canonical_key: 'method:chart-forest-plot', title: '森林图', title_en: 'Forest plot',
+    path: 'Wiki/methods/森林图.md', content: '# Forest plot\n\nKeep the existing definition.\n', current_content: true,
+  };
+  const proposed = { ...item, kind: 'concept', id: 'forest-plot', canonical_key: 'forest-plot', title: { en: 'Forest plot', 'zh-CN': '森林图' } };
+  let knowledgeRegistry = [node];
+  const knowledgeIdentityProfile = 'reading-revision-1.3';
+  let identityMatch = matchReadingFirstKnowledgeIdentity({ item: proposed, knowledgeRegistry, knowledgeIdentityProfile });
+  assert.deepEqual(identityMatch.paths, [node.path]);
+  const { note, proposal } = renderSharedKnowledge({ item: proposed, identityMatch, knowledgeRegistry, knowledgeIdentityProfile,
+    paperTargets: currentTargets, paperId: 'new', paperTitle: 'New paper', vaultPath: value => value, href });
+  assert.equal(note.path, node.path);
+  assert.equal(proposal.path, node.path);
+  assert.match(note.content, /Keep the existing definition/u);
+  assert.match(note.content, /New paper · English/u);
+  assert.match(note.content, /New paper · 中文/u);
+  const duplicate = { ...node, id: 'second-forest-plot', canonical_key: 'concept:second-forest-plot', path: 'Wiki/concepts/森林图.md' };
+  knowledgeRegistry = [node, duplicate];
+  identityMatch = matchReadingFirstKnowledgeIdentity({ item: proposed, knowledgeRegistry, knowledgeIdentityProfile });
+  assert.deepEqual(identityMatch.ambiguous_paths, [duplicate.path, node.path]);
+  assert.deepEqual(identityMatch.paths, []);
+  const explicit = matchReadingFirstKnowledgeIdentity({
+    item: { ...proposed, canonical_key: node.canonical_key }, knowledgeRegistry, knowledgeIdentityProfile,
+  });
+  assert.deepEqual(explicit.paths, [node.path]);
+  assert.deepEqual(explicit.duplicate_paths, [duplicate.path]);
+  assert.deepEqual(draftReadingFirstKnowledgeComparisons({ item: proposed, knowledgeRegistry, match: explicit,
+    target: node.path, knowledgeIdentityProfile }).map(row=>[row.registered_path,row.reasons]), [[duplicate.path,['duplicate-bilingual-name']]]);
+  const sameName = { ...proposed, title: { ...proposed.title, en: 'Forest inventory' } };
+  const unresolved = matchReadingFirstKnowledgeIdentity({ item: sameName, knowledgeRegistry: [node], knowledgeIdentityProfile });
+  assert.deepEqual(unresolved.paths, []);
+  assert.deepEqual(unresolved.candidate_paths, [node.path]);
+  assert.equal(unresolved.candidate_reason, 'conflicting-name');
+});
+
+test('1.3 proposes related explanations across methods and concepts without assigning identity', () => {
+  const registry = [{ id: 'sector', title: 'Circular display', path: 'Wiki/concepts/Circular display.md',
+    definitions: ['A circular display encodes category proportion by wedge area.'] }];
+  const incoming = { ...item, paragraphs: { en: ['Wedges represent category proportion in a circular display.'], 'zh-CN': ['扇区面积代表分类占比。'] } };
+  const knowledgeIdentityProfile = 'reading-revision-1.3';
+  const match = matchReadingFirstKnowledgeIdentity({ item: incoming, knowledgeRegistry: registry, knowledgeIdentityProfile });
+  assert.deepEqual(match.paths, []);
+  assert.deepEqual(draftReadingFirstKnowledgeComparisons({ item: incoming, knowledgeRegistry: registry, match,
+    target: 'Wiki/methods/饼图.md', knowledgeIdentityProfile }).map(row => row.registered_path), [registry[0].path]);
+});
+
+test('knowledge decisions distinguish split reuse, matched reuse and corrections to the current rendered output', () => {
+  const a = 'Wiki/methods/Enrichment.md', b = 'Wiki/methods/Single sample enrichment.md';
+  const entries = [
+    { knowledge_id: 'combined-workflow', mode: 'paper-specific' },
+    { knowledge_id: 'enrichment', mode: 'reused', registered_path: a },
+    { knowledge_id: 'single-sample', mode: 'reused', registered_path: b },
+    { knowledge_id: 'case-study', mode: 'created', candidate_paths: [a] },
+  ];
+  const decisions = entries.map((entry, index) => ({
+    knowledge_id: entry.knowledge_id, decision: ['split-reuse', 'reuse', 'reuse', 'related-independent'][index],
+    compared_paths: [[a,b], [a], [b], [a]][index], target_paths: [[a,b], [a], [b], []][index],
+    reason: 'The paper distinguishes the applications and general operating conditions.', affected_locations: ['methods#analysis'],
+  }));
+  assert.deepEqual(validateReadingKnowledgeDecisions({ decisions, entries }), decisions);
+  for (const issue_id of ['issue-1','issue-01','issue-2']) {
+    const invalid=structuredClone(decisions);
+    invalid[0].issue_id=issue_id;
+    assert.throws(()=>validateReadingKnowledgeDecisions({decisions:invalid,entries,issues:[
+      {severity:'minor',kind:'knowledge-identity',repair_scope:{knowledge_ids:['combined-workflow']}},
+    ]}),{code:'READING_FIRST_KNOWLEDGE_DECISIONS_INVALID'});
+  }
+  decisions[3] = { ...decisions[3], decision: 'reuse', target_paths: [a] };
+  assert.throws(() => validateReadingKnowledgeDecisions({ decisions, entries }), error =>
+    error.code === 'READING_FIRST_KNOWLEDGE_DECISIONS_INVALID'
+      && error.details.errors[0].reason === 'material-knowledge-identity-issue-required');
+  decisions[3].issue_id = 'issue-1';
+  assert.deepEqual(validateReadingKnowledgeDecisions({ decisions, entries, issues: [
+    { severity: 'material', kind: 'knowledge-identity', repair_scope: { knowledge_ids: ['case-study'] } },
+  ] }), decisions);
+});
+
+test('Review compares the assigned shared identities and verifies additional catalog paths before accepting targets', () => {
+  const a='Wiki/methods/森林图.md', b='Wiki/concepts/森林图.md', missing='Wiki/methods/Unregistered.md';
+  const registry=[a,b].map((path,index)=>({path,in_catalog:true,content_sha256:'sha256:'+String(index).repeat(64)}));
+  const entry={knowledge_id:'forest',mode:'created',candidate_paths:[a]};
+  const base={knowledge_id:'forest',decision:'new',compared_paths:[a],target_paths:[],reason:'A separate definition.',affected_locations:['methods']};
+  const check=(decision,options={})=>validateReadingKnowledgeDecisions({entries:[entry],registry,decisions:[{...base,...decision}],...options});
+  const reject=(decision,options)=>assert.throws(()=>check(decision,options),{code:'READING_FIRST_KNOWLEDGE_DECISIONS_INVALID'});
+  const lookup={path:b,sha256:registry[1].content_sha256,reason:'The concept describes a different estimand.'};
+  const issues=[{severity:'material',kind:'knowledge-identity',repair_scope:{knowledge_ids:['forest']}}];
+  const reuse={decision:'reuse',compared_paths:[a,b],target_paths:[b],catalog_comparisons:[lookup],issue_id:'issue-1'};
+  check({});
+  check({compared_paths:[]},{entries:[{...entry,candidate_paths:[]}]});
+  check(reuse,{issues});
+  reject({compared_paths:[missing]},{registry:undefined});
+  reject({compared_paths:[b],catalog_comparisons:[lookup]});
+  reject({compared_paths:[a,missing]});
+  reject({},{registry:[{...registry[0],unavailable:true}]});
+  reject({...reuse,compared_paths:[a],catalog_comparisons:[]},{issues});
+  reject({...reuse,catalog_comparisons:[{...lookup,sha256:registry[0].content_sha256}]},{issues});
+  reject(reuse,{issues,registry:[registry[0],{...registry[1],in_catalog:false}]});
+  reject(reuse,{issues,registry:[registry[0],{...registry[1],unavailable:true}]});
+  reject({decision:'reuse',target_paths:[a]},{entries:[{...entry,mode:'reused',registered_path:a,registered_sha256:'stale'}]});
+  const split={decision:'split-reuse',compared_paths:[a,b],target_paths:[a,b]};
+  const local={entries:[{knowledge_id:'forest',mode:'paper-specific'}],reusedPaths:[a,b]};
+  check(split,local);
+  reject(split,{...local,registry:[registry[0]]});
+  reject({...split,issue_id:'issue-1'},local);
+  reject({...split,compared_paths:[a]},local);
+});
+
+test('Integrator splits a proposal into reusable nodes and keeps the study-specific protocol in the bilingual paper', () => {
+  const topics = [
+    { id:'gene-set', canonical_key:'method:gene-set', title:{ en:'Gene set enrichment', 'zh-CN':'基因集富集' } },
+    { id:'sample-gene-set', canonical_key:'method:sample-gene-set', title:{ en:'Single sample enrichment', 'zh-CN':'单样本富集' } },
+    { id:'paper-protocol', canonical_key:'paper-protocol', title:{ en:'Study protocol', 'zh-CN':'本文流程' } },
+  ].map((row,index)=>({...row, kind:'concept', source_kind:index<2?'method-background':'paper-fact',
+    placements:[{section_id:'methods'}], paragraphs:{en:[index===2?'Only the study used this sequence of steps.':'An independent procedure.'],
+      'zh-CN':[index===2?'只有本研究采用该步骤次序。':'可单独使用的操作方法。']}}));
+  const registry = topics.slice(0,2).map(topic=>({id:topic.id, canonical_key:topic.canonical_key, title:topic.title['zh-CN'], title_en:topic.title.en,
+    path:'Wiki/methods/' + topic.title['zh-CN'] + '.md', content:'# ' + topic.title.en + '\n\nExisting definition.\n'}));
+  const presentation = {schema_version:'reading-first-obsidian-1.0', knowledge_layout:'shared-bilingual-1.0',
+    bibliography:{ title:{en:'Synthetic study','zh-CN':'合成研究'}, first_author:'Synthetic', year:2026 },
+    source_pdf:'Raw/synthetic.pdf', sections:[{ id:'methods', indices:{en:0,'zh-CN':0} }], visuals:[], knowledge:topics};
+  const views = ['en','zh-CN'].map(language=>({language,sections:[{heading:language==='en'?'Methods':'方法', paragraphs:[
+    language==='en'?'Combined analysis for this study.':'本研究的组合分析。']}]}));
+  const paths=registry.map(row=>row.path);
+  const handoff = [{proposal_id:'enrichment-chain', disposition:'split-reuse', knowledge_ids:topics.slice(0,2).map(row=>row.id),
+    compared_paths:paths,target_paths:paths,reason:'Reusable operations answer separate analysis questions.',
+    section_ids:['methods'],visual_ids:[]},
+  {proposal_id:'study-protocol',disposition:'separate-application',knowledge_ids:['paper-protocol'], compared_paths:[], target_paths:[],
+    reason:'The ordering is specific to this paper.',section_ids:['methods'],visual_ids:[]}];
+  assert.doesNotThrow(()=>validateReadingScienceKnowledgeHandoff({handoff,presentation,catalog:{rows:registry}}));
+  const wrong = structuredClone(handoff);
+  wrong[0].knowledge_ids.pop();
+  assert.throws(()=>validateReadingScienceKnowledgeHandoff({handoff:wrong,presentation,catalog:{rows:registry}}), /SCIENCE_KNOWLEDGE_HANDOFF_INVALID/);
+  const candidate = renderReadingFirstObsidian({ identity:{paper_id:'pap_'+'a'.repeat(32),run_id:'run_'+'a'.repeat(32),analysis_revision:'rev_'+'a'.repeat(32)},
+    views,presentation,knowledgeRegistry:registry,knowledgeIdentityProfile:'reading-revision-1.3' });
+  assert.deepEqual(candidate.supportNotes.map(row=>row.path),paths);
+  for(const note of candidate.notes) {
+    for(const node of registry) assert.ok(decodeURIComponent(note.content).includes('../methods/' + path.posix.basename(node.path)));
+    assert.ok(note.content.includes(topics[2].paragraphs[note.language][0]));
+  }
 });
 
 test('preserves a prior paper relocated visible target in the candidate and hidden state', () => {

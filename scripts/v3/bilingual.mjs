@@ -5,7 +5,7 @@ import { readCommittedGeneration, readRegisteredCommit } from './phase22-active-
 import { queryBilingualIndex } from './phase22-search.mjs';
 import { buildRegisteredGraphProposal } from './phase22-graph.mjs';
 
-const minorCommands = ['minor-plan', 'minor-apply', 'minor-status', 'minor-recover'];
+const minorCommands = ['minor-plan', 'minor-apply', 'minor-status', 'minor-recover', 'minor-reconcile-preview', 'minor-reconcile-apply'];
 const commands = new Set(['review', 'dry-run', 'apply', 'recover', 'query', 'graph-proposal', 'publish', 'maintenance-review', 'maintenance-apply',
   ...minorCommands]);
 const commonFlags = ['vault-root', 'run'];
@@ -21,6 +21,8 @@ const commandFlags = {
   'minor-apply': ['authorization-id', 'plan-sha256'],
   'minor-status': ['authorization-id'],
   'minor-recover': ['authorization-id'],
+  'minor-reconcile-preview': ['authorization-id', 'proposals'],
+  'minor-reconcile-apply': ['authorization-id', 'proposals', 'plan-sha256', 'confirmation-id', 'user-reply'],
   query: ['query'], 'graph-proposal': [],
 };
 function fail(code, details, exitCode = 1) {
@@ -40,11 +42,15 @@ function parse(argv) {
   }
   const requireAllFlags = ['apply', 'publish', 'maintenance-review', 'maintenance-apply'].includes(command);
   const minor = minorCommands.includes(command);
-  const required = minor ? ['vault-root', ...(command === 'minor-plan' ? ['proposals'] : command === 'minor-apply' ? ['plan-sha256'] : [])]
+  const required = minor ? ['vault-root', ...(['minor-plan', 'minor-reconcile-preview', 'minor-reconcile-apply'].includes(command) ? ['proposals'] : []),
+    ...(['minor-apply', 'minor-reconcile-apply'].includes(command) ? ['plan-sha256'] : [])]
     : [...commonFlags, ...(requireAllFlags ? commandFlags[command].filter(key => key !== 'user-corrections')
       : command === 'recover' ? ['transaction-id'] : command === 'query' ? ['query'] : [])];
   if (minor && Boolean(flags.run) === Boolean(flags['authorization-id'])) {
     fail('RF_MINOR_CLI_SELECTOR_REQUIRED', { choose_one: ['run', 'authorization-id'] }, 2);
+  }
+  if (command === 'minor-reconcile-apply' && Boolean(flags['confirmation-id']) !== Boolean(flags['user-reply'])) {
+    fail('RF_MINOR_RECONCILE_CONTENT_APPROVAL_REQUIRED', { required: ['confirmation-id', 'user-reply'] }, 2);
   }
   const missing = required.filter(key => !flags[key]);
   if (missing.length) fail('P22_CLI_ARGUMENT_REQUIRED', { missing }, 2);
@@ -87,10 +93,16 @@ async function main(argv) {
   const { command, flags, vaultRoot, run } = parse(argv);
   if (minorCommands.includes(command)) {
     const options = { vaultRoot, run, authorizationId: flags['authorization-id'] };
-    const { readReadingMinorCorrectionStatus, planReadingMinorCorrections, applyReadingMinorCorrections } = await import('./reading-minor-corrections.mjs');
+    const { readReadingMinorCorrectionStatus, planReadingMinorCorrections, applyReadingMinorCorrections,
+      previewReadingMinorReconciliation, applyReadingMinorReconciliation } = await import('./reading-minor-corrections.mjs');
     if (command === 'minor-status') return readReadingMinorCorrectionStatus(options);
-    if (command === 'minor-plan') return planReadingMinorCorrections({ ...options,
-      proposals: JSON.parse(await readFile(flags.proposals, 'utf8')) });
+    if (command === 'minor-plan' || command === 'minor-reconcile-preview' || command === 'minor-reconcile-apply') {
+      options.proposals = JSON.parse(await readFile(flags.proposals, 'utf8'));
+      if (command === 'minor-plan') return planReadingMinorCorrections(options);
+      if (command === 'minor-reconcile-preview') return previewReadingMinorReconciliation(options);
+      return applyReadingMinorReconciliation({ ...options, expectedPlanSha256: flags['plan-sha256'],
+        ...(flags['confirmation-id'] ? { confirmation: { authorization_id: flags['confirmation-id'], user_reply: flags['user-reply'] } } : {}) });
+    }
     return applyReadingMinorCorrections({ ...options, expectedPlanSha256: flags['plan-sha256'], recover: command === 'minor-recover' });
   }
   if (command === 'publish') {

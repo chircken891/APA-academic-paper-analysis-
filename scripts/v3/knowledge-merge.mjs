@@ -8,7 +8,8 @@ import { fingerprintV3Json as hash } from './semantic-package-validator.mjs';
 import { freezePhase22Value } from './phase22-freeze.mjs';
 import { assertActiveGeneration, assertActiveIndexContract, assertRegisteredCommit, INDEX_READING_FIRST_PROFILE,
   KNOWLEDGE_ALIASES_PATH, normalizeIndexPath, parseRegisteredKnowledgeAliases, phase22GenerationPaths,
-  PHASE22_COMMIT_PATH, readRegisteredCommit, verifyReadingFirstPresentation, inventoryStamp } from './phase22-active-version.mjs';
+  PHASE22_COMMIT_PATH, readRegisteredCommit, verifyReadingFirstPresentation, inventoryStamp,
+  maintenanceReviewStamp, assertMaintenanceReviewCurrent } from './phase22-active-version.mjs';
 import { readKnowledgeMergePreimages } from './phase22-publication.mjs';
 import { assertReadingFirstPublicationManifest, registeredResearchMapPaths } from './reading-first-index.mjs';
 import { bindPublishedKnowledgeReferences, registeredKnowledgeReference } from './reading-first-knowledge.mjs';
@@ -50,7 +51,6 @@ function toolHashes() {
     '../../Schema/phase22/publication-transaction.schema.json'].map(path => [path, sha(readFileSync(new URL(path, import.meta.url)))]));
 }
 
-function stamp(review) { return hash({ manifest: review.reviewManifest, output: inventoryStamp(review.outputInventory), hashes: review.hashes }); }
 function freezeReview(result) {
   for (const row of result.outputInventory) Object.freeze(row);
   Object.freeze(result.outputInventory);
@@ -343,7 +343,7 @@ async function prepare(ctx, { desired, writes, mapping = new Map(), maintenance,
   const hashes = { scientific_review_hash: scientificReviewHash, review_bundle_hash: hash({ reviewManifest, outputs: inventoryStamp(output) }),
     output_inventory_hash: hash({ generation: generationId, output: inventoryStamp(output), read_dependencies: readDependencies }) };
   const result = freezeReview({ ok: true, status: reviewManifest.status, reviewManifest, outputInventory: output, hashes, diagnostics: referenceDiagnostics });
-  records.set(result, { stamp: stamp(result), tools });
+  records.set(result, { stamp: maintenanceReviewStamp(result), tools });
   return result;
 }
 
@@ -478,9 +478,5 @@ export async function buildKnowledgeMergeCompensationReview({ transactionId, tru
 export function usesCurrentKnowledgeMerge(review) { return records.has(review); }
 
 export function assertKnowledgeMergeReviewCurrent(review) {
-  const record = records.get(review);
-  if (!record) fail('P22_REVIEW_NOT_OWNED');
-  if (stamp(review) !== record.stamp) fail('P22_REVIEW_OUTPUT_INVALIDATED');
-  if (hash(record.tools) !== hash(toolHashes())) fail('P22_REVIEW_TOOL_INVALIDATED');
-  return review;
+  return assertMaintenanceReviewCurrent(review, records.get(review), toolHashes);
 }

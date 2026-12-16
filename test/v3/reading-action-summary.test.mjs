@@ -36,3 +36,21 @@ test('large Unicode paths obey the byte limit and reference cap without truncati
   assert.equal(summary.state_ref, '/run/control/checkpoint.json');
   assert.equal(summary.authorization.desktop_control, 'explicit-user-authorization-required');
 });
+
+test('the exact UTF-8 limit retains all references and overflow is resumable from the checkpoint', () => {
+  const artifacts = Array.from({length:8},(_,i)=>({path:'中'.repeat(268)+i}));
+  const build=()=>buildReadingActionSummary({statePath:'/checkpoint',artifacts});
+  const bytes=()=>Buffer.byteLength(JSON.stringify(build()));
+  artifacts[7].path+='a'.repeat(8192-bytes());
+  assert.equal(bytes(),8192);
+  assert.equal(build().truncated,false);
+  artifacts[7].path+='中';
+  const overflow=build();
+  assert.equal(overflow.artifact_count,8);
+  assert.equal(overflow.omitted_artifacts,1);
+  assert.equal(overflow.state_ref,'/checkpoint');
+  assert.ok(bytes()<=8192);
+  artifacts.push({path:'第九项'});
+  assert.equal(build().artifact_count,9);
+  assert.equal(build().artifacts.length+build().omitted_artifacts,9);
+});

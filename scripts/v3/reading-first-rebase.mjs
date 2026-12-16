@@ -68,8 +68,10 @@ export function computeKnowledgeRebase({recipe, rendering, render, presentation,
   }
   const original = recipe.candidate, content = render(rendering);
   const {profile,identity:unused,review_status,publishable,presentation_fingerprint,notes:oldNotes,supportNotes:oldNodes,
-    knowledgeProposals:oldProposals,knowledgeMergeCandidates:oldDrafts,...originalContent} = original;
-  const {notes:nextNotes,supportNotes:nextNodes,knowledgeProposals:nextProposals,knowledgeMergeCandidates:nextDrafts,...nextContent} = content;
+    knowledgeProposals:oldProposals,knowledgeMergeCandidates:oldDrafts,knowledgeIdentityDecisions:oldIdentityDecisions,...originalContent} = original;
+  const {notes:nextNotes,supportNotes:nextNodes,knowledgeProposals:nextProposals,knowledgeMergeCandidates:nextDrafts,
+    knowledgeIdentityDecisions:nextIdentityDecisions,...nextContent} = content;
+  const knowledgeIdentityProfile = recipe.binding?.configured_setup?.revision_submission_profile;
   if (fingerprint(originalContent) !== fingerprint(nextContent)) fail('RF_REBASE_PAPER_NOTE_CHANGED');
   const candidate = {...original,...content,presentation_fingerprint:fingerprint(content)};
   if (nextDrafts === undefined) delete candidate.knowledgeMergeCandidates;
@@ -81,7 +83,7 @@ export function computeKnowledgeRebase({recipe, rendering, render, presentation,
     const output = nextByIdentity.get(key(note));
     if (!output) fail('RF_REBASE_OWN_KNOWLEDGE_CHANGED',{path:note.path});
     const item = presentation.knowledge.find(row => row.id === note.id);
-    const match = item && matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry: rendering.knowledgeRegistry });
+    const match = item && matchReadingFirstKnowledgeIdentity({ item, knowledgeRegistry: rendering.knowledgeRegistry, knowledgeIdentityProfile });
     const wasReused = entry(recipe.rendering.knowledgeRegistry,note.path);
     if (note.path === output.path) {
       if (wasReused && match?.ambiguous_paths?.length) fail('RF_REBASE_AMBIGUOUS_NEW_TARGET_OCCUPIED',{path:output.path});
@@ -91,7 +93,7 @@ export function computeKnowledgeRebase({recipe, rendering, render, presentation,
     if (wasReused && match?.ambiguous_paths?.length) {
       if (after) fail('RF_REBASE_AMBIGUOUS_NEW_TARGET_OCCUPIED',{path:output.path});
       const own = extractOwnKnowledge({content:output.content,paperId:identity.paper_id,item,mode:'created'});
-      const draft_pairs = draftReadingFirstKnowledgeComparisons({item:{...item,paragraphs:own.paragraphs},knowledgeRegistry:rendering.knowledgeRegistry,match,target:output.path})
+      const draft_pairs = draftReadingFirstKnowledgeComparisons({item:{...item,paragraphs:own.paragraphs},knowledgeRegistry:rendering.knowledgeRegistry,match,target:output.path,knowledgeIdentityProfile})
         .map(draft=>({...draft,generation_id:generationId,candidate_sha256:sha(output.content)}));
       identityAmbiguities.push({id:note.id,from_path:note.path,to_path:output.path,ambiguous_paths:match.ambiguous_paths,draft_pairs});
     } else if (match?.paths[0] !== output.path || after?.current_content !== true || typeof after.content !== 'string') {

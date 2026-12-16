@@ -92,8 +92,14 @@ function gitProvenance(root, files) {
   }
   const diff = ['diff', '--binary', '--no-ext-diff', '--no-textconv', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/'];
   if (!commit) {
-    const pieces = [...files.keys()].map(path => git(root, [...diff, '--no-index', '--', '/dev/null', path], { allowed: [1] }).stdout);
-    return { commit, bytes: Buffer.concat(pieces) };
+    // Exported checkouts have no index. Diff each captured tree against an
+    // empty directory so a large batch need not start Git once per file.
+    const empty = mkdtempSync(join(tmpdir(), 'apa-runtime-empty-'));
+    try {
+      const pieces = PATHS.filter(path => TREES.includes(path) || files.has(path)).sort().map(path =>
+        git(root, [...diff, '--no-index', '--', TREES.includes(path) ? empty : '/dev/null', path], { allowed: [0, 1] }).stdout);
+      return { commit, bytes: Buffer.concat(pieces) };
+    } finally { rmdirSync(empty); }
   }
   // Compare exact bytes against Git blobs, independent of the user's index, line endings and clean filters.
   const baseline = new Map(git(root, ['ls-tree', '-r', '-z', commit, '--', ...PATHS]).stdout.toString().split('\0').filter(Boolean)
@@ -440,6 +446,7 @@ export function readReadingRuntimeSnapshotReference({ repoRoot, runId }) {
   if (!reference || reference.run_id !== runId || !isAbsolute(reference.run_root ?? '')
     || reference.snapshot_hash !== reference.manifest?.snapshot_hash
     || reference.fingerprint !== reference.manifest?.fingerprint
+    || reference.intake_sha256 !== undefined && (!SHA256.test(reference.intake_sha256) || reference.batch_run_sha256 !== undefined)
     || reference.batch_run_sha256 !== undefined && !SHA256.test(reference.batch_run_sha256)
     || reference.previous_manifests !== undefined && !Array.isArray(reference.previous_manifests)) {
     fail('READING_RUNTIME_REFERENCE_INVALID', runId);
@@ -493,10 +500,12 @@ export function registerReadingRuntimeSnapshotReference({ repoRoot, runRoot, man
 }
 
 function writeSnapshotReference({
-  repoRoot, runId, runRoot, manifest, expectedFingerprint, pending = false, pendingCheckpoint, batchRunSha256, testEvidence,
+  repoRoot, runId, runRoot, manifest, expectedFingerprint, pending = false, pendingCheckpoint, batchRunSha256, intakeSha256, testEvidence,
 }) {
   const previous = readReadingRuntimeSnapshotReference({ repoRoot, runId });
   if (!isAbsolute(runRoot ?? '') || previous && previous.run_root !== runRoot) fail('READING_RUNTIME_REFERENCE_INVALID', runId);
+  if (intakeSha256 !== undefined && (!SHA256.test(intakeSha256) || batchRunSha256 !== undefined
+    || previous && previous.intake_sha256 !== intakeSha256)) fail('READING_RUNTIME_REFERENCE_CONFLICT', runId);
   if (batchRunSha256 !== undefined && (!SHA256.test(batchRunSha256) || previous && previous.batch_run_sha256 !== batchRunSha256)) {
     fail('READING_RUNTIME_REFERENCE_CONFLICT', runId);
   }
@@ -534,6 +543,7 @@ function writeSnapshotReference({
     ...(pendingEvidence ? { pending_test_evidence_paths: pendingEvidence } : {}),
   } : {
     run_id: runId, run_root: runRoot, snapshot_hash: manifest.snapshot_hash, fingerprint: manifest.fingerprint, manifest,
+    ...(intakeSha256 || previous?.intake_sha256 ? { intake_sha256: intakeSha256 ?? previous.intake_sha256 } : {}),
     ...(batchRunSha256 || previous?.batch_run_sha256 ? { batch_run_sha256: batchRunSha256 ?? previous.batch_run_sha256 } : {}),
     ...(history.length ? { previous_manifests: history } : {}),
     ...(activeEvidence.length ? { test_evidence_paths: activeEvidence } : {}),

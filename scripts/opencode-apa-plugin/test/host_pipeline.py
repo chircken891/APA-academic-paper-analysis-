@@ -1,4 +1,4 @@
-"""Exercise the real local parser and APA Controller through an isolated V2 backend."""
+"""Exercise local MinerU and manual recovery through an isolated V2 backend."""
 import argparse
 import hashlib
 import json
@@ -56,13 +56,20 @@ def main():
     for key in ("host", "checkout", "runtime", "report"):
         args.add_argument("--" + key, required=True, type=Path)
     args.add_argument("--host-model", action="store_true", help="Exercise the selected native Evidence model with material authorization")
+    args.add_argument("--scratch", type=Path, help="parent directory for the isolated project and backend profile")
     opt = args.parse_args()
-    base = Path(tempfile.mkdtemp(prefix="apa-opencode-pipeline-")).resolve()
+    if opt.scratch:
+        opt.scratch.mkdir(parents=True, exist_ok=True)
+    base = Path(tempfile.mkdtemp(prefix="apa-opencode-pipeline-", dir=opt.scratch)).resolve()
     package = Path(__file__).resolve().parents[1]
     shutil.copytree(package, base / "plugin", ignore=shutil.ignore_patterns("__pycache__"))
     server = probe.Provider()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     backend = probe.Host(opt.host.resolve(), Path(shutil.which("node")), base, server)
+    # Use the regular local MinerU temporary staging root while keeping the
+    # OpenCode profile, project and outputs isolated.
+    stage = tempfile.gettempdir()
+    backend.env.update(TEMP=stage, TMP=stage)
     backend.config["permissions"].append({"action":"edit","resource":"runs/*","effect":"allow"})
     backend.save_config()
     setup_project(backend, opt.checkout.resolve(), opt.runtime.resolve())
@@ -74,7 +81,7 @@ def main():
         profile.write_text(json.dumps(local),encoding="utf-8")
     backend.source.write_bytes(subprocess.check_output([
         shutil.which("node"), str(package / "test" / "synthetic-pdf.mjs")]))
-    report = {"fixture_root": str(base), "steps": []}
+    report = {"fixture_root": str(base), "steps": [], "mineru_stage_directory": stage}
     try:
         report["host_version"] = backend.start()
         warm = backend.session()
@@ -98,7 +105,8 @@ def main():
                 state = next((row["state"] for row in current if row["message_id"] in received and row["tool"]==name),state)
             return state
         def step(operation, index):
-            response = backend.run(sid, "step-"+str(index), "执行当前已授权的操作。", "apa_step", {"operation":operation})
+            response = backend.run(sid, "step-"+str(index), "执行当前已授权的操作。", "apa_step",
+                                   {"operation":operation}, wait_seconds=180)
             state = complete_tool(sid,response,"apa_step")
             entry = {"operation":operation,"tool":state}
             report["steps"].append(entry)
@@ -111,17 +119,23 @@ def main():
                 raise RuntimeError("controlled tool failed: "+json.dumps(state,ensure_ascii=False))
             return json.loads(state["content"][0]["text"])
         state = step("prepare",0)
-        if state.get("status") == "await-parse":
+        recovered = False
+        if state.get("status") in {"await-parse", "queued", "parsing"}:
             backend.stop()
             backend.start()
-            # Wait for the same registered parser's completion on disk before asking the model for another step.
+            # This test deliberately exercises manual recovery from the original persisted result.
+            result_path = Path(state["result_path"]) if state.get("result_path") else None
             until = time.monotonic()+480
-            while time.monotonic()<until and not list(backend.project.glob(".tmp/opencode-apa-prepare/*/result.json")):
+            while time.monotonic()<until and not (
+                    result_path.is_file() if result_path else
+                    list(backend.project.glob(".tmp/opencode-apa-prepare/*/result.json"))):
                 time.sleep(1)
-            state = step("prepare",1)
-        if state.get("status")!="ready":
+            state = step("resume" if result_path else "prepare",1)
+            recovered = bool(result_path)
+        if not recovered and state.get("status")!="ready":
             raise RuntimeError("preparation: "+json.dumps(state,ensure_ascii=False))
-        state = step("create",2)
+        if not recovered:
+            state = step("create",2)
         if state.get("action")=="provide-input":
             state = step("preflight",3)
             state = step("next",4)
@@ -132,11 +146,21 @@ def main():
         instruction = Path(state["arguments"]["prompt"])
         output = instruction.parents[1] / "native" / "evidence.json"
         evidence = {"role":"evidence","text":"Figure A, page 1. The blue and grey bars show totals of 2 and 3."}
+        checked = "Frozen submission profile: reading-revision-1." in instruction.read_text("utf-8")
+        draft = output.with_suffix(".draft.json") if checked else output
+        if checked:
+            source = {"source_id": "paper", "locator": {"kind": "pdf-page", "page": 1}}
+            evidence.update(
+                source_abstract={"status": "not_separate", "reason": "This one-page fixture has no abstract heading.", "source": source},
+                result_modules=[{"id": "group-totals", "title": "Group totals", "sources": [source]}],
+            )
         child_steps = [
             ("child-instruction", "apa_reading_role", {"operation":"read-assignment","path":str(instruction)}),
             ("child-figure", "apa_reading_role", {"operation":"read-page","source":"paper","page":1}),
-            ("child-output", "apa_reading_role", {"operation":"write-output","path":str(output),"content":json.dumps(evidence)}),
+            ("child-output", "apa_reading_role", {"operation":"write-output","path":str(draft),"content":json.dumps(evidence)}),
         ]
+        if checked:
+            child_steps.append(("child-check", "apa_reading_role", {"operation": "check-output", "path": str(draft)}))
         def plan_child(body, tag):
             child_prompt = any("You are a subagent spawned by another session." in str(row.get("content")) for row in body.get("messages",[]) if row.get("role")=="user")
             if child_prompt:
@@ -163,6 +187,10 @@ def main():
                 break
             time.sleep(.5)
         report["child_tools"]=[{"name":p["tool"],"operation":p["state"].get("input",{}).get("operation"),"status":p["state"].get("status"),"error":p["state"].get("error")} for p in parts]
+        report["child_output_receipts"] = [
+            p["state"].get("content") for p in parts
+            if p["state"].get("input", {}).get("operation") in {"write-output", "check-output"}
+        ]
         raw=next((p["state"] for p in parts if p["state"].get("input",{}).get("operation")=="read-page"),{})
         report["page"] = {"status":raw.get("status"),"error":raw.get("error"),
             "parts":[{"type":part["type"],"mime":part.get("mime"),"length":len(part.get("text",part.get("uri","")))}
